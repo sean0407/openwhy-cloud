@@ -289,11 +289,11 @@ export function makeAccount({ id: account, store, sql, now, site, perAccountMicr
         const at = now(), rows = await tx`select id, kind from ow.interviews where account_id = ${account} and ended_at is null and started_at > ${new Date(at - INTERVIEW_MS)}`;
         const open = rows.filter((r) => !interviews.get(r.id as string)?.ended && (r.kind === 'prep') === (kind === 'prep')).length;
         if (open >= (kind === 'prep' ? MAX_OPEN_PREP : MAX_OPEN_INTERVIEWS)) return no('conflict');
+        if (kind === 'interview' && await balance(tx) - await held(tx) < 1) return no('no_interviews_left');
         const from = dayStart(at);
         const [used] = await tx`select count(*) as n from ow.interviews where account_id = ${account} and kind = ${kind}
           and started_at >= ${new Date(from)} and started_at < ${new Date(from + DAY_MS)}`;
-        if (Number(used!.n) >= PER_DAY[kind]) return no('no_interviews_left');
-        if (kind === 'interview' && await balance(tx) - await held(tx) < 1) return no('no_interviews_left');
+        if (Number(used!.n) >= PER_DAY[kind]) return no('daily_limit');
         await tx`insert into ow.interviews (id, account_id, kind, started_at) values (${id}, ${account}, ${kind}, ${new Date(at)})`;
         return ok({ kind, startedAt: at, ended: false, charged: false });
       });
