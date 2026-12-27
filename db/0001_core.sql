@@ -1,0 +1,220 @@
+-- 帳號、登入、場次、費用、付款關聯、稽核。約定見 CONTRACT.md「資料表」。
+-- 用資料庫擁有者執行一次：psql --single-transaction -v ON_ERROR_STOP=1 -f db/0001_core.sql
+-- （檔內不寫 begin/commit，測試用的驅動程式不允許。）
+
+-- 角色已存在時要失敗，不能沿用：從 Neon 後台建的角色屬於 neon_superuser，會繞過 RLS。
+-- 之後另外用 `alter role … login password …` 開放連線，密碼不進這個檔案。
+create role ow_app nologin;
+create role ow_admin nologin;
+
+create schema ow;
+grant usage on schema ow to ow_app, ow_admin;
+
+-- ── 資料表 ──
+-- 外鍵都不寫 on delete：刪除只走 ow.delete_account()，漏掉哪張表就會失敗，不會默默留下資料。
+-- 外鍵也讓「正在刪除的帳號」不會同時被寫入新的列。
+
+create table ow.accounts (
+  id uuid primary key default gen_random_uuid(),
+  email text not null,
+  google_sub text not null unique,
+  disabled_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create table ow.logins (
+  refresh_hash text primary key,
+  account_id uuid not null references ow.accounts (id),
+  family uuid not null,
+  revoked_at timestamptz,
+  created_at timestamptz not null default now()
+);
+create index on ow.logins (account_id, family);
+
+create table ow.interviews (
+  id uuid not null,
+  account_id uuid not null references ow.accounts (id),
+  kind text not null check (kind in ('interview', 'practice', 'prep')),
+  started_at timestamptz not null default now(),
+  ended_at timestamptz,
+  charged_at timestamptz,
+  primary key (account_id, id)
+);
+
+create table ow.credits (
+  id bigint generated always as identity primary key,
+  account_id uuid not null references ow.accounts (id),
+  delta integer not null check (delta <> 0),
+  interview_id uuid,
+  created_at timestamptz not null default now(),
+  unique (account_id, interview_id),
+  check (interview_id is null or delta = -1)
+);
+
+create table ow.spend (
+  account_id uuid not null references ow.accounts (id),
+  day date not null,
+  micros bigint not null check (micros >= 0),
+  updated_at timestamptz not null default now(),
+  primary key (account_id, day)
+);
+create index on ow.spend (day);
+
+-- 已刪除帳號的費用，只剩每天的總數。少了它，刪除帳號會讓全站當天的費用變少，上限就擋不住。
+create table ow.deleted_spend (
+  day date primary key,
+  micros bigint not null
+);
+
+create table ow.orders (
+  id uuid primary key default gen_random_uuid(),
+  account_id uuid references ow.accounts (id),
+  created_at timestamptz not null default now()
+);
+create index on ow.orders (account_id);
+
+create table ow.audit (
+  id bigint generated always as identity primary key,
+  account_id uuid references ow.accounts (id),
+  action text not null,
+  created_at timestamptz not null default now()
+);
+create index on ow.audit (account_id);
+
+-- ── 函式 ──
+-- search_path 一律清空，名稱寫全，呼叫的人就沒辦法用同名的東西頂替。
+
+-- 交易結束後 app.me 會變成空字串而不是 null，兩種都算沒有身分。
+create function ow.me() returns uuid
+language sql stable set search_path = ''
+as $$ select nullif(current_setting('app.me', true), '')::uuid $$;
+
+-- 找到或建立 Google 使用者的帳號。停用的也會回傳，由呼叫的人看 disabled_at 拒絕。
+create function ow.sign_in(p_google_sub text, p_email text)
+returns table (id uuid, email text, disabled_at timestamptz)
+language sql security definer set search_path = ''
+as $$
+  insert into ow.accounts as a (google_sub, email) values (p_google_sub, p_email)
+  on conflict (google_sub) do update set email = excluded.email
+  returning a.id, a.email, a.disabled_at
+$$;
+
+-- 作廢的也會回傳：呼叫的人要靠它發現舊 refresh 被重用。
+create function ow.find_login(p_refresh_hash text)
+returns table (account_id uuid, email text, family uuid, revoked_at timestamptz, disabled_at timestamptz)
+language sql stable security definer set search_path = ''
+as $$
+  select a.id, a.email, l.family, l.revoked_at, a.disabled_at
+  from ow.logins l join ow.accounts a on a.id = l.account_id
+  where l.refresh_hash = p_refresh_hash
+$$;
+
+create function ow.spend_total(p_day date) returns bigint
+language sql stable security definer set search_path = ''
+as $$
+  select (coalesce((select sum(s.micros) from ow.spend s where s.day = p_day), 0)
+        + coalesce((select d.micros from ow.deleted_spend d where d.day = p_day), 0))::bigint
+$$;
+
+-- 刪除 app.me 那個帳號。已經刪掉的再刪一次不算錯，也不多留紀錄。
+create function ow.delete_account() returns void
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_me uuid := ow.me();
+begin
+  if v_me is null then
+    raise exception 'app.me is not set' using errcode = 'insufficient_privilege';
+  end if;
+
+  -- 先鎖帳號：等進行中的寫入做完，之後的寫入會被外鍵擋下。
+  perform 1 from ow.accounts where id = v_me for update;
+  if not found then
+    return;
+  end if;
+
+  insert into ow.deleted_spend as d (day, micros)
+    select s.day, s.micros from ow.spend s where s.account_id = v_me order by s.day
+    on conflict (day) do update set micros = d.micros + excluded.micros;
+
+  delete from ow.logins where account_id = v_me;
+  delete from ow.credits where account_id = v_me;
+  delete from ow.interviews where account_id = v_me;
+  delete from ow.spend where account_id = v_me;
+  delete from ow.audit where account_id = v_me;
+  -- 付款加欄位時，依法不必留的欄位也要在這裡清空。
+  update ow.orders set account_id = null where account_id = v_me;
+  delete from ow.accounts where id = v_me;
+  insert into ow.audit (action) values ('delete');
+end
+$$;
+
+revoke all on all functions in schema ow from public;
+grant execute on function ow.me(), ow.sign_in(text, text), ow.find_login(text) to ow_app;
+grant execute on function ow.spend_total(date), ow.delete_account() to ow_app, ow_admin;
+
+-- ── RLS ──
+-- 不用 force：上面的 security definer 函式以擁有者執行，要看得到所有列。
+
+alter table ow.accounts enable row level security;
+alter table ow.logins enable row level security;
+alter table ow.interviews enable row level security;
+alter table ow.credits enable row level security;
+alter table ow.spend enable row level security;
+alter table ow.deleted_spend enable row level security;
+alter table ow.orders enable row level security;
+alter table ow.audit enable row level security;
+
+-- 網站：只有自己的列，只能改列出的欄位。
+grant select on ow.accounts, ow.logins, ow.interviews, ow.credits, ow.spend, ow.orders to ow_app;
+grant insert on ow.logins, ow.interviews, ow.spend to ow_app;
+grant insert (account_id, delta, interview_id) on ow.credits to ow_app;
+grant insert (account_id, action) on ow.audit to ow_app;
+grant update (revoked_at) on ow.logins to ow_app;
+grant update (ended_at, charged_at) on ow.interviews to ow_app;
+grant update (micros, updated_at) on ow.spend to ow_app;
+
+create policy app_read on ow.accounts for select to ow_app using (id = (select ow.me()));
+
+create policy app_read on ow.logins for select to ow_app using (account_id = (select ow.me()));
+create policy app_add on ow.logins for insert to ow_app with check (account_id = (select ow.me()));
+-- 作廢是單向的：已作廢的列改不到，不能復活。
+create policy app_revoke on ow.logins for update to ow_app
+  using (account_id = (select ow.me()) and revoked_at is null)
+  with check (account_id = (select ow.me()));
+
+create policy app_read on ow.interviews for select to ow_app using (account_id = (select ow.me()));
+create policy app_add on ow.interviews for insert to ow_app with check (account_id = (select ow.me()));
+create policy app_change on ow.interviews for update to ow_app
+  using (account_id = (select ow.me())) with check (account_id = (select ow.me()));
+
+create policy app_read on ow.credits for select to ow_app using (account_id = (select ow.me()));
+create policy app_charge on ow.credits for insert to ow_app
+  with check (account_id = (select ow.me()) and delta = -1 and interview_id is not null);
+
+create policy app_read on ow.spend for select to ow_app using (account_id = (select ow.me()));
+create policy app_add on ow.spend for insert to ow_app with check (account_id = (select ow.me()));
+create policy app_change on ow.spend for update to ow_app
+  using (account_id = (select ow.me())) with check (account_id = (select ow.me()));
+
+create policy app_read on ow.orders for select to ow_app using (account_id = (select ow.me()));
+
+create policy app_add on ow.audit for insert to ow_app
+  with check (account_id = (select ow.me()) and action in ('login', 'logout', 'charge'));
+
+-- 管理指令：看得到全部；能停用、登出裝置、加場次、留紀錄。場次帳和稽核一樣只加不改。
+grant select on all tables in schema ow to ow_admin;
+grant update (disabled_at) on ow.accounts to ow_admin;
+grant update (revoked_at) on ow.logins to ow_admin;
+grant insert (account_id, delta) on ow.credits to ow_admin;
+grant insert (account_id, action) on ow.audit to ow_admin;
+
+create policy admin_all on ow.accounts to ow_admin using (true);
+create policy admin_all on ow.logins to ow_admin using (true);
+create policy admin_all on ow.interviews to ow_admin using (true);
+create policy admin_all on ow.credits to ow_admin using (true);
+create policy admin_all on ow.spend to ow_admin using (true);
+create policy admin_all on ow.deleted_spend to ow_admin using (true);
+create policy admin_all on ow.orders to ow_admin using (true);
+create policy admin_read on ow.audit for select to ow_admin using (true);
+create policy admin_add on ow.audit for insert to ow_admin with check (action in ('disable', 'admin'));
