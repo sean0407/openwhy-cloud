@@ -139,8 +139,9 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
         const prep = open.filter((i) => i.kind === 'prep').length;
         if (kind === 'prep' ? prep >= MAX_OPEN_PREP : open.length - prep >= MAX_OPEN_INTERVIEWS) throw new ApiError('conflict');
         const used = all.filter((i) => i.kind === kind && dayOf(i.startedAt) === dayOf(now())).length;
-        if (used >= { interview: INTERVIEWS_PER_DAY, practice: PRACTICE_PER_DAY, prep: PREP_PER_DAY }[kind]) throw new ApiError('no_interviews_left');
+        // 沒有餘額的先說：等到明天也沒用
         if (kind === 'interview' && free(a.id) < 1) throw new ApiError('no_interviews_left');
+        if (used >= { interview: INTERVIEWS_PER_DAY, practice: PRACTICE_PER_DAY, prep: PREP_PER_DAY }[kind]) throw new ApiError('daily_limit');
         const made: Interview = { kind, startedAt: now(), ended: false, charged: false, underway: new Map() };
         interviews.set(id, made);
         db.tables.interviews.push({ account: a.id, id, kind, startedAt: made.startedAt, endedAt: null, chargedAt: null });

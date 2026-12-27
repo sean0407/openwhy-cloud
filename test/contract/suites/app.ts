@@ -83,6 +83,19 @@ export function appContract(make: MakeApp) {
     assert.deepEqual(await json(await call(h, 'GET', '/v1/me', u.access)), { id: u.id, email: u.email, interviews_left: 2 });
   });
 
+  run('429 daily_limit：今天的練習用完，說明天再試，不說場次用完', async ({ h }) => {
+    const u = await user(h, 1);
+    for (let i = 0; i < 3; i++) {
+      const id = randomUUID();
+      await json(await put(h, u.access, id, 'practice'));
+      await json(await call(h, 'POST', path(id, '/end'), u.access));
+    }
+    const res = await put(h, u.access, randomUUID(), 'practice');
+    assert.equal(res.status, 429);
+    assert.deepEqual(await res.json(), { error: { code: 'daily_limit', message: '今天的次數用完了，明天再試。' } });
+    await json(await put(h, u.access, randomUUID())); // 正式面試照常
+  });
+
   run('PUT 開場、POST end：回應形狀固定，重送相同', async ({ h }) => {
     const u = await user(h, 1), id = randomUUID(), want = { id, kind: 'interview', state: 'open', charged: false };
     assert.deepEqual(await json(await put(h, u.access, id)), want);

@@ -53,6 +53,7 @@ export const ERRORS = {
   not_found: { status: 404, message: '找不到這個項目。' },
   conflict: { status: 409, message: '這一場已經結束，或編號已用在別的用途。' },
   too_large: { status: 413, message: '內容太大。' },
+  daily_limit: { status: 429, message: '今天的次數用完了，明天再試。' },
   spend_limit: { status: 429, message: '已到費用上限，AI 暫停使用。' },
   too_fast: { status: 429, message: '送得太快了，請稍後再試。' },
   ai_failed: { status: 502, message: 'AI 沒有回應，請再試一次。' },

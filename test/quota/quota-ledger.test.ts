@@ -78,7 +78,7 @@ for (const where of ['同一個物件', '新舊兩個物件並存'] as const) {
   run(`練習今天只剩 1 次，兩台同時開（${where}）：只成功一次，不扣場`, async (h) => {
     const a = await h.account({ credits: 1 }), other = second(h, a);
     for (let i = 1; i < PRACTICE_PER_DAY; i++) await h.quota.end(a, (await open(h, a, 'practice')).grant.interview);
-    const won = passed(await h.overlap(() => open(h, a, 'practice'), () => open(h, a, 'practice', randomUUID(), other)), 'no_interviews_left');
+    const won = passed(await h.overlap(() => open(h, a, 'practice'), () => open(h, a, 'practice', randomUUID(), other)), 'daily_limit');
     assert.equal(won.length, 1);
     await h.quota.firstText(won[0]!.grant);
     await h.flush();
@@ -433,7 +433,7 @@ for (const [name, last] of [['換日', '2027-01-05'], ['換月', '2027-01-31'], 
     time.set(midnight - 1000);
     const a = await h.account({ credits: 1 }), { grant } = await open(h, a);
     for (let i = 0; i < PRACTICE_PER_DAY; i++) await h.quota.end(a, (await open(h, a, 'practice')).grant.interview);
-    await rejectsWith(open(h, a, 'practice'), 'no_interviews_left');
+    await rejectsWith(open(h, a, 'practice'), 'daily_limit');
     await h.quota.settle(grant, await ask(h, grant), usage(800), false);
     await rejectsWith(ask(h, grant, 201), 'spend_limit');
     time.set(midnight);
@@ -649,7 +649,7 @@ run('到期超過 7 天的場次從物件儲存清掉，資料庫留著；編號
 run('正式面試今天只剩 1 次，新舊兩個物件同時開：只成功一次', async (h) => {
   const a = await h.account({ credits: 50 }), other = h.twin(a);
   for (let i = 0; i < 19; i++) await h.quota.end(a, (await open(h, a)).grant.interview);
-  assert.equal(passed(await h.overlap(() => open(h, a), () => open(h, a, 'interview', randomUUID(), other)), 'no_interviews_left').length, 1);
+  assert.equal(passed(await h.overlap(() => open(h, a), () => open(h, a, 'interview', randomUUID(), other)), 'daily_limit').length, 1);
 });
 
 // ── 一直沒結算 ──

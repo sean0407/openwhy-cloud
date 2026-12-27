@@ -119,7 +119,7 @@ export function quotaContract(make: MakeQuota) {
     for (const r of all) if (r.status === 'rejected') { assert.ok(r.reason instanceof ApiError, String(r.reason)); assert.equal(r.reason.code, 'conflict'); }
   });
 
-  run('practice 每天 3 次，第 4 次 402；重送不算次數；別的帳號不受影響', async (h) => {
+  run('429 daily_limit：practice 每天 3 次，第 4 次拒絕，沒有場次的帳號也一樣；重送不算次數；別的帳號不受影響', async (h) => {
     const a = await h.account(), b = await h.account();
     for (let i = 0; i < 3; i++) {
       const id = randomUUID();
@@ -127,24 +127,24 @@ export function quotaContract(make: MakeQuota) {
       await open(h, a, 'practice', id);
       await h.quota.end(a, id);
     }
-    await rejectsWith(open(h, a, 'practice'), 'no_interviews_left');
+    await rejectsWith(open(h, a, 'practice'), 'daily_limit');
     await open(h, b, 'practice');
   });
 
-  run('practice 的「每天」是台灣時間：台北 00:00 才歸零，UTC 00:00 不歸零', async (h, time) => {
+  run('429 daily_limit：practice 的「每天」是台灣時間：台北 00:00 才歸零，UTC 00:00 不歸零', async (h, time) => {
     const a = await h.account();
     const three = async () => {
       for (let i = 0; i < 3; i++) await h.quota.end(a, (await open(h, a, 'practice')).grant.interview);
-      await rejectsWith(open(h, a, 'practice'), 'no_interviews_left');
+      await rejectsWith(open(h, a, 'practice'), 'daily_limit');
     };
     time.set(Date.parse('2027-01-05T15:59:00Z')); // 台北 1/5 23:59
     await three();
     time.set(Date.parse('2027-01-05T16:00:01Z')); // 台北 1/6 00:00
     await three();
     time.set(Date.parse('2027-01-06T00:00:01Z')); // UTC 換日，台北還是 1/6
-    await rejectsWith(open(h, a, 'practice'), 'no_interviews_left');
+    await rejectsWith(open(h, a, 'practice'), 'daily_limit');
     time.set(Date.parse('2027-01-06T15:59:59Z'));
-    await rejectsWith(open(h, a, 'practice'), 'no_interviews_left');
+    await rejectsWith(open(h, a, 'practice'), 'daily_limit');
   });
 
   run('prep：不扣場、沒有場次也能開、不占 interview 的場次', async (h) => {
@@ -177,30 +177,30 @@ export function quotaContract(make: MakeQuota) {
     assert.equal(all.filter((r) => r.status === 'fulfilled').length, 2);
   });
 
-  run('prep 每天 10 次，第 11 次 402；重送不算；和 practice 分開算；台北 00:00 歸零', async (h, time) => {
+  run('429 daily_limit：prep 每天 10 次，第 11 次拒絕；重送不算；和 practice 分開算；台北 00:00 歸零', async (h, time) => {
     const a = await h.account();
     time.set(Date.parse('2027-01-05T15:59:00Z'));
     await use(h, a, 'prep', 9);
     const tenth = await open(h, a, 'prep');
     await open(h, a, 'prep', tenth.grant.interview);
     await h.quota.end(a, tenth.grant.interview);
-    await rejectsWith(open(h, a, 'prep'), 'no_interviews_left');
+    await rejectsWith(open(h, a, 'prep'), 'daily_limit');
     await use(h, a, 'practice', 3);
-    await rejectsWith(open(h, a, 'practice'), 'no_interviews_left');
+    await rejectsWith(open(h, a, 'practice'), 'daily_limit');
     time.set(Date.parse('2027-01-05T16:00:01Z'));
     await use(h, a, 'prep', 10);
-    await rejectsWith(open(h, a, 'prep'), 'no_interviews_left');
+    await rejectsWith(open(h, a, 'prep'), 'daily_limit');
     time.set(Date.parse('2027-01-06T00:00:01Z'));
-    await rejectsWith(open(h, a, 'prep'), 'no_interviews_left');
+    await rejectsWith(open(h, a, 'prep'), 'daily_limit');
   });
 
-  run('interview 每天最多開 20 場，沒扣場也算，第 21 場 402；重送不算；別種和別人不受影響；台北 00:00 歸零', async (h, time) => {
+  run('429 daily_limit：interview 每天最多開 20 場，還有餘額、沒扣場也算，第 21 場拒絕；重送不算；別種和別人不受影響；台北 00:00 歸零', async (h, time) => {
     time.set(TAIPEI_MIDNIGHT - 60_000);
     const a = await h.account({ credits: 50 }), b = await h.account({ credits: 1 });
     await use(h, a, 'interview', 19);
     const last = await open(h, a);
     assert.deepEqual(await open(h, a, 'interview', last.grant.interview), last);
-    await rejectsWith(open(h, a), 'no_interviews_left');
+    await rejectsWith(open(h, a), 'daily_limit');
     assert.deepEqual(await open(h, a, 'interview', last.grant.interview), last, '到上限後，已經開的仍接得回來');
     await open(h, a, 'practice');
     await open(h, b);
@@ -208,6 +208,24 @@ export function quotaContract(make: MakeQuota) {
     await h.quota.end(a, last.grant.interview);
     await open(h, a);
     assert.equal(await h.left(a), 50);
+  });
+
+  run('滿 20 場又沒有餘額：先回 402 no_interviews_left，等到明天也沒用；隔天仍是 402', async (h, time) => {
+    time.set(TAIPEI_MIDNIGHT - 60_000);
+    const a = await h.account({ credits: 1 });
+    await use(h, a, 'interview', 19);
+    const last = (await open(h, a)).grant;
+    await h.quota.end(a, last.interview);
+    await rejectsWith(open(h, a), 'daily_limit'); // 還有 1 場
+    await h.quota.firstText(last);
+    await h.flush();
+    assert.equal(await h.left(a), 0);
+    await rejectsWith(open(h, a), 'no_interviews_left');
+    await use(h, a, 'practice', 3);
+    await rejectsWith(open(h, a, 'practice'), 'daily_limit'); // 練習不看餘額
+    time.set(TAIPEI_MIDNIGHT + 1000);
+    await rejectsWith(open(h, a), 'no_interviews_left');
+    await open(h, a, 'practice');
   });
 
   run('很久以前的場次編號仍不能重用', async (h, time) => {
