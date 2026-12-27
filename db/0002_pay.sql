@@ -66,7 +66,9 @@ create unique index on ow.pay_invoices (lower(relate_no));
 create table ow.pay_state (
   id boolean primary key default true check (id),
   swept_at timestamptz,
-  paused_until timestamptz
+  paused_until timestamptz,
+  -- 只有手機條碼驗證被擋：退款與發票照常
+  barcode_paused_until timestamptz
 );
 insert into ow.pay_state default values;
 
@@ -78,6 +80,13 @@ create table ow.pay_links (
   expires_at timestamptz not null
 );
 create index on ow.pay_links (account_id);
+
+-- 每次驗證手機條碼記一筆，只留一小時內的：每個帳號一小時最多 10 次。不存條碼
+create table ow.pay_barcode_checks (
+  account_id uuid not null references ow.accounts (id),
+  at timestamptz not null
+);
+create index on ow.pay_barcode_checks (account_id, at);
 
 -- 場次帳連到訂單。贈送的、扣場的沒有訂單
 alter table ow.credits
@@ -98,7 +107,7 @@ begin
 end $$;
 create trigger check_order_credit before insert on ow.credits for each row when (new.order_id is not null) execute function ow.check_order_credit();
 
--- 付款紀錄不能刪；下單的內容、綠界的編號、發票號碼存了就不能改。只有帳號、Email、手機條碼可以清成空的
+-- 付款紀錄不能刪；下單的內容、綠界的編號、發票號碼存了就不能改。授權單號只有還沒退成、而且同時留下紀錄時能更正（pay_set_auth）。只有帳號、Email、手機條碼可以清成空的
 create function ow.keep_payment() returns trigger language plpgsql set search_path = pg_catalog, pg_temp as $$
 declare o jsonb; n jsonb; k text;
 begin
@@ -107,12 +116,14 @@ begin
   foreach k in array array['id', 'order_id', 'trade_no', 'amount', 'carrier', 'created_at', 'relate_no'] loop
     if o -> k is distinct from n -> k then raise exception 'append_only'; end if;
   end loop;
-  foreach k in array array['ecpay_no', 'auth_no', 'number', 'issued_at'] loop
+  foreach k in array array['ecpay_no', 'number', 'issued_at'] loop
     if o ->> k is not null and o -> k is distinct from n -> k then raise exception 'append_only'; end if;
   end loop;
   foreach k in array array['account_id', 'email', 'barcode'] loop
     if n ->> k is not null and o -> k is distinct from n -> k then raise exception 'append_only'; end if;
   end loop;
+  if o ->> 'auth_no' is not null and o -> 'auth_no' is distinct from n -> 'auth_no'
+    and (o ->> 'status' in ('paid', 'refunding') and n -> 'closings' -> -1 ->> 'result' = 'auth_no' and n -> 'closings' -> -1 ->> 'auth_no' = n ->> 'auth_no') is not true then raise exception 'append_only'; end if;
   if tg_table_name = 'orders' and (select jsonb_agg(x order by i) from jsonb_array_elements(n -> 'closings') with ordinality c (x, i) where i <= jsonb_array_length(o -> 'closings'))
     is distinct from nullif(o -> 'closings', '[]') then raise exception 'append_only'; end if;
   return new;
@@ -168,11 +179,24 @@ begin
   if (p_carrier = 'ecpay' or (p_carrier = 'mobile' and p_barcode ~ '^/[0-9A-Z+.-]{7}$')) is not true then raise exception 'bad_carrier'; end if;
   -- 綠界的發票 Email 最多 80 字，等付了錢才發現就開不出來
   if length(v_email) > 80 then raise exception 'email_too_long'; end if;
-  if (select count(*) from ow.orders where account_id = ow.me() and status = 'pending') >= 5 then raise exception 'too_many_orders'; end if;
+  -- 只算最近一小時的：刷卡取消幾次的人等一下就能再買
+  if (select count(*) from ow.orders where account_id = ow.me() and status = 'pending' and created_at > p_now - interval '1 hour') >= 5 then raise exception 'too_many_orders'; end if;
   -- 排程停了，漏掉的通知補不回、發票也不會開，所以不收新的錢
   if not exists (select 1 from ow.pay_state where swept_at >= p_now - interval '60 minutes') then raise exception 'pay_stopped'; end if;
   insert into ow.orders (account_id, email, carrier, barcode, created_at) values (ow.me(), v_email, p_carrier, case when p_carrier = 'mobile' then p_barcode end, p_now) returning * into o;
   return o;
+end $$;
+
+-- 要不要去問綠界這個手機條碼：true 就記一次，提交之後再問；暫停中是 false，不問也不算。一小時內滿 10 次丟 too_many_checks，被擋的不算次數
+create function ow.pay_check_barcode(p_now timestamptz) returns boolean language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+begin
+  perform 1 from ow.accounts where id = ow.me() and disabled_at is null for no key update;
+  if not found then raise exception 'signed_out'; end if;
+  if ow.pay_paused(p_now) then return false; end if;
+  delete from ow.pay_barcode_checks where account_id = ow.me() and at <= p_now - interval '1 hour';
+  if (select count(*) from ow.pay_barcode_checks where account_id = ow.me()) >= 10 then raise exception 'too_many_checks'; end if;
+  insert into ow.pay_barcode_checks (account_id, at) values (ow.me(), p_now);
+  return true;
 end $$;
 
 -- 還沒扣、但可能會扣的 interview 有幾場。資料庫看不到帳號物件記憶體裡在途的題，所以寧可多算：
@@ -276,9 +300,9 @@ language sql volatile security definer set search_path = pg_catalog, pg_temp as 
           when p_kind = 'pending' and o.created_at <= p_now - interval '1 hour' then interval '1 hour' else interval '10 minutes' end
       order by coalesce(o.tried_at, o.created_at) limit 1 for no key update skip locked)
     returning u.id, u.trade_no, u.amount, u.status, u.ecpay_no, u.auth_no, u.tries, u.created_at, u.paid_at $$;
--- 綠界要求暫停中。不經過 pay_next 的要求（下單時驗證手機條碼）送出前要先看
+-- 現在不能驗證手機條碼：綠界要求全部暫停，或只有條碼驗證被擋。開發票時要再驗證一次的，送出前也要先看
 create function ow.pay_paused(p_now timestamptz) returns boolean language sql stable security definer set search_path = pg_catalog, pg_temp as $$
-  select exists (select 1 from ow.pay_state where paused_until > p_now) $$;
+  select exists (select 1 from ow.pay_state where paused_until > p_now or barcode_paused_until > p_now) $$;
 -- 退款完成。沒送過發票的就不用開；送過的（不管有沒有開成）留給 pay_invoice_next
 create function ow.pay_refunded(p_order uuid, p_now timestamptz) returns boolean language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare v_status text;
@@ -362,10 +386,14 @@ create function ow.pay_swept(p_now timestamptz) returns void language sql volati
     select o.id from ow.orders o left join ow.pay_invoices v on v.order_id = o.id where (o.email is not null or o.barcode is not null)
       and ((o.status = 'paid' and v.status = 'issued' and o.paid_at <= p_now - interval '168 hours') or (o.status = 'refunded' and v.status in ('void', 'allowance', 'none')) or (o.status in ('failed', 'expired') and o.created_at <= p_now - interval '30 days'))
     for no key update of o skip locked);
+  delete from ow.pay_barcode_checks where at <= p_now - interval '1 hour';
   update ow.pay_state set swept_at = p_now $$;
 -- 綠界回 403：30 分鐘內 pay_next 與 pay_invoice_next 都不給工作。每筆自己的重試時間不動
 create function ow.pay_pause(p_now timestamptz) returns void language sql volatile security definer set search_path = pg_catalog, pg_temp as $$
   update ow.pay_state set paused_until = p_now + interval '30 minutes' $$;
+-- 驗證手機條碼時綠界回 403：只停條碼驗證
+create function ow.pay_pause_barcode(p_now timestamptz) returns void language sql volatile security definer set search_path = pg_catalog, pg_temp as $$
+  update ow.pay_state set barcode_paused_until = p_now + interval '30 minutes' $$;
 
 -- 給排程與營運：卡超過 24 小時的退款（refund）與該開、該作廢的發票（invoice），以及退款要用的授權單號找了 1 小時還沒有的（auth）。只有訂單編號，沒有帳號與個資
 create function ow.pay_stuck(p_now timestamptz) returns table (kind text, trade_no text, since timestamptz) language sql stable security definer set search_path = pg_catalog, pg_temp as $$
@@ -378,12 +406,12 @@ create function ow.pay_stuck(p_now timestamptz) returns table (kind text, trade_
 
 -- 營運動手都要有理由，連同時間、帳號、做了什麼記進訂單。
 -- p_now 是營運人員自己填的（填晚一點就能跳過 5 分鐘），所以另外記資料庫的時間 db_at，亂填看得出來
-create function ow.pay_note(p_order uuid, p_result text, p_reason text, p_now timestamptz) returns void language plpgsql set search_path = pg_catalog, pg_temp as $$
+create function ow.pay_note(p_order uuid, p_result text, p_reason text, p_now timestamptz, p_more jsonb default '{}') returns void language plpgsql set search_path = pg_catalog, pg_temp as $$
 declare v_reason text := btrim(normalize(p_reason, NFKC), E' \t\r\n');
 begin
   if p_now is null then raise exception 'pay_mismatch'; end if;
   if (v_reason ~ '[^\s\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]' and length(v_reason) <= 500) is not true then raise exception 'bad_reason'; end if;
-  update ow.orders set closings = closings || jsonb_build_object('at', p_now, 'db_at', now(), 'by', session_user, 'result', p_result, 'reason', v_reason) where id = p_order;
+  update ow.orders set closings = closings || (jsonb_build_object('at', p_now, 'db_at', now(), 'by', session_user, 'result', p_result, 'reason', v_reason) || p_more) where id = p_order;
 end $$;
 -- 只給營運：人到綠界後台看過，確定錢退了（true）或一毛都沒退（false，場次加回來）。
 -- 剛被領走的不給結：那一次可能正在送，結成「沒退」之後又退成功，場次和錢就都給了。帳號已刪除的不能結成沒退
@@ -400,15 +428,22 @@ begin
   perform ow.pay_note(o.id, case when p_refunded then 'refunded' else 'not_refunded' end, p_reason, p_now);
   if p_refunded then perform ow.pay_refunded(o.id, p_now); else perform ow.pay_refund_failed(o.id, o.tries); end if;
 end $$;
--- 只給營運：把後台看到的授權單號補上去，退款由排程接著做。已經有的不能改
+-- 只給營運：把後台看到的授權單號補上去，退款由排程接著做。人補的填錯了、還沒退成，可以再執行一次更正；綠界給的不能改。
+-- 別張訂單已經有的單號不收（前面補零的算同一個），不然會把別張的退款看成這一張的。auth_no 不加唯一索引：綠界回重複的值時，付款還是要記得進去
 create function ow.pay_set_auth(p_trade_no text, p_auth_no text, p_reason text, p_now timestamptz) returns void language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare o ow.orders;
 begin
   if (p_auth_no ~ '^[0-9]{1,12}$') is not true then raise exception 'pay_mismatch'; end if;
+  -- 兩個人同時把同一個單號填進兩張訂單：一個一個來，後面的才看得到前面的
+  perform pg_advisory_xact_lock(hashtextextended('pay_set_auth', 0));
   select * into o from ow.orders where trade_no = p_trade_no for no key update;
   if not found then raise exception 'not_found'; end if;
-  if o.status not in ('paid', 'refunding') or o.auth_no is not null then raise exception 'auth_state'; end if;
-  perform ow.pay_note(o.id, 'auth_no', p_reason, p_now);
+  -- 原本是空的才能由人補，所以有補過的紀錄，現在的單號就是人填的
+  if o.status not in ('paid', 'refunding') or (o.auth_no is not null and not o.closings @> '[{"result": "auth_no"}]') then raise exception 'auth_state'; end if;
+  -- 正拿舊的單號去問或退：等那一次結束，不然舊單號的結果會算到更正後的這一張
+  if o.auth_no is not null and o.status = 'refunding' and o.tried_at > p_now - interval '5 minutes' then raise exception 'refund_busy'; end if;
+  if exists (select 1 from ow.orders where id <> o.id and ltrim(auth_no, '0') = ltrim(p_auth_no, '0')) then raise exception 'auth_taken'; end if;
+  perform ow.pay_note(o.id, 'auth_no', p_reason, p_now, jsonb_build_object('auth_no', p_auth_no));
   update ow.orders set auth_no = p_auth_no where id = o.id;
 end $$;
 -- 只給營運：這張發票改存綠界載具，由排程重開
@@ -461,6 +496,7 @@ begin
     on conflict (day) do update set micros = d.micros + excluded.micros;
 
   delete from ow.pay_links where account_id = v_me;
+  delete from ow.pay_barcode_checks where account_id = v_me;
   delete from ow.logins where account_id = v_me;
   delete from ow.credits where account_id = v_me;
   delete from ow.interviews where account_id = v_me;
@@ -478,6 +514,7 @@ $$;
 alter table ow.pay_invoices enable row level security;
 alter table ow.pay_state enable row level security;
 alter table ow.pay_links enable row level security;
+alter table ow.pay_barcode_checks enable row level security;
 
 revoke all on all functions in schema ow from public;
 -- 網站讀得到自己的訂單，但讀不到結案紀錄；一欄都寫不進
@@ -488,9 +525,9 @@ create policy admin_all on ow.pay_invoices to ow_admin using (true);
 create policy admin_all on ow.pay_state to ow_admin using (true);
 
 grant execute on function ow.pay_link(text, timestamptz), ow.pay_open(text, text, timestamptz), ow.pay_who(text, timestamptz),
-  ow.pay_start(text, text, timestamptz), ow.pay_refund_block(uuid, timestamptz), ow.pay_orders(timestamptz), ow.pay_unfinished(), ow.pay_refund(uuid, timestamptz) to ow_app;
+  ow.pay_check_barcode(timestamptz), ow.pay_start(text, text, timestamptz), ow.pay_refund_block(uuid, timestamptz), ow.pay_orders(timestamptz), ow.pay_unfinished(), ow.pay_refund(uuid, timestamptz) to ow_app;
 grant execute on function ow.pay_paid(text, integer, text, text, timestamptz, timestamptz), ow.pay_unpaid(text, text, timestamptz), ow.pay_next(timestamptz, text), ow.pay_paused(timestamptz), ow.pay_refunded(uuid, timestamptz),
   ow.pay_refund_failed(uuid, integer), ow.pay_invoice_next(timestamptz), ow.pay_invoice_done(uuid, integer, text, text, timestamptz), ow.pay_invoice_to_ecpay(uuid, integer, timestamptz),
-  ow.pay_swept(timestamptz), ow.pay_pause(timestamptz), ow.pay_stuck(timestamptz) to ow_pay;
+  ow.pay_swept(timestamptz), ow.pay_pause(timestamptz), ow.pay_pause_barcode(timestamptz), ow.pay_stuck(timestamptz) to ow_pay;
 grant execute on function ow.pay_stuck(timestamptz), ow.pay_close_refund(text, boolean, text, timestamptz), ow.pay_set_auth(text, text, text, timestamptz),
   ow.pay_invoice_ecpay(text, text, timestamptz), ow.pay_invoice_by_hand(text, text, text, timestamptz, text, timestamptz) to ow_ops;

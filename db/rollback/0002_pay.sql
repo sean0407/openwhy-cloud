@@ -49,11 +49,11 @@ $$;
 drop trigger check_order_credit on ow.credits;
 drop trigger keep_payment on ow.orders;
 drop trigger keep_rows on ow.orders;
-drop table ow.pay_links, ow.pay_invoices, ow.pay_state;
+drop table ow.pay_links, ow.pay_barcode_checks, ow.pay_invoices, ow.pay_state;
 drop function ow.pay_link, ow.pay_open, ow.pay_who, ow.pay_start, ow.pay_orders, ow.pay_refund, ow.pay_refund_block, ow.pay_held,
   ow.pay_paid, ow.pay_unpaid, ow.pay_next, ow.pay_refunded, ow.pay_refund_failed, ow.pay_invoice_next, ow.pay_invoice_done,
   ow.pay_swept, ow.pay_pause, ow.pay_stuck, ow.pay_close_refund, ow.pay_forget, ow.check_order_credit, ow.keep_payment,
-  ow.pay_unfinished, ow.pay_paused, ow.pay_invoice_to_ecpay, ow.pay_note, ow.pay_set_auth, ow.pay_invoice_ecpay, ow.pay_invoice_by_hand;
+  ow.pay_unfinished, ow.pay_paused, ow.pay_invoice_to_ecpay, ow.pay_note, ow.pay_set_auth, ow.pay_invoice_ecpay, ow.pay_invoice_by_hand, ow.pay_check_barcode, ow.pay_pause_barcode;
 
 alter table ow.credits drop column order_id;
 -- 只用到這些欄位的檢查與索引會一起消失

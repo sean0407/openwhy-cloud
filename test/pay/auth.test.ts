@@ -56,6 +56,10 @@ check('填成同一商店幾天後另一筆、已經退掉的付款：不當成�
   await stays(w, o);
   const { stuck } = await w.sweep();
   assert.deepEqual(stuck.map((s) => [s.kind, s.trade_no]), [['refund', o.t.no]]);
+  // 剛拿舊的單號去問：那一次的結果還沒回來，先不能換
+  await raises(w.setAuth(o, String(o.t.auth), '更正'), 'refund_busy');
+  assert.equal((await notes(w, o)).length, 1);
+  w.later(6 * MIN);
   await raises(w.setAuth(o, String(o.t.auth), ' '), 'bad_reason');
   await w.setAuth(o, String(o.t.auth), '更正');
   assert.deepEqual(await notes(w, o), [['ow_test_ops', 'auth_no', String(x.auth), '看錯一行'], ['ow_test_ops', 'auth_no', String(o.t.auth), '更正']]);
