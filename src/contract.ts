@@ -1,0 +1,87 @@
+// CONTRACT.md 的型別、錯誤代碼與上限。只有定義，沒有功能。
+
+export type Account = { id: string; email: string };
+export type InterviewKind = 'interview' | 'practice';
+
+/** expiresAt：epoch 毫秒 */
+export type Grant = { interview: string; account: string; expiresAt: number };
+
+/** micros＝百萬分之一美元 */
+export type Usage = { model: string; input: number; output: number; cacheRead: number; cacheWrite: number; micros: number };
+
+/** 通過檢查、可以轉送的 messages 內容；除了這幾個欄位不得有別的 */
+export type Checked = {
+  model: string;
+  max_tokens: number;
+  stream: true;
+  messages: unknown[];
+  system?: unknown;
+  thinking?: unknown;
+  output_config?: unknown;
+};
+
+export interface Auth {
+  /** 只查記憶體狀態，不查資料庫 */
+  identify(request: Request): Promise<Account | null>;
+}
+
+export interface Quota {
+  /** 可以查資料庫 */
+  open(a: Account, id: string, kind: InterviewKind): Promise<{ grant: Grant; charged: boolean }>;
+  /** 每題呼叫；不查資料庫；不行就丟 ApiError */
+  allow(g: Grant): Promise<void>;
+  /** 扣場；可重複呼叫，只算一次；失敗要能補做，不擋住文字 */
+  firstText(g: Grant): Promise<void>;
+  /** 記費用；在回應結束後做 */
+  settle(g: Grant, usage: Usage): Promise<void>;
+  end(a: Account, id: string): Promise<{ charged: boolean }>;
+}
+
+export interface Relay {
+  send(g: Grant, body: Checked, signal: AbortSignal): Promise<Response>;
+}
+
+export const ERRORS = {
+  bad_request: { status: 400, message: '送出的內容不對。' },
+  signed_out: { status: 401, message: '請重新登入。' },
+  no_interviews_left: { status: 402, message: '場次已經用完。' },
+  not_found: { status: 404, message: '找不到這個項目。' },
+  conflict: { status: 409, message: '這一場已經結束，或編號已用在別的用途。' },
+  too_large: { status: 413, message: '內容太大。' },
+  spend_limit: { status: 429, message: '已到費用上限，AI 暫停使用。' },
+  too_fast: { status: 429, message: '送得太快了，請稍後再試。' },
+  ai_failed: { status: 502, message: 'AI 沒有回應，請再試一次。' },
+} as const;
+
+export type ErrorCode = keyof typeof ERRORS;
+
+/** 錯誤回應固定是 {"error":{"code","message"}} */
+export type ErrorBody = { error: { code: ErrorCode; message: string } };
+
+/** 已經開始轉送後才出錯時，送出這一段然後結束 */
+export const STREAM_ERROR = 'event: error\ndata: {"type":"error","error":{"type":"ai_failed"}}\n\n';
+
+export class ApiError extends Error {
+  status: number;
+  code: ErrorCode;
+  /** too_fast 時的 retry-after 秒數 */
+  retryAfter?: number;
+  constructor(code: ErrorCode, message: string = ERRORS[code].message, retryAfter?: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = code;
+    this.status = ERRORS[code].status;
+    if (retryAfter !== undefined) this.retryAfter = retryAfter;
+  }
+}
+
+export const MODELS: readonly string[] = ['claude-sonnet-5-6', 'claude-haiku-5-5'];
+export const MESSAGE_FIELDS = ['model', 'max_tokens', 'system', 'messages', 'stream', 'thinking', 'output_config'] as const;
+export const MAX_TOKENS = 2048;
+export const MAX_BODY_BYTES = 6 * 1024 * 1024;
+export const MAX_OPEN_INTERVIEWS = 2;
+export const PRACTICE_PER_DAY = 3;
+/** 「每天」以台灣時間計 */
+export const DAY_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
+export const INTERVIEW_MS = 4 * 60 * 60 * 1000;
+export const CODE_MS = 60 * 1000;

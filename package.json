@@ -1,0 +1,23 @@
+{
+  "name": "openwhy-cloud",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "test:contract": "node --test test/contract/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "postgres": "^4.4.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "@types/node": "^24.19.5",
+    "embedded-postgres": "^19.0.0-beta.20",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.177.0"
+  }
+}
