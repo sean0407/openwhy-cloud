@@ -127,9 +127,56 @@ check('一小時內最多 5 張待付款，說稍後再試；別人不受影響�
   await full(w);
   assert.equal((await w.root`select 1 from ow.orders where account_id = ${w.a.id} and status = 'pending'`).length, 8);
 });
-check('已付款、付款失敗的不算待付款', async (w) => {
+check('已付款、付款失敗的不算那 5 張', async (w) => {
   for (let i = 0; i < 3; i++) await w.paid();
   for (let i = 0; i < 4; i++) { const o = await w.order(); await w.notify(w.ec.notice(w.ec.decline(o.t))); }
   for (let i = 0; i < 5; i++) await w.order();
   await full(w);
+});
+const count = async (w: World) => (await w.root`select 1 from ow.orders where account_id = ${w.a.id}`).length;
+const decline = async (w: World, o: { t: Parameters<World['ec']['decline']>[0] }) => { assert.equal(await w.notify(w.ec.notice(w.ec.decline(o.t))), '1|OK'); };
+/** 稍後再試，而且沒有留下訂單 */
+async function later(w: World) {
+  const n = await count(w), p = await w.buy(), en = await w.buy({}, w.a, 'en');
+  assert.deepEqual([p.status, en.status], [409, 409]);
+  assert.match(alertIn(p.html)!, /稍後再試/);
+  assert.match(alertIn(en.html)!, /try again later/i);
+  assert.equal(await count(w), n);
+}
+check('24 小時內沒付成的最多 20 張：待付款、失敗、逾時合計；別人不受影響；滿 24 小時就空出來', async (w) => {
+  // 5 張先下單、後來逾時，再加 11 張失敗、4 張待付款
+  for (let i = 0; i < 5; i++) await w.order();
+  const first = w.now();
+  w.later(2 * HOUR);
+  for (let i = 0; i < 11; i++) await decline(w, await w.order());
+  await w.root`update ow.orders set status = 'expired' where account_id = ${w.a.id} and status = 'pending'`;
+  for (let i = 0; i < 4; i++) await w.order();
+  assert.deepEqual((await w.root`select status, count(*)::int as n from ow.orders where account_id = ${w.a.id} group by 1 order by 1`).map((r) => [r.status, r.n]), [['expired', 5], ['failed', 11], ['pending', 4]]);
+  await w.alive();
+  await later(w);
+  await w.order({}, await w.person());
+  w.later(first + 24 * HOUR - MIN - w.now() - 5 * MIN); // 最早的 5 張還差幾分鐘
+  await w.alive();
+  await later(w);
+  w.later(7 * MIN);
+  for (let i = 0; i < 5; i++) await w.order();
+  await w.alive();
+  await later(w);
+});
+check('付成的不算那 20 張；失敗的後來付成，也空出一張', async (w) => {
+  for (let i = 0; i < 2; i++) await w.paid();
+  const all = [];
+  for (let i = 0; i < 20; i++) { const o = await w.order(); await decline(w, o); all.push(o); }
+  await later(w);
+  assert.equal(await w.notify(w.ec.notice(w.ec.pay(all[0]!.t))), '1|OK');
+  await w.order();
+  await w.alive();
+  await later(w);
+});
+check('第 20 張還沒提交時又下一張：要等，然後說稍後再試', async (w) => {
+  for (let i = 0; i < 19; i++) await decline(w, await w.order());
+  await w.alive();
+  const [x, y] = await overlap(w.pg, 'orders', () => w.buy(), () => w.buy());
+  assert.deepEqual([value(x).status, value(y).status], [200, 409]);
+  assert.equal(await count(w), 20);
 });

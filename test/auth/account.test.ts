@@ -206,7 +206,7 @@ check('隔離：拿別人的帳號編號拼自己的憑證，認不出任何人�
 const erase = (h: RealHarness, p: Person, confirm: unknown = p.user.email) => h.handle(bearer(p.t.access, 'DELETE', '/v1/me', { confirm }));
 /** 刪除後可以留下的列，和那些列可以有值的欄位。沒列到的表一列都不能留；付款加欄位時，依法要留的寫在這裡 */
 const KEPT: Record<string, string[]> = {
-  orders: ['id', 'created_at', 'trade_no', 'amount', 'status', 'carrier', 'ecpay_no', 'auth_no', 'paid_at', 'refund_at', 'refunded_at', 'auth_bad_at', 'tried_at', 'tries', 'closings'],
+  orders: ['id', 'created_at', 'trade_no', 'amount', 'status', 'carrier', 'ecpay_no', 'auth_no', 'paid_at', 'refund_at', 'refunded_at', 'auth_bad_at', 'auth_by_hand', 'tried_at', 'tries', 'closings'],
   audit: ['id', 'action', 'created_at'], deleted_spend: ['day', 'micros'],
 };
 

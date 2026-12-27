@@ -1,7 +1,7 @@
 // 下單、付款通知、排程補查。寫功能的人不能改 test/pay。
 import assert from 'node:assert/strict';
 import { form, signed, PATH, type Fields } from './ecpay.ts';
-import { DAY, HOUR, MIN, PRICE, alertIn, denied, formTo, overlap, suite, value, words } from './kit.ts';
+import { DAY, HOUR, MIN, PRICE, alertIn, denied, formTo, overlap, suite, value, words, type World } from './kit.ts';
 
 const check = suite();
 
@@ -240,6 +240,37 @@ check('回頭查失敗的，排在退款與待付款後面', async (w) => {
   const from = w.ec.calls.length;
   await w.sweep();
   assert.deepEqual([...new Set(w.ec.calls.slice(from).filter((c) => !c.path.startsWith('/B2C')).map((c) => (c.path === PATH.query ? c.ref : 'refund')))], ['refund', fresh.t.no, old.t.no]);
+});
+/** 一個帳號 n 張失敗的，都過了 12 小時、還沒回頭查過；older：再早幾分鐘下單 */
+async function lates(w: World, who: World['a'], n: number, older: number) {
+  const nos: string[] = [];
+  for (let i = 0; i < n; i++) nos.push((await w.root`insert into ow.orders (account_id, email, status, created_at) values (${who.id}, ${who.email}, 'failed', ${new Date(w.now() - 13 * HOUR - (older + i) * MIN)}) returning trade_no`)[0]!.trade_no);
+  return nos;
+}
+/** 領 n 張 late 的工作，看輪到誰 */
+async function turns(w: World, n: number, owner: Record<string, string>) {
+  let out = '';
+  for (let i = 0; i < n; i++) out += owner[(await w.sys((tx) => tx`select trade_no from ow.pay_next(${new Date(w.now() + i)}, 'late')`))[0]?.trade_no] ?? '-';
+  return out;
+}
+const mark = (...all: [string, string[]][]) => Object.fromEntries(all.flatMap(([k, nos]) => nos.map((no) => [no, k])));
+check('回頭查失敗的按帳號輪流：一個人再多張、再早，也不會讓別人等；每張都輪得到', async (w) => {
+  const b = await w.person(), c = await w.person();
+  const owner = mark(['a', await lates(w, w.a, 8, 100)], ['b', await lates(w, b, 2, 10)], ['c', await lates(w, c, 1, 0)]);
+  const got = await turns(w, 12, owner);
+  assert.deepEqual([...got.slice(0, 3)].sort(), ['a', 'b', 'c']);
+  assert.deepEqual([...got.slice(3, 5)].sort(), ['a', 'b']);
+  assert.equal(got.slice(5), 'aaaaaa-');
+  // 隔一輪：上次最早輪到的帳號先
+  w.later(13 * HOUR);
+  assert.deepEqual([...(await turns(w, 3, owner))].sort(), ['a', 'b', 'c']);
+});
+check('已刪除的帳號合起來算一個，輪流時不會占滿', async (w) => {
+  const gone = [];
+  for (let i = 0; i < 4; i++) { const p = await w.person(); gone.push(...await lates(w, p, 1, 100)); await w.remove(p); }
+  const owner = mark(['x', gone], ['a', await lates(w, w.a, 2, 0)]);
+  const got = await turns(w, 7, owner);
+  assert.deepEqual([[...got.slice(0, 2)].sort(), [...got.slice(2, 4)].sort(), got.slice(4)], [['a', 'x'], ['a', 'x'], 'xx-']);
 });
 // ── 授權單號（退款要用）：文件對「查詢訂單會不會回」的說法不一，兩種都要能用 ──
 check('查詢的回覆有授權單號就存起來', async (w) => {

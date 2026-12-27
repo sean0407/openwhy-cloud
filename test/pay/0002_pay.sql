@@ -34,8 +34,10 @@ alter table ow.orders
   add column paid_at timestamptz,
   add column refund_at timestamptz,
   add column refunded_at timestamptz,
-  -- 退款時查到授權單號是別筆的（授權時間和付款時間對不上）：第一次發現的時間。更正單號或重新按退款時清掉
+  -- 退款時發現授權單號要人確認（授權時間和付款時間對不上，或人補的單號在明細上已經取消或退了）：第一次發現的時間。更正單號或重新按退款時清掉
   add column auth_bad_at timestamptz,
+  -- 授權單號是人補的（ow.pay_set_auth），不是綠界給的：明細說已經取消或退了，也不能自動當成退完
+  add column auth_by_hand boolean not null default false,
   -- 上一次問綠界或送退款的時間與第幾次：同一筆不會同時送兩次，舊的一次晚回來也認得出來
   add column tried_at timestamptz,
   add column tries integer not null default 0,
@@ -183,6 +185,8 @@ begin
   if length(v_email) > 80 then raise exception 'email_too_long'; end if;
   -- 只算最近一小時的：刷卡取消幾次的人等一下就能再買
   if (select count(*) from ow.orders where account_id = ow.me() and status = 'pending' and created_at > p_now - interval '1 hour') >= 5 then raise exception 'too_many_orders'; end if;
+  -- 沒付成的（待付款、失敗、逾時合計）一天最多 20 張：排程要一張一張回頭查，一個人不能占滿
+  if (select count(*) from ow.orders where account_id = ow.me() and status in ('pending', 'failed', 'expired') and created_at > p_now - interval '24 hours') >= 20 then raise exception 'too_many_orders'; end if;
   -- 排程停了，漏掉的通知補不回、發票也不會開，所以不收新的錢
   if not exists (select 1 from ow.pay_state where swept_at >= p_now - interval '60 minutes') then raise exception 'pay_stopped'; end if;
   insert into ow.orders (account_id, email, carrier, barcode, created_at) values (ow.me(), v_email, p_carrier, case when p_carrier = 'mobile' then p_barcode end, p_now) returning * into o;
@@ -292,7 +296,7 @@ end $$;
 -- 排程：領一筆該問綠界的，沒有就 0 列。分三類領，待付款再多也不會擋到別類：refund 退款處理中的，每 10 分鐘；
 -- pending 待付款的，下單一小時內每 10 分鐘、之後每小時；late 下單 7 天內失敗或逾時的，每 12 小時（可能其實付了）。
 -- 同一類裡最久沒問的先。鎖著的跳過，不等。綠界要求暫停時一律不給。不回 Email、手機條碼與帳號
-create function ow.pay_next(p_now timestamptz, p_kind text) returns table (id uuid, trade_no text, amount integer, status text, ecpay_no text, auth_no text, tries integer, created_at timestamptz, paid_at timestamptz)
+create function ow.pay_next(p_now timestamptz, p_kind text) returns table (id uuid, trade_no text, amount integer, status text, ecpay_no text, auth_no text, auth_by_hand boolean, tries integer, created_at timestamptz, paid_at timestamptz)
 language sql volatile security definer set search_path = pg_catalog, pg_temp as $$
   update ow.orders u set tried_at = p_now, tries = u.tries + 1 where u.id = (
     select o.id from ow.orders o where not exists (select 1 from ow.pay_state where paused_until > p_now)
@@ -300,8 +304,11 @@ language sql volatile security definer set search_path = pg_catalog, pg_temp as 
           when 'late' then o.status in ('failed', 'expired') and o.created_at > p_now - interval '7 days' else false end
         and coalesce(o.tried_at, o.created_at) <= p_now - case when p_kind = 'late' then interval '12 hours'
           when p_kind = 'pending' and o.created_at <= p_now - interval '1 hour' then interval '1 hour' else interval '10 minutes' end
-      order by coalesce(o.tried_at, o.created_at) limit 1 for no key update skip locked)
-    returning u.id, u.trade_no, u.amount, u.status, u.ecpay_no, u.auth_no, u.tries, u.created_at, u.paid_at $$;
+      -- late 按帳號輪流：最久沒輪到的帳號先，同一個帳號裡最久沒查的先。已刪除的帳號合起來算一個
+      order by case when p_kind = 'late' then (select max(s.tried_at) from ow.orders s where s.account_id is not distinct from o.account_id
+          and s.status in ('failed', 'expired') and s.created_at > p_now - interval '7 days') end nulls first,
+        coalesce(o.tried_at, o.created_at) limit 1 for no key update skip locked)
+    returning u.id, u.trade_no, u.amount, u.status, u.ecpay_no, u.auth_no, u.auth_by_hand, u.tries, u.created_at, u.paid_at $$;
 -- 現在不能驗證手機條碼：綠界要求全部暫停，或只有條碼驗證被擋。開發票時要再驗證一次的，送出前也要先看
 create function ow.pay_paused(p_now timestamptz) returns boolean language sql stable security definer set search_path = pg_catalog, pg_temp as $$
   select exists (select 1 from ow.pay_state where paused_until > p_now or barcode_paused_until > p_now) $$;
@@ -454,7 +461,7 @@ begin
   if o.auth_no is not null and o.status = 'refunding' and o.tried_at > p_now - interval '5 minutes' then raise exception 'refund_busy'; end if;
   if exists (select 1 from ow.orders where id <> o.id and ltrim(auth_no, '0') = ltrim(p_auth_no, '0')) then raise exception 'auth_taken'; end if;
   perform ow.pay_note(o.id, 'auth_no', p_reason, p_now, jsonb_build_object('auth_no', p_auth_no));
-  update ow.orders set auth_no = p_auth_no, auth_bad_at = null where id = o.id;
+  update ow.orders set auth_no = p_auth_no, auth_by_hand = true, auth_bad_at = null where id = o.id;
 end $$;
 -- 只給營運：這張發票改存綠界載具，由排程重開
 create function ow.pay_invoice_ecpay(p_trade_no text, p_reason text, p_now timestamptz) returns void language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
