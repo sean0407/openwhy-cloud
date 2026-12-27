@@ -707,6 +707,65 @@ run('到期記帳和晚到的結算同時：只記一次', async (h, time) => {
   assert.equal(await h.spent(a), 300);
 });
 
+run('時鐘倒退後才放行、又一直沒結算：費用算在較晚那天，個人和全站都占額度，而且只算一次', async (h, time) => {
+  const midnight = Date.parse('2027-01-31T16:00:00Z');
+  time.set(midnight + 1000);
+  const a = await h.account({ credits: 1 }), b = await h.account({ credits: 1 });
+  const ga = (await open(h, a)).grant, gb = (await open(h, b)).grant;
+  await h.quota.settle(ga, await ask(h, ga), usage(100), false); // 兩邊都到過 2/1
+  time.set(midnight - 30 * 60_000);
+  const lost = await ask(h, ga, 600);
+  time.advance(CALL_MS + 1000); // 到期時仍是 1/31
+  await rejectsWith(ask(h, gb, 301), 'spend_limit'); // 全站自己先記
+  await rejectsWith(ask(h, ga, 301), 'spend_limit');
+  await h.flush();
+  await h.quota.settle(ga, lost, usage(600), false);
+  await h.flush();
+  const days = async () => [await h.spentOn('2027-01-31'), await h.spentOn('2027-02-01')];
+  assert.deepEqual(await days(), [0, 700]);
+  for (const at of [time.now(), midnight + 60_000]) { // 時鐘追回來之後也一樣
+    time.set(at);
+    for (const g of [ga, gb]) {
+      await rejectsWith(ask(h, g, 301), 'spend_limit');
+      await h.quota.settle(g, await ask(h, g, 300), null, false);
+    }
+  }
+  await h.flush();
+  assert.deepEqual(await days(), [0, 700]);
+}, { perAccountMicros: 1000, globalMicros: 1000 });
+
+// 預扣 600。全站恢復後先照預扣記，帳號端存著的帳才送到
+for (const when of ['到期前', '到期後'] as const) {
+  for (const actual of [900, 200]) {
+    run(`全站連不上超過 10 分鐘，實際 ${actual} 在${when}結算、恢復後才送到：全站${actual > 600 ? '只補到實際金額' : '已照預扣記的不退'}，重送也不再算`, async (h, time) => {
+      const a = await h.account({ credits: 1 }), b = await h.account({ credits: 1 });
+      const ga = (await open(h, a)).grant, gb = (await open(h, b)).grant, call = await ask(h, ga, 600);
+      const settle = () => h.quota.settle(ga, call, usage(actual), false);
+      /** 全站今天剛好記了 n */
+      const site = async (n: number) => {
+        await rejectsWith(ask(h, gb, 1001 - n), 'spend_limit');
+        await h.quota.settle(gb, await ask(h, gb, 1000 - n), null, false);
+      };
+      h.siteDown(true);
+      if (when === '到期前') await settle();
+      time.advance(CALL_MS + 1000);
+      if (when === '到期後') { await h.flush(); await settle(); }
+      h.siteDown(false);
+      await site(600);
+      await h.siteRestart(); // 記過哪幾題要存得住
+      await h.flush();
+      await site(Math.max(600, actual));
+      await settle();
+      await h.flush();
+      await site(Math.max(600, actual));
+      // 帳號端及時結算的就是實際金額；到期後才結算的，自己也照預扣記過
+      const own = when === '到期前' ? actual : Math.max(600, actual);
+      assert.equal(await h.spent(a), own);
+      await rejectsWith(ask(h, ga, 951 - own), 'spend_limit');
+    }, { perAccountMicros: 950, globalMicros: 1000 });
+  }
+}
+
 // ── 鬧鐘和登入模組共用 ──
 
 run('登入模組有待補、看到已有更早的鬧鐘就沒另設：場次模組做完後鬧鐘仍在，也不延後；別人存的東西不動', async (h) => {
