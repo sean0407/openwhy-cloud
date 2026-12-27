@@ -3,12 +3,14 @@
 // 儲存只用一個鍵 a:state；鬧鐘只提早，不刪不延後（和扣場那一半共用）。
 import { randomUUID } from 'node:crypto';
 import { ApiError, REFRESH_MS, type Account } from '../contract.ts';
-import { answer, clockOf, hash, limit, same, secret, signins, type AccountState, type AuthEnv, type Ctx } from './common.ts';
+import { answer, clockOf, deadline, hash, limit, same, secret, signins, type AccountState, type AuthEnv, type Ctx } from './common.ts';
 import { Db, isGone, type Tx } from './db.ts';
 import type { Ticket } from './signins.ts';
 
 const ACCESS_MS = 15 * 60 * 1000;
 const RETRY_MS = 60 * 1000;
+/** 扣場最多等這麼久，之後交給鬧鐘 */
+const NOTIFY_MS = 5000;
 const KEY = 'a:state';
 
 /** access：最近兩張的雜湊；until：refresh 的期限 */
@@ -38,18 +40,18 @@ export class AccountHalf {
     this.#ctx = ctx;
     this.#env = env;
     this.#now = clockOf(env);
-    this.#db = new Db(env, 2, 1); // 每個帳號各有連線，閒置一秒就還，免得占滿資料庫
+    this.#db = new Db(env, 1, 0.3); // 每個帳號各有一條連線，做完很快就還，免得占滿資料庫
     void ctx.blockConcurrencyWhile(async () => { this.#s = await ctx.storage.get(KEY) ?? this.#s; });
   }
 
   /** access 是雜湊 */
   identify(access: string) { return answer(async () => this.#who(access)?.account ?? null); }
 
-  me(access: string) {
+  me(access: string, by: number) {
     return answer(async () => {
       const who = this.#who(access);
       if (!who) throw new ApiError('signed_out');
-      const [row] = await this.#db.run(who.account.id, (tx) => tx`
+      const [row] = await this.#db.run(who.account.id, by, (tx) => tx`
         select (select coalesce(sum(delta), 0)::int from ow.credits where account_id = a.id) as n from ow.accounts a where a.id = ${who.account.id}`);
       if (!row) throw new ApiError('signed_out');
       return { ...who.account, interviews_left: row.n as number };
@@ -57,11 +59,11 @@ export class AccountHalf {
   }
 
   /** 換碼的後半：帳號已經找到，登入一台新裝置 */
-  enter(ticket: Ticket) {
-    return answer(() => this.#queue(async () => {
+  enter(ticket: Ticket, by: number) {
+    return answer(() => this.#queue(by, async () => {
       const { id } = ticket, family = randomUUID(), next = this.#mint(id);
-      await signins(this.#env, (s) => s.current(ticket)); // 排隊時可能剛被刪除或停用
-      const email = await this.#db.run(id, async (tx) => {
+      await signins(this.#env, by, (s) => s.current(ticket)); // 排隊時可能剛被刪除或停用
+      const email = await this.#db.run(id, by, async (tx) => {
         const [row] = await tx`select email, disabled_at from ow.accounts where id = ${id}`;
         if (!row) throw new ApiError('bad_request');
         if (row.disabled_at) throw new ApiError('signed_out');
@@ -75,11 +77,11 @@ export class AccountHalf {
     }));
   }
 
-  refresh(id: string, old: string) {
-    return answer(() => this.#queue(async () => {
+  refresh(id: string, old: string, by: number) {
+    return answer(() => this.#queue(by, async () => {
       const next = this.#mint(id);
       if (!Object.keys(this.#s.devices).length) throw new ApiError('signed_out');
-      const { family, reused } = await this.#db.run(id, async (tx) => {
+      const { family, reused } = await this.#db.run(id, by, async (tx) => {
         const [row] = await tx`
           select l.family, l.created_at, l.revoked_at, a.disabled_at
           from ow.logins l join ow.accounts a on a.id = l.account_id where l.refresh_hash = ${old}`;
@@ -95,7 +97,7 @@ export class AccountHalf {
       }).catch((e) => { throw isGone(e) ? new ApiError('signed_out') : e; });
       if (reused) {
         await this.#leave(family);
-        await this.#writeOut().catch(() => {}); // 鬧鐘會補
+        await this.#writeOut(by).catch(() => {}); // 鬧鐘會補
       }
       // 等資料庫的時候可能已經登出；剛新增的那一筆由登出的補寫作廢
       if (reused || !this.#s.devices[family]) throw new ApiError('signed_out');
@@ -103,36 +105,39 @@ export class AccountHalf {
     }));
   }
 
-  /** 先在記憶體失效，不排隊；資料庫寫不成由鬧鐘補 */
+  /** 立即失效，不排隊也不等資料庫；寫不成由鬧鐘補 */
   logout(access: string) {
     return answer(async () => {
       const who = this.#who(access);
       if (!who) throw new ApiError('signed_out');
       await this.#leave(who.family);
-      await this.#queue(() => this.#writeOut()).catch(() => {});
+      const by = deadline();
+      this.#ctx.waitUntil(this.#queue(by, () => this.#writeOut(by)).catch(() => {}));
       return null;
     });
   }
 
   /** 照資料庫重讀；通知扣場失敗也算成功，鬧鐘會補 */
-  reload(id: string) {
-    return answer(() => this.#queue(async () => {
+  reload(id: string, by: number) {
+    return answer(() => this.#queue(by, async () => {
       await this.#owe(id);
-      await this.#sync();
+      await this.#apply(by, await this.#read(by));
       return null;
     }));
   }
 
-  remove(id: string) {
-    return answer(() => this.#queue(async () => {
+  remove(id: string, by: number) {
+    return answer(() => this.#queue(by, async () => {
       await this.#owe(id); // 先記下來：提交後、清掉狀態前就中斷的話，鬧鐘會照資料庫收尾
-      await this.#db.run(id, async (tx) => {
+      let sent = false;
+      await this.#db.run(id, by, async (tx) => {
         const [row] = await tx`select google_sub from ow.accounts where id = ${id}`;
         if (!row) return;
-        await signins(this.#env, (s) => s.cut(row.google_sub)); // 在刪除之前，之後才建得出來的帳號都會被它擋下
+        await signins(this.#env, by, (s) => s.cut(row.google_sub)); // 在刪除之前，之後才建得出來的帳號都會被它擋下
+        sent = true;
         await tx`select ow.delete_account()`;
-      });
-      await this.#apply();
+      }).catch(async (e) => { if (!sent || await this.#read(by)) throw e; }); // 可能提交了只是回應遺失：帳號真的不在就算成功
+      await this.#apply(by);
       return null;
     }));
   }
@@ -141,14 +146,16 @@ export class AccountHalf {
   async alarm() {
     if (!this.#s.sync && !this.#s.out.length) return;
     await this.#arm();
-    await this.#queue(async () => {
-      await this.#writeOut().catch(() => {});
-      if (this.#s.sync) await this.#sync();
+    const by = deadline();
+    await this.#queue(by, async () => {
+      await this.#writeOut(by).catch(() => {});
+      if (this.#s.sync) await this.#apply(by, await this.#read(by));
     }).catch(() => {});
   }
 
-  #queue<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.#tail.then(work);
+  /** 輪到時已經過了時限就不做：對方早就收到 503 */
+  #queue<T>(by: number, work: () => Promise<T>): Promise<T> {
+    const run = this.#tail.then(() => { if (Date.now() >= by) throw new ApiError('unavailable'); return work(); });
     this.#tail = run.catch(() => {});
     return run;
   }
@@ -184,10 +191,10 @@ export class AccountHalf {
     await this.#save();
   }
 
-  async #writeOut() {
+  async #writeOut(by: number) {
     for (const family of [...this.#s.out]) {
       const { id } = this.#s;
-      await this.#db.run(id, async (tx) => {
+      await this.#db.run(id, by, async (tx) => {
         // 已經作廢過（管理指令、上次其實寫成了）就不多記一筆
         if (!(await tx`select 1 from ow.logins where family = ${family} and revoked_at is null limit 1`).length) return;
         await tx`insert into ow.audit (account_id, action) values (${id}, 'logout')`; // 先鎖帳號，順序同上
@@ -204,22 +211,22 @@ export class AccountHalf {
     await this.#save();
   }
 
-  async #sync() {
+  async #read(by: number): Promise<Row | undefined> {
     const { id } = this.#s;
-    const [row] = await this.#db.run(id, (tx) => tx<Row[]>`
+    const [row] = await this.#db.run(id, by, (tx) => tx<Row[]>`
       select disabled_at, google_sub, array(select distinct family::text from ow.logins where account_id = a.id and revoked_at is null) as families
       from ow.accounts a where id = ${id}`);
-    await this.#apply(row);
+    return row;
   }
 
   /** 讓記憶體和扣場跟上資料庫；沒有 row＝帳號已刪除。只在排隊中呼叫 */
-  async #apply(row?: Row) {
+  async #apply(by: number, row?: Row) {
     const state: AccountState = !row ? 'deleted' : row.disabled_at ? 'disabled' : 'active';
     if (!row) this.#s.out = [];
     for (const family of Object.keys(this.#s.devices)) if (state !== 'active' || !row!.families.includes(family)) delete this.#s.devices[family];
     await this.#save();
-    if (row && state === 'disabled') await signins(this.#env, (s) => s.cut(row.google_sub));
-    try { await limit((async () => this.#env.quota?.(this.#s.id).setState(state))()); } catch { return; } // sync 還在，鬧鐘會再送
+    if (row && state === 'disabled') await signins(this.#env, by, (s) => s.cut(row.google_sub));
+    try { await limit(Math.min(by, Date.now() + NOTIFY_MS), (async () => this.#env.quota?.(this.#s.id).setState(state))()); } catch { return; } // sync 還在，鬧鐘會再送
     this.#s.sync = false;
     await this.#save();
   }

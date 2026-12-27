@@ -1,7 +1,8 @@
 // 和 Google 之間：要信任誰、送使用者去登入、拿授權碼換 id_token 並檢查。
 // 規則照 https://developers.google.com/identity/openid-connect/openid-connect
 import { ApiError } from '../contract.ts';
-import { clockOf, same, type AuthEnv } from './common.ts';
+import { clockOf, limit, same, type AuthEnv } from './common.ts';
+import { databaseOk } from './db.ts';
 import type { GoogleUser } from './signins.ts';
 
 const GOOGLE = {
@@ -17,7 +18,7 @@ const MAX_KEYS_MS = 24 * 60 * 60 * 1000;
 
 /** 設定不對就是 null：登入不能用，不改用另一邊 */
 function trusted(env: AuthEnv): typeof GOOGLE | null {
-  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) return null;
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !databaseOk(env)) return null;
   const test = env.TEST_ISSUER;
   if (!test) return GOOGLE;
   if (env.ENVIRONMENT !== 'development' || !LOCAL.test(test)) return null;
@@ -42,21 +43,22 @@ export function makeGoogle(env: AuthEnv) {
   const trust = () => { if (!urls) throw new ApiError('unavailable'); return urls; };
 
   /** 連不上、回 5xx、內容不是 JSON 都算 Google 不行；對方的原始錯誤不往外帶 */
-  async function call(url: string, init?: RequestInit): Promise<{ res: Response; body: Json }> {
+  async function call(by: number, url: string, init?: RequestInit): Promise<{ res: Response; body: Json }> {
     try {
-      const res = await (env.deps?.fetch ?? fetch)(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+      const signal = AbortSignal.timeout(Math.min(10_000, Math.max(0, by - Date.now())));
+      const res = await (env.deps?.fetch ?? fetch)(url, { ...init, redirect: 'manual', signal });
       if (!res.ok && res.status !== 400) throw new Error();
-      const body = await res.json() as Json | null;
+      const body = await limit(by, res.json()) as Json | null;
       if (typeof body !== 'object' || body === null) throw new Error();
       return { res, body };
     } catch { throw new ApiError('unavailable'); }
   }
 
-  async function key(kid: string): Promise<Key> {
+  async function key(kid: string, by: number): Promise<Key> {
     const find = () => cached?.keys.find((k) => k.kid === kid);
     const known = cached && cached.until > now() ? find() : undefined;
     if (known) return known;
-    const { res, body } = await call(trust().jwks);
+    const { res, body } = await call(by, trust().jwks);
     if (!res.ok || !Array.isArray(body.keys)) throw new ApiError('unavailable');
     const age = Number(/max-age=(\d+)/.exec(res.headers.get('cache-control') ?? '')?.[1] ?? 0) - Number(res.headers.get('age') ?? 0);
     cached = { keys: body.keys as Key[], until: now() + Math.min(age * 1000 || 0, MAX_KEYS_MS) };
@@ -65,13 +67,13 @@ export function makeGoogle(env: AuthEnv) {
     return found;
   }
 
-  async function verify(token: unknown, nonce: string): Promise<GoogleUser> {
+  async function verify(token: unknown, nonce: string, by: number): Promise<GoogleUser> {
     if (typeof token !== 'string' || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) throw refuse();
     const [head, body, signature] = token.split('.') as [string, string, string];
     // 演算法寫死，標頭只用來找 kid；標頭自帶的金鑰或網址一律不看
     const { alg, kid, crit } = decode(head), c = decode(body);
     if (alg !== 'RS256' || typeof kid !== 'string' || crit !== undefined) throw refuse();
-    const rsa = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, { kty, n, e } = await key(kid);
+    const rsa = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, { kty, n, e } = await key(kid, by);
     const publicKey = await crypto.subtle.importKey('jwk', { kty, n, e }, rsa, false, ['verify']).catch(() => { throw new ApiError('unavailable'); });
     if (!await crypto.subtle.verify(rsa, publicKey, Buffer.from(signature, 'base64url'), Buffer.from(`${head}.${body}`))) throw refuse();
 
@@ -89,11 +91,11 @@ export function makeGoogle(env: AuthEnv) {
       to.search = new URLSearchParams({ client_id: id, redirect_uri, response_type: 'code', scope: 'openid email', state, nonce }).toString();
       return to;
     },
-    async user(code: string, redirect_uri: string, nonce: string): Promise<GoogleUser> {
+    async user(code: string, redirect_uri: string, nonce: string, by: number): Promise<GoogleUser> {
       const form = new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri, client_id: id, client_secret: env.GOOGLE_CLIENT_SECRET ?? '' });
-      const { res, body } = await call(trust().token, { method: 'POST', body: form });
+      const { res, body } = await call(by, trust().token, { method: 'POST', body: form });
       if (!res.ok) throw refuse(); // 400：授權碼不對、用過或過期
-      return verify(body.id_token, nonce);
+      return verify(body.id_token, nonce, by);
     },
   };
 }

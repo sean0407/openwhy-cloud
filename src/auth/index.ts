@@ -2,7 +2,7 @@
 // 狀態都在兩種 Durable Object：Signins（還沒走完的登入，全站一個）、AccountHalf（登入中的裝置，一個帳號一個）。
 import { ApiError, STATE_PATTERN, type Account, type Auth } from '../contract.ts';
 import { AccountHalf } from './account.ts';
-import { UUID, account, bearer, empty, failure, hash, json, readObject, redirect, same, secret, signins, type AuthEnv } from './common.ts';
+import { UUID, account, bearer, deadline, empty, failure, hash, json, limit, readObject, redirect, same, secret, signins, type AuthEnv } from './common.ts';
 import { makeGoogle } from './google.ts';
 import { Signins } from './signins.ts';
 
@@ -28,87 +28,88 @@ function session(request: Request) {
 export function createAuth(env: AuthEnv) {
   const google = makeGoogle(env);
 
-  async function identify(request: Request): Promise<Account | null> {
+  async function identify(request: Request, by = deadline()): Promise<Account | null> {
     const s = parse(bearer(request));
-    return s && account(env, s.id, (a) => a.identify(s.hashed));
+    return s && account(env, s.id, by, (a) => a.identify(s.hashed));
   }
 
-  async function reload(accountId: string) {
+  async function reload(accountId: string, by = deadline()) {
     const id = accountId.toLowerCase();
     if (!UUID.test(id)) throw new ApiError('not_found');
-    await account(env, id, (a) => a.reload(id));
+    await account(env, id, by, (a) => a.reload(id, by));
   }
 
-  async function remove(id: string) { await account(env, id, (a) => a.remove(id)); }
+  async function remove(id: string, by = deadline()) { await account(env, id, by, (a) => a.remove(id, by)); }
 
-  async function start({ origin, searchParams: q }: URL): Promise<Response> {
+  async function start({ origin, searchParams: q }: URL, by: number): Promise<Response> {
     const challenge = q.get('challenge') ?? '', port = q.get('port') ?? '', state = q.get('state') ?? '';
     if (!/^[\w-]{43}$/.test(challenge) || !/^[1-9]\d{3,4}$/.test(port) || Number(port) < 1024 || Number(port) > 65535 || !STATE_PATTERN.test(state)) throw new ApiError('bad_request');
     const id = secret(), nonce = secret(), to = google.authorize(origin + CALLBACK, id, nonce);
-    await signins(env, (s) => s.start(id, { challenge, port: Number(port), state, nonce }));
+    await signins(env, by, (s) => s.start(id, { challenge, port: Number(port), state, nonce }));
     return redirect(to);
   }
 
-  async function callback({ origin, searchParams: q }: URL): Promise<Response> {
+  async function callback({ origin, searchParams: q }: URL, by: number): Promise<Response> {
     const given = q.get('code'), id = q.get('state');
     if (!given || !id) throw new ApiError('bad_request');
-    const from = await signins(env, (s) => s.begun(id));
-    const user = await google.user(given, origin + CALLBACK, from.nonce);
-    const code = await signins(env, (s) => s.issue(from, user));
+    const from = await signins(env, by, (s) => s.begun(id));
+    const user = await google.user(given, origin + CALLBACK, from.nonce, by);
+    const code = await signins(env, by, (s) => s.issue(id, from, user));
     const back = new URL(`http://127.0.0.1:${from.port}/`);
     back.search = new URLSearchParams({ code, state: from.state }).toString();
     return redirect(back);
   }
 
-  async function token(request: Request): Promise<Response> {
+  async function token(request: Request, by: number): Promise<Response> {
     const { code, verifier } = await readObject(request);
     if (typeof code !== 'string') throw new ApiError('bad_request');
     // verifier 沒帶或型別不對也要送過去，讓那個 code 作廢
-    const ticket = await signins(env, (s) => s.exchange(code, typeof verifier === 'string' ? hash(verifier) : ''));
-    return json(await account(env, ticket.id, (a) => a.enter(ticket)));
+    return json(await signins(env, by, (s) => s.exchange(code, typeof verifier === 'string' ? hash(verifier) : '', by)));
   }
 
-  async function refresh(request: Request): Promise<Response> {
+  async function refresh(request: Request, by: number): Promise<Response> {
     const { refresh: old } = await readObject(request);
     if (typeof old !== 'string') throw new ApiError('bad_request');
     const s = parse(old);
     if (!s) throw new ApiError('signed_out');
-    return json(await account(env, s.id, (a) => a.refresh(s.id, s.hashed)));
+    return json(await account(env, s.id, by, (a) => a.refresh(s.id, s.hashed, by)));
   }
 
-  async function removeMe(request: Request): Promise<Response> {
-    const me = await identify(request);
+  async function removeMe(request: Request, by: number): Promise<Response> {
+    const me = await identify(request, by);
     if (!me) throw new ApiError('signed_out');
     if ((await readObject(request)).confirm !== me.email) throw new ApiError('bad_request');
-    await remove(me.id);
+    await remove(me.id, by);
     return empty();
   }
 
-  async function route(request: Request): Promise<Response> {
+  async function route(request: Request, by: number): Promise<Response> {
     const url = new URL(request.url), target = request.method === 'POST' && RELOAD.exec(url.pathname)?.[1];
     if (target) {
       if (!env.ADMIN_KEY || !same(bearer(request), env.ADMIN_KEY)) throw new ApiError('not_found');
-      await reload(target);
+      await reload(target, by);
       return empty();
     }
     switch (`${request.method} ${url.pathname}`) {
-      case 'GET /v1/auth/start': return start(url);
-      case `GET ${CALLBACK}`: return callback(url);
-      case 'POST /v1/auth/token': return token(request);
-      case 'POST /v1/auth/refresh': return refresh(request);
+      case 'GET /v1/auth/start': return start(url, by);
+      case `GET ${CALLBACK}`: return callback(url, by);
+      case 'POST /v1/auth/token': return token(request, by);
+      case 'POST /v1/auth/refresh': return refresh(request, by);
       case 'POST /v1/auth/logout': {
         const { id, hashed } = session(request);
-        await account(env, id, (a) => a.logout(hashed));
+        await account(env, id, by, (a) => a.logout(hashed));
         return empty();
       }
       case 'GET /v1/me': {
         const { id, hashed } = session(request);
-        return json(await account(env, id, (a) => a.me(hashed)));
+        return json(await account(env, id, by, (a) => a.me(hashed, by)));
       }
-      case 'DELETE /v1/me': return removeMe(request);
+      case 'DELETE /v1/me': return removeMe(request, by);
       default: throw new ApiError('not_found');
     }
   }
 
-  return { auth: { identify, reload } satisfies Auth, handle: (request: Request) => route(request).catch(failure), remove };
+  /** 每一步都有時限，外面再包一層，連收內容卡住也算在內 */
+  const handle = (request: Request) => { const by = deadline(); return limit(by + 500, route(request, by)).catch(failure); };
+  return { auth: { identify: (r) => identify(r), reload: (id) => reload(id) } satisfies Auth, handle, remove: (id: string) => remove(id) };
 }

@@ -29,10 +29,12 @@ export type Ctx = {
     get<T>(key: string): Promise<T | undefined>;
     put(entries: Record<string, unknown>): Promise<void>;
     delete(key: string): Promise<boolean>;
-    list<T>(options: { prefix?: string }): Promise<Map<string, T>>;
+    delete(keys: string[]): Promise<number>;
+    list<T>(options: { prefix: string; startAfter: string; limit: number }): Promise<Map<string, T>>;
     getAlarm(): Promise<number | null>;
     setAlarm(at: number): Promise<void>;
   };
+  waitUntil(work: Promise<unknown>): void;
   blockConcurrencyWhile<T>(work: () => Promise<T>): Promise<T>;
 };
 
@@ -44,10 +46,12 @@ export const hash = (s: string) => createHash('sha256').update(s).digest('base64
 /** 比對的時間和差在第幾個字無關；先雜湊是為了長度不同也能比 */
 export const same = (a: string, b: string) => timingSafeEqual(Buffer.from(hash(a)), Buffer.from(hash(b)));
 
-/** 最多等這麼久，超過就當作對方不行（work 可能還在跑） */
-export async function limit<T>(work: Promise<T>, ms = 10_000): Promise<T> {
+/** 約定是 15 秒內要有回應；留一點給回程。每一步都拿同一個時限，到了就不再開始新的工作。用真的時間，不用測試的時鐘 */
+export const deadline = () => Date.now() + 13_000;
+/** 最多等到 by，超過就當作對方不行（work 可能還在跑） */
+export async function limit<T>(by: number, work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<never>((_, no) => { timer = setTimeout(() => no(new ApiError('unavailable')), ms); });
+  const late = new Promise<never>((_, no) => { timer = setTimeout(() => no(new ApiError('unavailable')), by - Date.now()); });
   try { return await Promise.race([work, late]); } finally { clearTimeout(timer); }
 }
 
@@ -58,14 +62,15 @@ export const answer = <T>(work: () => Promise<T>): Promise<Answer<T>> =>
   work().then((value) => ({ value }), (e: unknown) => ({ error: e instanceof ApiError ? e.code : 'unavailable' }));
 
 /** 每次都重拿代理：出過錯的不能再用 */
-export async function ask<T, R>(objects: Namespace<T>, name: string, call: (stub: T) => Promise<Answer<R>>): Promise<R> {
-  const got = await call(objects.get(objects.idFromName(name))).catch((): Answer<R> => ({ error: 'unavailable' }));
+async function ask<T, R>(objects: Namespace<T>, name: string, by: number, call: (stub: T) => Promise<Answer<R>>): Promise<R> {
+  if (Date.now() >= by) throw new ApiError('unavailable');
+  const got = await limit(by, call(objects.get(objects.idFromName(name)))).catch((): Answer<R> => ({ error: 'unavailable' }));
   if ('error' in got) throw new ApiError(got.error);
   return got.value;
 }
 /** 只有一個 Signins，才排得出「開始登入」和「刪除、停用」的先後 */
-export const signins = <R>(env: AuthEnv, call: (s: Signins) => Promise<Answer<R>>) => ask(env.SIGNINS, 'all', call);
-export const account = <R>(env: AuthEnv, id: string, call: (a: AccountHalf) => Promise<Answer<R>>) => ask(env.ACCOUNTS, id, call);
+export const signins = <R>(env: AuthEnv, by: number, call: (s: Signins) => Promise<Answer<R>>) => ask(env.SIGNINS, 'all', by, call);
+export const account = <R>(env: AuthEnv, id: string, by: number, call: (a: AccountHalf) => Promise<Answer<R>>) => ask(env.ACCOUNTS, id, by, call);
 
 // ── HTTP ──
 const headers = { 'cache-control': 'no-store' };
