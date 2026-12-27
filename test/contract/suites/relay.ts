@@ -121,11 +121,50 @@ export function relayContract(make: MakeRelay) {
       ai.push(start + done); ai.close();
       await reading(await within(sending, '回應')).all();
       const sent = ai.state.bodies[0]!, images = asked === pictured ? 2 : 0;
-      const input = Math.floor((Buffer.byteLength(sent) - (images ? 500_000 : 0)) / 2) + images * 1600;
+      const input = Math.floor((Buffer.byteLength(sent) - (images ? 500_000 : 0)) / 2) + images * 4784;
       const low = costMicros(asked.model, { input: 0, output: asked.max_tokens, cacheRead: 0, cacheWrite: input }); // 最貴的情況：全部寫進快取
       // 上限：輸入全部當快取寫（最貴的輸入價）再多一點餘裕
       const high = costMicros(asked.model, { input: 0, output: asked.max_tokens, cacheRead: 0, cacheWrite: input + 60 });
       const got = s.calls.reserve[0]!;
+      assert.ok(got >= low && got <= high, `reserve ${got}，應在 ${low}～${high}`);
+    });
+  }
+
+  /** 送出的內容扣掉圖片 base64 後剛好 textBytes 位元組，含 n 張圖（分散在兩則訊息） */
+  const measured = (model: string, textBytes: number, n: number): Checked => {
+    const text = { type: 'text', text: '' };
+    const images = Array.from({ length: n }, () => image(1000));
+    const asked: Checked = { ...body, model, messages: [{ role: 'user', content: images.slice(0, 5) }, { role: 'user', content: [...images.slice(5), text] }] };
+    text.text = 'x'.repeat(textBytes - (Buffer.byteLength(JSON.stringify(asked)) - n * 1000));
+    return asked;
+  };
+  const reserved = async (asked: Checked) => {
+    const ai = upstream(), s = await setup(ai.fetch);
+    const sending = s.relay.send(grant, structuredClone(asked), new AbortController().signal);
+    await within(ai.called, '送往 AI');
+    ai.push(start + done); ai.close();
+    await reading(await within(sending, '回應')).all();
+    return s.calls.reserve[0]!;
+  };
+
+  run('預扣（20 張圖）：每張至少 4784', async () => {
+    const got = await reserved(measured(MODELS[0]!, 4000, 20));
+    const low = costMicros(MODELS[0]!, { input: 0, output: body.max_tokens, cacheRead: 0, cacheWrite: 2000 + 20 * 4784 });
+    assert.ok(got >= low && got <= low + 500, `reserve ${got}，應在 ${low}～${low + 500}`);
+  });
+
+  // 門檻看「文字位元組＋圖片數×4784」（位元組不除以 2）；單價寫死，避免測試和實作用同一個算法
+  for (const [name, textBytes, n, long] of [
+    ['圖加文字剛好 100,000', 100_000 - 20 * 4784, 20, true],
+    ['只有文字 100,000 位元組', 100_000, 0, true],
+    ['圖加文字 99,900', 99_900 - 20 * 4784, 20, false],
+    ['只有文字 99,900 位元組', 99_900, 0, false],
+  ] as const) {
+    run(`預扣（haiku，${name}）：${long ? '用長文單價' : '用一般單價'}`, async () => {
+      const got = await reserved(measured('claude-haiku-5-5', textBytes, n));
+      const tokens = Math.floor(textBytes / 2) + n * 4784;
+      const [write, output] = long ? [0.625, 2.5] : [0.125, 0.5];
+      const low = Math.ceil(tokens * write + body.max_tokens * output), high = Math.ceil((tokens + 60) * write + body.max_tokens * output);
       assert.ok(got >= low && got <= high, `reserve ${got}，應在 ${low}～${high}`);
     });
   }
@@ -288,13 +327,13 @@ export function relayContract(make: MakeRelay) {
   }
 
   const estimated = (sent: string, input: number) => {
-    const want = (Buffer.byteLength(sent) - 500_000) / 2 + 2 * 1600;
+    const want = (Buffer.byteLength(sent) - 500_000) / 2 + 2 * 4784;
     assert.ok(Number.isInteger(input), `input ${input}`);
     assert.ok(input >= Math.floor(want) && input <= Math.ceil(want) + 50, `估算輸入應約 ${Math.ceil(want)}，實際 ${input}`);
   };
 
   for (const [how, silent] of [['AI 回應前 App 斷線', true], ['AI 回應後 App 斷線、沒給用量', false]] as const) {
-    run(`估算輸入（${how}）：位元組除以 2，不含圖片 base64，圖片每張 1600`, async () => {
+    run(`估算輸入（${how}）：位元組除以 2，不含圖片 base64，圖片每張 4784`, async () => {
       const ai = upstream({ silent }), c = new AbortController();
       const s = await setup(ai.fetch);
       const sending = s.relay.send(grant, structuredClone(pictured), c.signal);

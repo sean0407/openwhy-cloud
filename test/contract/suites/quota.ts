@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { ApiError, CALL_MS, ERRORS, INTERVIEW_MS, type Account, type Grant, type Kind, type Usage } from '../../../src/contract.ts';
-import { clock, HOUR, rejectsWith, within, type MakeQuota, type QuotaHarness, type QuotaOptions } from '../harness.ts';
+import { clock, HOUR, rejectsWith, sleep, within,type MakeQuota, type QuotaHarness, type QuotaOptions } from '../harness.ts';
 
 // 剛好值 micros 的用量（sonnet 快取讀每 10 個 token 是 1 micro）。micros 欄位故意給 0：金額要由 quota 自己算
 const usage = (micros: number): Usage => ({ model: 'claude-sonnet-5-6', input: 0, output: 0, cacheRead: micros * 10, cacheWrite: 0, micros: 0 });
@@ -609,27 +609,111 @@ export function quotaContract(make: MakeQuota) {
     await ask(h, gb, 900);
   }, { perAccountMicros: 1000, globalMicros: 1500 });
 
+  // 下面兩案故意不替被拒的題呼叫 settle：要驗的是 allow 自己有沒有把占住的額度收回
   run('全站那個物件連不上：allow 回 503、不放行；恢復後照常，被拒的那題不占額度', async (h) => {
     const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
     h.siteDown(true);
-    const call = randomUUID();
-    await rejectsWith(h.quota.allow(g, call, 900), 'unavailable');
-    await h.quota.settle(g, call, null);
+    await rejectsWith(ask(h, g, 900), 'unavailable');
     h.siteDown(false);
     await ask(h, g, 900);
   }, { perAccountMicros: 1000 });
 
-  run('全站那個物件重新啟動後，從資料庫重算（含已刪除帳號的費用）', async (h) => {
+  run('被全站上限拒絕的題，不占個人額度', async (h) => {
+    const a = await h.account({ credits: 1 }), b = await h.account({ credits: 1 });
+    const ga = (await open(h, a)).grant, gb = (await open(h, b)).grant;
+    const first = await ask(h, ga, 600);
+    await rejectsWith(ask(h, gb, 600), 'spend_limit'); // 全站
+    await h.quota.settle(ga, first, null);
+    await ask(h, gb, 900);
+  }, { perAccountMicros: 1000, globalMicros: 1000 });
+
+  /** 全站物件載入中會回 503：等到它好了、放行一題為止 */
+  const askWhenReady = async (h: QuotaHarness, g: Grant, reserve: number) => {
+    for (let i = 0; ; i++) {
+      try { return await ask(h, g, reserve); } catch (e) {
+        if (!(e instanceof ApiError && e.code === 'unavailable') || i >= 20) throw e;
+        await sleep(20);
+      }
+    }
+  };
+  const opened = async (h: QuotaHarness) => (await open(h, await h.account({ credits: 1 }))).grant;
+
+  run('全站物件重新啟動：在途的預扣和今日累計都還在，而且不查資料庫', async (h) => {
+    const a = await opened(h), b = await opened(h);
+    await charge(h, a, 300);
+    await h.flush();
+    const inFlight = await ask(h, a, 500);
+    h.db.mode('error');
+    await h.siteRestart();
+    await rejectsWith(ask(h, b, 201), 'spend_limit');
+    await ask(h, b, 200); // 300 ＋ 500 ＋ 200
+    h.db.mode('ok');
+    await h.quota.settle(a, inFlight, usage(100)); // 重啟前的預扣照樣換成實際金額
+    await rejectsWith(ask(h, b, 401), 'spend_limit');
+    await ask(h, b, 400);
+  }, { globalMicros: 1000 });
+
+  run('全站物件的儲存是空的：用 spend_total 算（含已刪除帳號的費用），算好前回 503', async (h) => {
     const a = await h.account({ credits: 1 }), b = await h.account({ credits: 1 }), c = await h.account({ credits: 1 });
     await charge(h, (await open(h, a)).grant, 400);
     await charge(h, (await open(h, b)).grant, 500);
     await h.flush();
     await h.remove(a.id);
-    await h.siteRestart();
     const g = (await open(h, c)).grant;
-    await rejectsWith(ask(h, g, 200), 'spend_limit');
-    await ask(h, g, 100);
+    h.db.mode('hang');
+    await within(h.siteReset(), 'siteReset');
+    await rejectsWith(within(h.quota.allow(g, randomUUID(), 1), '算好前要馬上回 503，不是卡住'), 'unavailable');
+    h.db.mode('ok');
+    await askWhenReady(h, g, 100);
+    await rejectsWith(ask(h, g, 1), 'spend_limit');
   }, { globalMicros: 1000 });
+
+  run('全站物件的儲存是空的而資料庫壞掉：回 503，資料庫好了之後會再算', async (h) => {
+    const g = await opened(h);
+    await charge(h, g, 900);
+    await h.flush();
+    h.db.mode('error');
+    await h.siteReset();
+    await rejectsWith(ask(h, g, 1), 'unavailable');
+    await sleep(30);
+    await rejectsWith(ask(h, g, 1), 'unavailable');
+    h.db.mode('ok');
+    await askWhenReady(h, g, 100);
+    await rejectsWith(ask(h, g, 1), 'spend_limit');
+  }, { globalMicros: 1000 });
+
+  run('全站物件載入中收到的 settle 不漏、不重複', async (h) => {
+    const a = await opened(h), b = await opened(h);
+    const inFlight = await ask(h, a, 900);
+    h.db.mode('hang');
+    await h.siteReset();
+    await rejectsWith(within(h.quota.allow(b, randomUUID(), 1), '算好前要回 503'), 'unavailable');
+    const settling = h.quota.settle(a, inFlight, usage(400)); // 寫資料庫的那一半可能要等
+    await sleep(30);
+    h.db.mode('ok');
+    await within(settling, 'settle');
+    await h.flush();
+    await askWhenReady(h, b, 600);
+    await rejectsWith(ask(h, b, 1), 'spend_limit');
+  }, { globalMicros: 1000 });
+
+  for (const restart of [false, true]) {
+    run(`全站物件連不上時的 settle：恢復後補送、同一題不重複算${restart ? '（中間它重新啟動過）' : ''}`, async (h) => {
+      const a = await opened(h), b = await opened(h);
+      const call = await ask(h, a, 900);
+      h.siteDown(true);
+      await within(h.quota.settle(a, call, usage(400)), '連不上時 settle 也要返回');
+      await within(h.quota.settle(a, call, usage(400)), '重送');
+      if (restart) await h.siteRestart();
+      h.siteDown(false);
+      await h.flush();
+      await h.quota.settle(a, call, usage(400)); // 恢復後再重送一次也不能多算
+      await h.flush();
+      await rejectsWith(ask(h, b, 601), 'spend_limit'); // 沒補上或預扣沒放掉都會讓下面兩行其中一行失敗
+      await ask(h, b, 600); // 重複算的話這裡會被拒
+      await rejectsWith(ask(h, b, 1), 'spend_limit');
+    }, { globalMicros: 1000 });
+  }
 
   run('費用上限以台灣日期計：台北 00:00 歸零，UTC 00:00 不歸零', async (h, time) => {
     time.set(Date.parse('2027-01-05T15:59:00Z'));

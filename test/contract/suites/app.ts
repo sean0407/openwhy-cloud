@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { INTERVIEW_MS, MAX_TEXT_BYTES, MAX_TOKENS, MODELS } from '../../../src/contract.ts';
+import { INTERVIEW_MS, MAX_IMAGES, MAX_TEXT_BYTES,MAX_TOKENS, MODELS } from '../../../src/contract.ts';
 import { clock, isError, until, within, type AiFetch, type AppHarness, type AppOptions, type MakeApp } from '../harness.ts';
 import { BASE, getCode, newUser, post, signIn } from '../signin.ts';
 import { captureLogs, done, reading, start, textDelta } from '../sse.ts';
@@ -326,7 +326,30 @@ export function appContract(make: MakeApp) {
     assert.deepEqual(JSON.parse(sent().at(-1)!), good);
   });
 
-  const reload = (h: AppHarness, accountId: string, key: string | undefined = ADMIN, method = 'POST') =>
+  run('messages：圖片最多 20 張，第 21 張回 400（分散在各則訊息、巢狀、system 裡的都算）', async ({ h, sent }) => {
+    assert.equal(MAX_IMAGES, 20);
+    const { u, id } = await opened(h);
+    const images = (n: number) => Array.from({ length: n }, () => image(4));
+    const text = { type: 'text', text: 't' };
+    const two = (first: unknown[], second: unknown[], over: Record<string, unknown> = {}) => message({
+      messages: [{ role: 'user', content: first }, { role: 'assistant', content: 'a' }, { role: 'user', content: second }], ...over,
+    });
+    for (const b of [
+      content(...images(21)),
+      two(images(11), images(10)),
+      content(...images(20), { ...text, content: [image(4)] }),
+      two(images(10), images(10), { system: [image(4)] }),
+    ]) await isError(await say(h, u.access, id, b), 'bad_request');
+    assert.equal(sent().length, 0);
+    for (const b of [content(...images(20)), two(images(10), images(10))]) {
+      const res = await say(h, u.access, id, b);
+      assert.equal(res.status, 200, await res.clone().text());
+      await res.text();
+      assert.deepEqual(JSON.parse(sent().at(-1)!), b);
+    }
+  });
+
+  const reload = (h: AppHarness,accountId: string, key: string | undefined = ADMIN, method = 'POST') =>
     call(h, method, `/v1/admin/accounts/${accountId}/reload`, key);
 
   run('管理 reload：只改資料庫時還能問，reload（204）之後就是 401', async ({ h, sent }) => {
