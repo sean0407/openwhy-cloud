@@ -52,12 +52,12 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 - 新帳號的場數是 0。
 - 費用上限以台灣日期計算、隔天歸零：每個帳號一天 3 美元、全站一天 20 美元（可由設定調整）。帳號的今日費用放在記憶體狀態裡，`allow` 同時檢查。
 - `allow` 沒過時立刻中止已送往 AI 的請求；這樣最多多花一題的錢，換取不必等待。
-- 用完的判斷在開場時：剩下的場數減去「開著還沒扣的 interview」小於 1 就回 402。已結束或到期但還有請求在途（`allow` 過、還沒 `settle`）的也算占用，所以餘額不會變成負數。
+- 用完的判斷在開場時：剩下的場數減去「開著還沒扣的 interview」小於 1 就回 402。已結束或到期但還有請求在途（那個 `call` 的 `allow` 過、還沒 `settle`）的也算占用，所以餘額不會變成負數。`allow` 後 10 分鐘還沒 `settle` 就當作 Worker 中斷，釋放占用；之後才到的 `settle` 仍記費用。
 
-- 每次送給 AI 都要記費用，包括中途斷線、被 `allow` 中止、AI 沒給完整用量。缺的部分往高估：輸入以送出的位元組數除以 2，輸出取「已知用量」與「已收到的文字位元組數除以 2」較大者；圖片每張算 1600。AI 明確拒絕（4xx、5xx）不記；連不上而不知道有沒有送到，照估算記。
+- 每次送給 AI 都要記費用，包括中途斷線、被 `allow` 中止、AI 沒給完整用量。缺的部分往高估：輸入以送出的位元組數除以 2，輸出取「已知用量」與「已收到的文字位元組數除以 2」較大者；圖片每張算 1600。AI 明確拒絕（4xx、5xx）不記（`settle` 帶 null）；連不上而不知道有沒有送到，照估算記。送往 AI 之前 App 就斷線：不送、不記。輸出估算包含思考與 JSON 片段。
 - AI 沒送 `message_stop` 就斷線，算中途出錯。
 - 單價寫在 `src/contract.ts` 的 `PRICES`（每百萬 token 的美元：輸入、輸出、快取讀、快取寫），兩個模型都要有，金額由它計算，不接受呼叫端給的金額。
-- 已知限制：刪除帳號再重新登入，每日次數與個人費用會歸零；全站上限仍然有效（`deleted_spend` 只留每日總數，不含身分）。
+- 已知限制：刪除帳號再重新登入，每日次數與個人費用會歸零；全站上限仍然有效（`deleted_spend` 只留每日總數，不含身分；刪除後才到的費用由 `ow.add_deleted_spend(micros)` 直接加進當天）。扣場時帳號已刪除就停止，不重試。
 
 ## 內部模組
 ```ts
@@ -68,9 +68,9 @@ type Grant = { interview: string; account: string; kind: Kind; expiresAt: number
 interface Quota {
   open(a: Account, id: string, kind: Kind): Promise<{ grant: Grant; charged: boolean }>; // 可以查資料庫
   grant(a: Account, id: string): Promise<Grant>; // 用 id 找開著的場次；不查資料庫；沒有或不是自己的丟 404，已結束或到期丟 409
-  allow(g: Grant): Promise<void>;            // 每題呼叫；不查資料庫；不行就丟 ApiError
+  allow(g: Grant, call: string): Promise<void>; // 每題呼叫，call 是這一題自己的隨機編號；不查資料庫；不行就丟 ApiError
   firstText(g: Grant): Promise<void>;        // 扣場；可重複呼叫，只算一次；失敗要能補做，不擋住文字
-  settle(g: Grant, usage: Usage): Promise<void>; // 記費用；在回應結束後做
+  settle(g: Grant, call: string, usage: Usage | null): Promise<void>; // 每次 allow（包括被拒的）剛好一次；null＝不記費用；同一個 call 重送不重複算
   end(a: Account, id: string): Promise<{ charged: boolean }>;
 }
 interface Relay { send(g: Grant, body: Checked, signal: AbortSignal): Promise<Response> }
@@ -84,7 +84,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - 交易裡一律先寫 `credits` 再改 `interviews`，和刪除帳號的順序一致。同一帳號的開場與扣場由它的 Durable Object 排隊。
 - 「只加不改」是對網站帳號而言。刪除帳號由 `ow.delete_account()` 執行：場次帳、登入、場次、費用整列刪除，`orders` 留下依法要留的欄位並清空 `account_id`，`audit` 留一筆不含身分的刪除紀錄。
 - 建帳號、用 Google 識別碼或 refresh 找人、加總全站費用，都走 `security definer` 函式，並固定 `search_path`。
-角色：`ow_app` 只能經 RLS 存取 `app.me` 那個帳號；`ow_admin` 給管理指令，每個動作都記一筆 `admin`；網站不能用管理員連線。
+角色：`ow_app` 只能經 RLS 存取 `app.me` 那個帳號；`ow_admin` 給管理指令，每個動作都記一筆；停用記 `disable`，其他記 `admin`；網站不能用管理員連線。
 
 ## 範圍
 `src/contract.ts`、`src/fake/`、`test/contract/`、`db/`、`src/index.ts`、設定檔只由總控改。`cloud:auth`→`src/auth/`、`cloud:relay`→`src/relay/`、`cloud:quota`→`src/quota/`、`cloud:pay`→`src/pay/`、`cloud:ops`→`src/ops/`，各自的測試在 `test/<名稱>/`。
