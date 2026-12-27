@@ -2,7 +2,7 @@
 // 等綠界的時候不能開著交易：領一筆、提交、問綠界、再開新的交易記結果。
 import type postgres from 'postgres';
 import type { PayConfig } from './config.ts';
-import { ITEM, Unclear, authNo, fromTaipei, parse, taipei, verified, type Ecpay, type Fields, type Row } from './ecpay.ts';
+import { ITEM, Unclear, authNo, cardTime, fromTaipei, parse, taipei, verified, type Ecpay, type Fields, type Row } from './ecpay.ts';
 
 export type Tx = <T>(run: (q: postgres.TransactionSql) => Promise<T>) => Promise<T>;
 /** tx 是收款身分（ow_pay）的交易 */
@@ -58,6 +58,10 @@ async function nextStep({ c: { shop }, ec }: Work, o: Row): Promise<Step | 'done
     rows = (v.close_data as Row[]).map((x) => ({ status: String(x.status), amount: Number(x.amount) }));
     if (r.RtnMsg || authNo(v.TradeID) !== authNo(o.auth_no) || Number(v.amount) !== o.amount || !rows.every((x) => Math.abs(x.amount) === o.amount)) throw new Error();
   } catch { throw new Unclear('detail_unreadable'); }
+  // 授權單號可能填錯，或和別張重複：授權時間要和這張的付款時間差在 1 天以內，不然別張的退款會看成這張的
+  let time: number;
+  try { time = cardTime(v.authtime).getTime(); } catch { throw new Unclear('detail_bad_auth_time'); }
+  if (Math.abs(time - o.paid_at.getTime()) > DAY) throw new Unclear('detail_auth_time_differs');
   // 我們只做全額，所以每一筆都是全額。退刷是關帳之後再多一筆，負的還是正的文件沒寫清楚，兩種都認
   const live = rows.filter((x) => x.status === '要關帳' || x.status === '已關帳'), [shot, back] = live, last = rows.at(-1);
   if (!shot) {
@@ -128,6 +132,11 @@ async function findInvoice({ ec }: Work, i: Row): Promise<{ number: string; at: 
     || !NUMBER.test(r.IIS_Number) || !['0', '1'].includes(String(r.IIS_Invalid_Status))) throw new Unclear('invoice_differs');
   return { number: r.IIS_Number, at: fromTaipei(r.IIS_Create_Date), voided: String(r.IIS_Invalid_Status) === '1', left: Number(r.IIS_Remain_Allowance_Amt) };
 }
+/** 暫停中不問，當成問不到 */
+async function barcodeExists({ ec, tx, now }: Work, code: string): Promise<boolean> {
+  const [r] = await tx((q) => q`select ow.pay_paused(${new Date(now())}) as yes`);
+  return !r!.yes && await ec.barcode(code) === true;
+}
 async function issue(w: Work, i: Row): Promise<{ number: string; at: Date }> {
   // 上次可能其實開好了。綠界答不出來時可以再送：自訂編號一樣，不會開第二張；連不上就等下次
   if (i.tries > 1) {
@@ -141,7 +150,7 @@ async function issue(w: Work, i: Row): Promise<{ number: string; at: Date }> {
   });
   if (Number(r.RtnCode) !== 1) {
     // 手機條碼第 3 次以後還是被拒：除非確定條碼存在（那是別的原因，等人處理），不然改存綠界載具，馬上可以再領
-    if (i.carrier === 'mobile' && i.tries >= 3 && !(await w.ec.barcode(i.barcode))) {
+    if (i.carrier === 'mobile' && i.tries >= 3 && !(await barcodeExists(w, i.barcode))) {
       await w.tx((q) => q`select ow.pay_invoice_to_ecpay(${i.order_id}, ${i.tries}, ${new Date(w.now())})`);
       throw new Unclear('invoice_moved_to_ecpay');
     }

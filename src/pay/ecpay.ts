@@ -12,6 +12,7 @@ export class Unclear extends Error {}
 export const PRICE = 129;
 export const ITEM = '面試場次 1 場';
 const hosts = (c: PayConfig) => { const stage = c.mode === 'live' ? '' : '-stage'; return { pay: `https://payment${stage}.ecpay.com.tw`, bill: `https://einvoice${stage}.ecpay.com.tw`, more: `https://ecpayment${stage}.ecpay.com.tw` }; };
+const CHECK = '/B2CInvoice/CheckBarcode';
 export const payHost = (c: PayConfig) => hosts(c).pay;
 
 /** 台灣時間 yyyy/MM/dd HH:mm:ss */
@@ -20,6 +21,13 @@ export function fromTaipei(v: unknown): Date {
   const m = /^(\d{4})[/-](\d\d)[/-](\d\d) (\d\d:\d\d:\d\d)$/.exec(String(v)), at = new Date(m ? `${m[1]}-${m[2]}-${m[3]}T${m[4]}+08:00` : NaN);
   if (Number.isNaN(at.getTime())) throw new Unclear('bad_time');
   return at;
+}
+/** 信用卡明細的時間：文件 2894 寫 yyyy/MM/dd HH:mm:ss，範例卻是「2016/5/12 下午 07:09:17」，兩種都認 */
+export function cardTime(v: unknown): Date {
+  const m = /^(\d{4})\/(\d\d?)\/(\d\d?) (上午|下午) (0?[1-9]|1[0-2])(:\d\d:\d\d)$/.exec(String(v));
+  if (!m) return fromTaipei(v);
+  const two = (n: unknown) => String(n).padStart(2, '0');
+  return fromTaipei(`${m[1]}/${two(m[2])}/${two(m[3])} ${two(Number(m[5]) % 12 + (m[4] === '下午' ? 12 : 0))}${m[6]}`);
 }
 /** 授權單號：前面可能補零，去掉才比得起來。沒有或看不懂是 null */
 export const authNo = (v: unknown) => /^0*([1-9]\d{0,11})$/.exec(String(v ?? ''))?.[1] ?? null;
@@ -58,8 +66,8 @@ export const checkout = (o: Row, lang: string, c: PayConfig): { action: string; 
   }, c),
 });
 
-/** 一次請求或一次排程用的綠界。blocked：綠界回 403（問太快）時呼叫 */
-export function makeEcpay(c: PayConfig, now: () => number, fetcher: typeof fetch, blocked: () => Promise<unknown>) {
+/** 一次請求或一次排程用的綠界。blocked：綠界回 403（問太快）時呼叫；barcode 是驗證手機條碼被擋，不影響其他的 */
+export function makeEcpay(c: PayConfig, now: () => number, fetcher: typeof fetch, blocked: (barcode: boolean) => Promise<unknown>) {
   let sent = 0;
   async function post(url: string, type: string, body: string): Promise<string> {
     sent++;
@@ -70,7 +78,7 @@ export function makeEcpay(c: PayConfig, now: () => number, fetcher: typeof fetch
       status = r.status;
       text = await r.text();
     } catch { throw new Unclear('no_answer'); }
-    if (status === 403) await blocked();
+    if (status === 403) await blocked(url.endsWith(CHECK));
     if (status < 200 || status > 299) throw new Unclear(`http_${status}`);
     return text;
   }
@@ -107,7 +115,7 @@ export function makeEcpay(c: PayConfig, now: () => number, fetcher: typeof fetch
     /** 手機條碼在不在；問不到是 null */
     async barcode(code: string): Promise<boolean | null> {
       try {
-        const r = await bill('/B2CInvoice/CheckBarcode', { BarCode: code });
+        const r = await bill(CHECK, { BarCode: code });
         return Number(r.RtnCode) !== 1 ? null : r.IsExist === 'Y' ? true : r.IsExist === 'N' ? false : null;
       } catch (e) {
         if (e instanceof Unclear) return null;

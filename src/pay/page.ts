@@ -33,7 +33,8 @@ const zh = {
   errors: {
     no_barcode: '查不到這個手機條碼。請確認後再填一次，或改選綠界載具。', sales_off: '現在暫停購買，沒有扣款。',
     bad_carrier: '手機條碼不對。請填 / 開頭的 8 碼，或改選綠界載具。',
-    email_too_long: '帳號的 Email 太長，開不了電子發票，所以不能付款。', too_many_orders: '待付款的訂單太多了。請先完成其中一張，或明天再試。',
+    email_too_long: '帳號的 Email 太長，開不了電子發票，所以不能付款。', too_many_orders: '待付款的訂單太多了，請稍後再試。',
+    too_many_checks: '手機條碼驗證太多次了。請稍後再試，或改選綠界載具。',
     pay_stopped: '付款暫時不能使用，沒有扣款。請稍後再試。', other_account: '這一頁已經過期，或瀏覽器換了帳號。請確認上面的帳號，再按一次。',
     refund_late: '付款超過 7 天，不能退款。', refund_used: '這一場已經用過，不能退款。', refund_open: '有面試進行中或剛結束，現在還不能退款。結束 10 分鐘後再試。',
     refund_state: '這張訂單現在不能退款。', refund_failed: '退款沒有成功，場次已經加回來。請稍後再試。',
@@ -59,7 +60,8 @@ const en: typeof zh = {
   errors: {
     no_barcode: 'We cannot find this mobile barcode. Check it and try again, or choose the ECPay carrier.', sales_off: 'Purchases are paused. You have not been charged.',
     bad_carrier: 'That mobile barcode is not valid. Enter 8 characters starting with /, or choose the ECPay carrier.',
-    email_too_long: 'Your account email is too long for an e-invoice, so you cannot pay.', too_many_orders: 'Too many orders are waiting for payment. Finish one of them, or try again tomorrow.',
+    email_too_long: 'Your account email is too long for an e-invoice, so you cannot pay.', too_many_orders: 'Too many orders are waiting for payment. Please try again later.',
+    too_many_checks: 'Too many mobile barcode checks. Please try again later, or choose the ECPay carrier.',
     pay_stopped: 'Payments are temporarily unavailable. You have not been charged. Please try again later.', other_account: 'This page is out of date, or the browser changed accounts. Check the account above and try again.',
     refund_late: 'It has been more than 7 days since payment, so this cannot be refunded.', refund_used: 'This interview has been used, so it cannot be refunded.', refund_open: 'An interview is in progress or has just ended. Try again 10 minutes after it ends.',
     refund_state: 'This order cannot be refunded now.', refund_failed: 'The refund did not go through, and your interview was added back. Please try again later.',
