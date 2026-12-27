@@ -1,5 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { ApiError, costMicros, ESTIMATE_BYTES_PER_TOKEN, ESTIMATE_IMAGE_TOKENS, STREAM_ERROR, type Checked, type Usage } from '../contract.ts';
 import type { MakeRelay } from '../../test/contract/harness.ts';
+
+/** 一題從送出到結束最長多久 */
+const SEND_MS = 5 * 60 * 1000;
 
 type AiUsage = { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
 type AiEvent = { type?: string; message?: { usage?: AiUsage }; usage?: AiUsage; delta?: { type?: string; text?: string; thinking?: string; partial_json?: string } };
@@ -28,21 +32,22 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
     const stop = new AbortController(), abort = () => stop.abort();
     if (signal.aborted) throw new ApiError('ai_failed'); // 還沒送出，不用記費用
     signal.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, SEND_MS);
+    timer.unref?.();
 
-    const sent = JSON.stringify(body);
+    const sent = JSON.stringify(body), call = randomUUID();
     const usage: Usage = { model: body.model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, micros: 0 };
     let inputKnown = false, outputKnown = false, complete = false, received = 0, settled = false;
-    /** 每次送出都剛好 settle 一次；refused＝AI 明確拒絕，用量是 0，但仍要告訴 quota 這一題結束了 */
+    /** 每次送出都剛好 settle 一次；refused＝AI 明確拒絕，不記費用，但仍要告訴 quota 這一題結束了 */
     const settle = (refused = false) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       signal.removeEventListener('abort', abort);
-      if (!refused) {
-        if (!inputKnown) usage.input = estimateInput(body, sent);
-        if (!complete || !outputKnown) usage.output = Math.max(usage.output, Math.ceil(received / ESTIMATE_BYTES_PER_TOKEN));
-      }
+      if (!inputKnown) usage.input = estimateInput(body, sent);
+      if (!complete || !outputKnown) usage.output = Math.max(usage.output, Math.ceil(received / ESTIMATE_BYTES_PER_TOKEN));
       usage.micros = costMicros(usage.model, usage);
-      quota.settle(g, { ...usage }).catch(() => {});
+      quota.settle(g, call, refused ? null : { ...usage }).catch(() => {});
     };
 
     const ask = async () => fetch(new Request('https://api.anthropic.com/v1/messages', {
@@ -52,7 +57,7 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
       signal: stop.signal,
     }));
     const asked = ask().catch(() => null); // 原始錯誤可能帶金鑰或題目，不往外傳
-    try { await quota.allow(g); } catch (e) { abort(); settle(); throw e; }
+    try { await quota.allow(g, call); } catch (e) { abort(); settle(); throw e; }
     const answer = await asked;
     if (!answer?.ok || !answer.body) { abort(); settle(answer?.ok === false); throw new ApiError('ai_failed'); }
 
@@ -69,10 +74,9 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
     const finish = () => {
       abort();
       reader.cancel().catch(() => {});
-      signal.removeEventListener('abort', finish);
       settle();
     };
-    if (signal.aborted) finish(); else signal.addEventListener('abort', finish, { once: true });
+    if (stop.signal.aborted) finish(); else stop.signal.addEventListener('abort', finish, { once: true });
 
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {

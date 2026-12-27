@@ -18,7 +18,7 @@ function check(body: Record<string, unknown>, kind: Kind): Checked {
 }
 
 export const makeApp: MakeApp = async (o) => {
-  const db = makeDb(o.now), login = authOn(db, o.now), { quota, site } = quotaOn(db, o);
+  const db = makeDb(o.now), login = authOn(db, o.now), { quota, held } = quotaOn(db, o);
   const relay = await makeRelay({ now: o.now, quota, fetch: o.fetch, apiKey: o.apiKey });
 
   async function route(request: Request): Promise<Response> {
@@ -59,7 +59,7 @@ export const makeApp: MakeApp = async (o) => {
     disable: db.disable,
     spent: async (account) => db.spent(account),
     audit: db.audit,
-    dump: async () => JSON.stringify({ tables: db.tables, memory: db.memory, login: login.held, site }, (_, v) => (v instanceof Map ? [...v] : v)),
+    dump: async () => JSON.stringify({ tables: db.tables, memory: db.memory, login: login.held, quota: held }, (_, v) => (v instanceof Map || v instanceof Set ? [...v] : v)),
     flush: db.flush,
     db: db.control,
   };

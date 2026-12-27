@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { ApiError, DAY_UTC_OFFSET_MS, type AuditEntry, type Kind } from '../contract.ts';
 import type { DbControl, Now } from '../../test/contract/harness.ts';
 
-/** 還沒 settle 的請求數：underway＝allow 過，denied＝被 allow 拒絕 */
-export type Interview = { kind: Kind; startedAt: number; ended: boolean; charged: boolean; underway: number; denied: number };
+/** underway：allow 過、還沒 settle 的請求（編號 → 放行時間） */
+export type Interview = { kind: Kind; startedAt: number; ended: boolean; charged: boolean; underway: Map<string, number> };
 
 export type Memory = {
   email: string;
@@ -47,9 +47,9 @@ export function makeDb(now: Now) {
     return work();
   }
 
-  /** 一定要做成的寫入：失敗就留著補做，不丟錯。帳號已刪除就不寫了。 */
-  function write(account: string, work: () => void): Promise<void> {
-    return attempt(() => { if (tables.accounts.has(account)) work(); });
+  /** 一定要做成的寫入：失敗就留著補做，不丟錯。寫的時候帳號已刪除就改做 gone。 */
+  function write(account: string, work: () => void, gone = () => {}): Promise<void> {
+    return attempt(() => (tables.accounts.has(account) ? work() : gone()));
   }
 
   function attempt(work: () => void): Promise<void> {
@@ -83,6 +83,9 @@ export function makeDb(now: Now) {
     return id;
   }
 
+  /** 在 query 裡呼叫 */
+  const addDeletedSpend = (day: string, micros: number) => tables.deletedSpend.set(day, (tables.deletedSpend.get(day) ?? 0) + micros);
+
   async function disable(id: string) {
     const m = memory.get(id);
     if (!m || m.disabled) return;
@@ -98,7 +101,7 @@ export function makeDb(now: Now) {
   const remove = (id: string) => query(() => {
     if (!tables.accounts.delete(id)) return;
     memory.delete(id);
-    for (const s of tables.spend) if (s.account === id) tables.deletedSpend.set(s.day, (tables.deletedSpend.get(s.day) ?? 0) + s.micros);
+    for (const s of tables.spend) if (s.account === id) addDeletedSpend(s.day, s.micros);
     for (const name of ['logins', 'interviews', 'credits', 'spend', 'audit'] as const) {
       const rows: { account: string | null }[] = tables[name];
       rows.splice(0, rows.length, ...rows.filter((r) => r.account !== id));
@@ -108,9 +111,10 @@ export function makeDb(now: Now) {
 
   const sum = (rows: number[]) => rows.reduce((a, b) => a + b, 0);
   return {
-    tables, memory, query, write, flush, control, createAccount, disable, remove,
+    tables, memory, query, write, flush, control, createAccount, addDeletedSpend, disable, remove,
     left: (id: string) => sum(tables.credits.filter((c) => c.account === id).map((c) => c.delta)),
     spent: (id: string) => sum(tables.spend.filter((s) => s.account === id).map((s) => s.micros)),
+    siteSpent: (day: string) => sum(tables.spend.filter((s) => s.day === day).map((s) => s.micros)) + (tables.deletedSpend.get(day) ?? 0),
     audit: async () => structuredClone(tables.audit),
   };
 }

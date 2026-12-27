@@ -69,7 +69,7 @@ create index on ow.spend (day);
 -- 已刪除帳號的費用，只剩每天的總數。少了它，刪除帳號會讓全站當天的費用變少，上限就擋不住。
 create table ow.deleted_spend (
   day date primary key,
-  micros bigint not null
+  micros bigint not null check (micros >= 0)
 );
 
 create table ow.orders (
@@ -122,6 +122,19 @@ as $$
         + coalesce((select d.micros from ow.deleted_spend d where d.day = p_day), 0))::bigint
 $$;
 
+-- 帳號刪除後才到的費用，記進台灣日期的今天。
+create function ow.add_deleted_spend(p_micros bigint) returns void
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if p_micros is null or p_micros < 0 then
+    raise exception 'micros must not be negative' using errcode = 'invalid_parameter_value';
+  end if;
+  insert into ow.deleted_spend as d (day, micros) values ((now() at time zone 'Asia/Taipei')::date, p_micros)
+  on conflict (day) do update set micros = d.micros + excluded.micros;
+end
+$$;
+
 -- 刪除 app.me 那個帳號。已經刪掉的再刪一次不算錯，也不多留紀錄。
 create function ow.delete_account() returns void
 language plpgsql security definer set search_path = ''
@@ -156,7 +169,7 @@ end
 $$;
 
 revoke all on all functions in schema ow from public;
-grant execute on function ow.me(), ow.sign_in(text, text), ow.find_login(text) to ow_app;
+grant execute on function ow.me(), ow.sign_in(text, text), ow.find_login(text), ow.add_deleted_spend(bigint) to ow_app;
 grant execute on function ow.spend_total(date), ow.delete_account() to ow_app, ow_admin;
 
 -- ── RLS ──
