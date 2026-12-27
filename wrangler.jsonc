@@ -1,0 +1,50 @@
+// Worker 的設定，約定見 CONTRACT.md「接線」。只有 staging 與 production；沒選環境就部署不會是能用的後端。
+// 這裡不寫帳號代碼、網域、金鑰、連線字串。密鑰只列名稱，值用 wrangler secret put <名稱> --env <環境> 設定。
+// 選填的密鑰：PAY_DATABASE_URL、PUBLIC_BASE_URL、ECPAY_*、PAY_SALES（沒有就不開放付款）、ALERT_URL（卡住時通知）。
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "openwhy-cloud",
+  "main": "src/index.ts",
+  // 2026-11-17 起 App 斷線時 request.signal 才會中止
+  "compatibility_date": "2026-11-17",
+  "compatibility_flags": ["nodejs_compat"],
+  "triggers": { "crons": ["*/10 * * * *"] },
+  // 免費方案只有 SQLite 儲存
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Accounts", "Signins", "Site"] }],
+  // 平台自己的紀錄會帶完整網址（登入碼、付款代碼），所以關掉；只留程式自己寫的
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+    "traces": { "enabled": false }
+  },
+  // 綁定、變數、密鑰名稱不會從上層帶下來，兩邊都要寫
+  "env": {
+    "staging": {
+      "name": "openwhy-cloud-staging",
+      "vars": { "ENVIRONMENT": "staging" },
+      "durable_objects": {
+        "bindings": [
+          { "name": "ACCOUNTS", "class_name": "Accounts" },
+          { "name": "SIGNINS", "class_name": "Signins" },
+          { "name": "SITE", "class_name": "Site" }
+        ]
+      },
+      "ratelimits": [{ "name": "START_LIMIT", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } }],
+      "secrets": { "required": ["DATABASE_URL", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "ANTHROPIC_API_KEY", "ADMIN_KEY"] }
+    },
+    "production": {
+      "name": "openwhy-cloud-production",
+      "vars": { "ENVIRONMENT": "production" },
+      "durable_objects": {
+        "bindings": [
+          { "name": "ACCOUNTS", "class_name": "Accounts" },
+          { "name": "SIGNINS", "class_name": "Signins" },
+          { "name": "SITE", "class_name": "Site" }
+        ]
+      },
+      "ratelimits": [{ "name": "START_LIMIT", "namespace_id": "1002", "simple": { "limit": 20, "period": 60 } }],
+      "secrets": { "required": ["DATABASE_URL", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "ANTHROPIC_API_KEY", "ADMIN_KEY"] }
+    }
+  }
+}
