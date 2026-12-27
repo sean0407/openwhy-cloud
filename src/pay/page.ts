@@ -31,7 +31,7 @@ const zh = {
   gone: '連結已失效', goneSays: '付款連結只能用一次，付款頁開啟 30 分鐘後也會失效。付款結果不受影響，請回 App 重新打開付款頁。',
   down: '暫時不能使用', downSays: '請稍後再試。',
   errors: {
-    no_barcode: '查不到這個手機條碼。請確認後再填一次，或改選綠界載具。', sales_off: '現在暫停購買，沒有扣款。',
+    no_barcode: '查不到這個手機條碼。請確認後再填一次，或改選綠界載具。', barcode_unchecked: '現在沒辦法確認這個手機條碼，沒有扣款。請稍後再試，或改選綠界載具。', sales_off: '現在暫停購買，沒有扣款。',
     bad_carrier: '手機條碼不對。請填 / 開頭的 8 碼，或改選綠界載具。',
     email_too_long: '帳號的 Email 太長，開不了電子發票，所以不能付款。', too_many_orders: '待付款的訂單太多了，請稍後再試。',
     too_many_checks: '手機條碼驗證太多次了。請稍後再試，或改選綠界載具。',
@@ -58,7 +58,7 @@ const en: typeof zh = {
   gone: 'This link has expired', goneSays: 'A payment link works once, and the payment page expires after 30 minutes. Your payment result is not affected. Open the payment page again from the app.',
   down: 'Temporarily unavailable', downSays: 'Please try again later.',
   errors: {
-    no_barcode: 'We cannot find this mobile barcode. Check it and try again, or choose the ECPay carrier.', sales_off: 'Purchases are paused. You have not been charged.',
+    no_barcode: 'We cannot find this mobile barcode. Check it and try again, or choose the ECPay carrier.', barcode_unchecked: 'We cannot check this mobile barcode right now. You have not been charged. Please try again later, or choose the ECPay carrier.', sales_off: 'Purchases are paused. You have not been charged.',
     bad_carrier: 'That mobile barcode is not valid. Enter 8 characters starting with /, or choose the ECPay carrier.',
     email_too_long: 'Your account email is too long for an e-invoice, so you cannot pay.', too_many_orders: 'Too many orders are waiting for payment. Please try again later.',
     too_many_checks: 'Too many mobile barcode checks. Please try again later, or choose the ECPay carrier.',

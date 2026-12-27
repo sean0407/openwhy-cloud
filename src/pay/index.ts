@@ -129,19 +129,20 @@ export function createPay(env: PayEnv): { handle(request: Request): Promise<Resp
     });
   }
 
-  /** 確定不存在才是 true；問不到就照格式收下，不能因為驗證的服務停了就不能買 */
-  async function unknownBarcode(config: PayConfig, mine: Tx, code: string): Promise<boolean> {
+  /** 不存在的條碼，綠界照樣開得成發票，買的人收不到（實測）。所以要確定存在才放行：可以是 null */
+  async function badBarcode(config: PayConfig, mine: Tx, code: string): Promise<'no_barcode' | 'barcode_unchecked' | null> {
     // 先記一次、提交再問；暫停中不問。太多次會丟 too_many_checks
     const [r] = await mine((q) => q`select ow.pay_check_barcode(${at()}) as yes`);
-    if (!r!.yes) return false;
-    try { return await withPay(config, ({ ec }) => ec.barcode(code)) === false; } catch (e) {
-      note('buy', '驗證不了手機條碼', e);
-      return false;
+    if (!r!.yes) return 'barcode_unchecked';
+    try { return await withPay(config, ({ ec }) => ec.barcode(code)) ? null : 'no_barcode'; } catch (e) {
+      note('buy', '下單前的手機條碼', e);
+      return 'barcode_unchecked';
     }
   }
   async function buy(config: PayConfig, mine: Tx, email: string, lang: Lang, f: Record<string, string>, show: Show): Promise<Response> {
     if (!selling) return show(503, 'sales_off');
-    if (f.carrier === 'mobile' && BARCODE.test(f.barcode ?? '') && await unknownBarcode(config, mine, f.barcode!)) return show(400, 'no_barcode');
+    const bad = f.carrier === 'mobile' && BARCODE.test(f.barcode ?? '') ? await badBarcode(config, mine, f.barcode!) : null;
+    if (bad) return show(bad === 'no_barcode' ? 400 : 503, bad);
     const carrier = f.carrier ?? '', [o] = await mine((q) => q`select * from ow.pay_start(${carrier}, ${carrier === 'mobile' ? f.barcode ?? '' : null}, ${at()})`);
     return goPage(lang, config, email, checkout(o!, lang, config));
   }

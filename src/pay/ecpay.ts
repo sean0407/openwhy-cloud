@@ -1,6 +1,6 @@
 // 和綠界說話：檢查碼、加密、送要求。看不懂的回覆一律丟 Unclear，不當成功也不當失敗。
 // 文件（https://developers.ecpay.com.tw 底下）：檢查碼 /2902/、產生訂單 /2862/、付款結果通知 /2878/、額外欄位 /5675/、查詢訂單 /2890/、
-//   請退款 /2885/ 與流程 /2883/、信用卡明細 /2894/、用訂單編號查明細 /9088/、手機條碼驗證 /7886/、開立發票 /7896/、作廢 /7906/、折讓 /7901/、查發票 /7923/、加密 /7958/
+//   請退款 /2885/ 與流程 /2883/、用訂單編號查信用卡明細 /9088/、手機條碼驗證 /7886/、開立發票 /7896/、作廢 /7906/、折讓 /7901/、查發票 /7923/、加密 /7958/
 import { createCipheriv, createDecipheriv, createHash, timingSafeEqual } from 'node:crypto';
 import type { PayConfig } from './config.ts';
 
@@ -22,7 +22,7 @@ export function fromTaipei(v: unknown): Date {
   if (Number.isNaN(at.getTime())) throw new Unclear('bad_time');
   return at;
 }
-/** 信用卡明細的時間：文件 2894 寫 yyyy/MM/dd HH:mm:ss，範例卻是「2016/5/12 下午 07:09:17」，兩種都認，小時一位或兩位數都收 */
+/** 信用卡明細的時間：文件與實測（早上）是 yyyy/MM/dd HH:mm:ss；下午的還沒實測，舊明細（文件 2894）的範例是「2016/5/12 下午 07:09:17」，兩種都認，小時一位或兩位數都收 */
 export function cardTime(v: unknown): Date {
   const m = /^(\d{4})\/(\d\d?)\/(\d\d?) (上午|下午) (0?[1-9]|1[0-2])(:\d\d:\d\d)$/.exec(String(v));
   if (!m) return fromTaipei(String(v).replace(/^(\d{4}\/\d\d\/\d\d) (\d:)/, '$1 0$2'));
@@ -61,7 +61,7 @@ export const checkout = (o: Row, lang: string, c: PayConfig): { action: string; 
   fields: signed({
     MerchantID: c.shop.merchant, MerchantTradeNo: o.trade_no, MerchantTradeDate: taipei(o.created_at.getTime()), PaymentType: 'aio', TotalAmount: String(o.amount),
     TradeDesc: '面試場次', ItemName: ITEM, ReturnURL: `${c.base}/pay/notify`, ClientBackURL: `${c.base}/pay?lang=${lang}`, ChoosePayment: 'Credit', EncryptType: '1',
-    // 退款要用通知裡的授權單號。銀聯卡關帳前不能取消，所以不收
+    // 要有這個，通知與查詢才有授權單號，退款時核對用。銀聯卡關帳前不能取消，所以不收
     NeedExtraPaidInfo: 'Y', UnionPay: '2', ...(lang === 'en' && { Language: 'ENG' }),
   }, c),
 });
@@ -105,22 +105,13 @@ export function makeEcpay(c: PayConfig, now: () => number, fetcher: typeof fetch
     sent: () => sent,
     ask: (path: string, f: Fields) => post(hosts(c).pay + path, 'application/x-www-form-urlencoded', new URLSearchParams(signed(f, c)).toString()),
     bill,
-    /** 用訂單編號找授權單號；沒有就丟 Unclear */
-    async findAuth(o: Row): Promise<string> {
-      const { RtnMsg, RtnValue: v } = await sealed(`${hosts(c).more}/1.0.0/CreditDetail/QueryTrade`, c.shop, { MerchantTradeNo: o.trade_no });
-      const auth = authNo(v?.TradeID);
-      if (RtnMsg || !auth || Number(v.Amount) !== o.amount) throw new Unclear('auth_missing');
-      return auth;
-    },
-    /** 手機條碼在不在；問不到是 null */
-    async barcode(code: string): Promise<boolean | null> {
-      try {
-        const r = await bill(CHECK, { BarCode: code });
-        return Number(r.RtnCode) !== 1 ? null : r.IsExist === 'Y' ? true : r.IsExist === 'N' ? false : null;
-      } catch (e) {
-        if (e instanceof Unclear) return null;
-        throw e;
-      }
+    /** 用訂單編號查信用卡明細（文件 9088），用付款那一組金鑰 */
+    detail: (trade_no: string) => sealed(`${hosts(c).more}/1.0.0/CreditDetail/QueryTrade`, c.shop, { MerchantTradeNo: trade_no }),
+    /** 手機條碼在不在；問不到、看不懂都丟 Unclear */
+    async barcode(code: string): Promise<boolean> {
+      const r = await bill(CHECK, { BarCode: code });
+      if (Number(r.RtnCode) !== 1 || (r.IsExist !== 'Y' && r.IsExist !== 'N')) throw new Unclear('barcode_unreadable');
+      return r.IsExist === 'Y';
     },
   };
 }

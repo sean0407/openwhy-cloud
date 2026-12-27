@@ -12,7 +12,6 @@ export type PayEnv = {
   ECPAY_MERCHANT_ID?: string;
   ECPAY_HASH_KEY?: string;
   ECPAY_HASH_IV?: string;
-  ECPAY_CREDIT_CHECK?: string;
   ECPAY_INVOICE_MERCHANT_ID?: string;
   ECPAY_INVOICE_HASH_KEY?: string;
   ECPAY_INVOICE_HASH_IV?: string;
@@ -29,7 +28,7 @@ export type PayEnv = {
 };
 type Keys = { merchant: string; key: string; iv: string };
 /** 有金鑰，不能送到瀏覽器，也不能印出來 */
-export type PayConfig = { mode: 'test' | 'live'; base: string; seller: { name: string; tax_id: string } | null; db: string; shop: Keys & { check: string }; bill: Keys };
+export type PayConfig = { mode: 'test' | 'live'; base: string; seller: { name: string; tax_id: string } | null; db: string; shop: Keys; bill: Keys };
 
 /** 統一編號的檢查碼（財政部的規則） */
 function taxOk(v: string): boolean {
@@ -42,7 +41,8 @@ const userOf = (url: string | undefined) => (url && URL.canParse(url) ? new URL(
 /** 沒有任何 ECPAY_ 設定是 null（還沒開放付款）。缺一部分、寫錯或混用就丟錯，訊息只有變數名稱 */
 export function payConfig(env: Partial<PayEnv>): PayConfig | null {
   const all = env as Record<string, unknown>, get = (name: string) => { const v = all[name]; return typeof v === 'string' ? v.trim() : ''; };
-  if (!Object.keys(all).some((k) => k.startsWith('ECPAY_') && get(k))) return null;
+  // 商家檢查碼（ECPAY_CREDIT_CHECK）已經不用，舊的還留著也不看
+  if (!Object.keys(all).some((k) => k.startsWith('ECPAY_') && k !== 'ECPAY_CREDIT_CHECK' && get(k))) return null;
   const need = (name: string, ok: (v: string) => boolean = Boolean) => {
     const v = get(name);
     if (!v || !ok(v)) throw new Error(`${name} is missing or invalid`);
@@ -62,7 +62,7 @@ export function payConfig(env: Partial<PayEnv>): PayConfig | null {
     mode, base: new URL(base).origin,
     // 和網站同一個身分的話，網站就加得了場次
     db: need('PAY_DATABASE_URL', (v) => !!userOf(v) && userOf(v) !== userOf(env.DATABASE_URL)),
-    shop: { ...keys('ECPAY_'), check: need('ECPAY_CREDIT_CHECK', (v) => /^\d+$/.test(v)) }, bill: keys('ECPAY_INVOICE_'),
+    shop: keys('ECPAY_'), bill: keys('ECPAY_INVOICE_'),
     seller: mode === 'live' || get('ECPAY_SELLER_NAME') || get('ECPAY_SELLER_TAX_ID') ? { name: need('ECPAY_SELLER_NAME'), tax_id: need('ECPAY_SELLER_TAX_ID', taxOk) } : null,
   };
 }
