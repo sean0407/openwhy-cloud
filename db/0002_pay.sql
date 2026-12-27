@@ -1,11 +1,12 @@
--- 【提案】付款：訂單欄位、發票、付款連結、場次帳連到訂單，以及只能執行收款函式的 ow_pay 與人工結案用的 ow_ops。
--- 還沒生效。總控看過後搬到 db/0002_pay.sql，檢查會自動改用那一份。約定見 CONTRACT.md「付款」。
+-- 付款：訂單欄位、發票、付款連結、場次帳連到訂單，以及只能執行收款函式的 ow_pay 與人工結案用的 ow_ops。
+-- 約定見 CONTRACT.md「付款」。回復用 db/rollback/0002_pay.sql，有任何訂單就會拒絕。
 --
 -- 套用方式同 0001：資料庫擁有者執行一次，整份一個交易（檔內不寫 begin/commit）：
 --   psql --single-transaction -v ON_ERROR_STOP=1 -f db/0002_pay.sql
 -- 建好後用 SQL 開放連線：alter role ow_pay login password '…'。ow_ops 不登入，營運人員一人一個只屬於 ow_ops 的帳號。
 --
 -- 網站（ow_app）只能下單、開始退款，加不了場次，也寫不進付款結果。ow_pay 沒有任何一張表的權限。
+-- 整張表清空（TRUNCATE）沒有另外擋：網站、收款、營運、管理四種身分都沒有這個權限，只有資料庫擁有者做得到。
 -- 上鎖順序：扣場的帳號鎖（advisory，和 src/quota 同一把）→ 帳號 → 場次帳 → 訂單 → 發票。時間由程式傳入。
 
 create role ow_pay nologin;
@@ -36,7 +37,7 @@ alter table ow.orders
   -- 上一次問綠界或送退款的時間與第幾次：同一筆不會同時送兩次，舊的一次晚回來也認得出來
   add column tried_at timestamptz,
   add column tries integer not null default 0,
-  -- 人工結案的紀錄，只加不改：[{at, by, result, reason}]。網站讀不到
+  -- 人工結案的紀錄，只加不改：[{at, db_at, by, result, reason}]。網站讀不到
   add column closings jsonb not null default '[]',
   add check (barcode is null or carrier = 'mobile'),
   add check (status not in ('paid', 'refunding', 'refunded') or (ecpay_no is not null and paid_at is not null)),
@@ -218,6 +219,8 @@ begin
   update ow.orders set status = 'refunding', refund_at = p_now, tries = tries + 1,
     tried_at = case when not exists (select 1 from ow.pay_state where paused_until > p_now) then p_now end where id = p_order returning * into o;
   insert into ow.credits (account_id, delta, order_id) values (o.account_id, -1, o.id);
+  -- 整列會回給網站，結案紀錄（營運人員與理由）不能跟著出去
+  o.closings := '[]';
   return o;
 end $$;
 
@@ -352,7 +355,8 @@ begin
   if o.status <> 'refunding' then raise exception 'refund_state'; end if;
   if o.tried_at > p_now - interval '5 minutes' then raise exception 'refund_busy'; end if;
   if o.account_id is null and not p_refunded then raise exception 'account_gone'; end if;
-  update ow.orders set closings = closings || jsonb_build_object('at', p_now, 'by', session_user, 'result', case when p_refunded then 'refunded' else 'not_refunded' end, 'reason', v_reason) where id = o.id;
+  -- p_now 是結案的人自己填的（填晚一點就能跳過 5 分鐘），所以另外記資料庫的時間 db_at，亂填看得出來
+  update ow.orders set closings = closings || jsonb_build_object('at', p_now, 'db_at', now(), 'by', session_user, 'result', case when p_refunded then 'refunded' else 'not_refunded' end, 'reason', v_reason) where id = o.id;
   if p_refunded then perform ow.pay_refunded(o.id, p_now); else perform ow.pay_refund_failed(o.id, o.tries); end if;
 end $$;
 
