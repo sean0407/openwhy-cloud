@@ -48,10 +48,12 @@ async function lookUp(w: Work, o: Row) {
 // ── 退款 ──
 const HOUR = 3600_000, DAY = 24 * HOUR;
 type Step = 'N' | 'E' | 'R';
-/** 看信用卡明細決定下一步（文件 2883）。done：已經放棄或已經全額退刷。沒寫在文件裡的組合一律 Unclear */
-async function nextStep({ c: { shop }, ec }: Work, o: Row): Promise<Step | 'done'> {
+/** 授權單號有問題，要馬上通知人 */
+class BadAuth extends Unclear {}
+/** 問信用卡明細，核對是不是這一張的。status 是整筆的狀態，rows 是關帳紀錄 */
+async function detail({ c: { shop }, ec }: Work, o: Row): Promise<{ status: string; rows: { status: string; amount: number }[] }> {
   const text = await ec.ask('/CreditDetail/QueryTrade/V2', { MerchantID: shop.merchant, CreditRefundId: o.auth_no, CreditAmount: String(o.amount), CreditCheckCode: shop.check });
-  let v: Row, rows: { status: string; amount: number }[];
+  let v: Row, rows: Awaited<ReturnType<typeof detail>>['rows'];
   try {
     const r = JSON.parse(text) as Row;
     v = r.RtnValue;
@@ -61,14 +63,19 @@ async function nextStep({ c: { shop }, ec }: Work, o: Row): Promise<Step | 'done
   // 授權單號可能填錯，或和別張重複：授權時間要和這張的付款時間差在 1 天以內，不然別張的退款會看成這張的
   let time: number;
   try { time = cardTime(v.authtime).getTime(); } catch { throw new Unclear('detail_bad_auth_time'); }
-  if (Math.abs(time - o.paid_at.getTime()) > DAY) throw new Unclear('detail_auth_time_differs');
+  if (Math.abs(time - o.paid_at.getTime()) > DAY) throw new BadAuth('detail_auth_time_differs');
+  return { status: v.status, rows };
+}
+/** 看明細決定下一步（文件 2883）。done：已經放棄或已經全額退刷。沒寫在文件裡的組合一律 Unclear */
+async function nextStep(w: Work, o: Row): Promise<Step | 'done'> {
+  const { status, rows } = await detail(w, o);
   // 我們只做全額，所以每一筆都是全額。退刷是關帳之後再多一筆，負的還是正的文件沒寫清楚，兩種都認
   const live = rows.filter((x) => x.status === '要關帳' || x.status === '已關帳'), [shot, back] = live, last = rows.at(-1);
   if (!shot) {
     const fits = rows.every((x) => x.amount > 0 && ['操作取消', '已取消'].includes(x.status));
-    if (fits && v.status === '已取消') return 'done';
-    if (fits && (last ? last.status === '操作取消' : v.status === '已授權')) return 'N';
-  } else if (v.status !== '已取消' && shot.amount > 0 && last === live.at(-1)) {
+    if (fits && status === '已取消') return 'done';
+    if (fits && (last ? last.status === '操作取消' : status === '已授權')) return 'N';
+  } else if (status !== '已取消' && shot.amount > 0 && last === live.at(-1)) {
     if (live.length === 2 && back && shot.status === '已關帳') return 'done';
     if (live.length === 1 && rows.every((x) => x.amount > 0)) return shot.status === '要關帳' ? 'E' : 'R';
   }
@@ -89,7 +96,11 @@ async function act({ c, ec, now }: Work, o: Row, Action: Step): Promise<boolean>
 async function giveBack(w: Work, o: Row, first: boolean): Promise<boolean> {
   for (let n = 0; n < 2; n++) {
     const step = await nextStep(w, o);
-    if (step === 'done') return true;
+    if (step === 'done') {
+      // 人補的單號可能是同一天的另一筆：不是自己送成的，就要人確認
+      if (o.auth_by_hand) throw new BadAuth('detail_done_by_hand_auth');
+      return true;
+    }
     if (!(await act(w, o, step))) {
       if (first && n === 0 && (await nextStep(w, o)) === step) return false;
       throw new Unclear('refund_refused');
@@ -109,7 +120,11 @@ export async function settleRefund(w: Work, o: Row, first: boolean): Promise<'re
     await tx((q) => q`select ow.pay_paid(${o.trade_no}, ${o.amount}, ${o.ecpay_no}, ${auth}, ${o.paid_at}, ${new Date(now())})`);
     o = { ...o, auth_no: auth };
   }
-  if (await giveBack(w, o, first)) {
+  const back = await giveBack(w, o, first).catch(async (e: unknown) => {
+    if (e instanceof BadAuth) await tx((q) => q`select ow.pay_auth_bad(${o.id}, ${o.tries}, ${new Date(now())})`);
+    throw e;
+  });
+  if (back) {
     await tx((q) => q`select ow.pay_refunded(${o.id}, ${new Date(now())})`);
     return 'refunded';
   }

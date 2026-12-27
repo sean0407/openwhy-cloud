@@ -22,10 +22,10 @@ export function fromTaipei(v: unknown): Date {
   if (Number.isNaN(at.getTime())) throw new Unclear('bad_time');
   return at;
 }
-/** 信用卡明細的時間：文件 2894 寫 yyyy/MM/dd HH:mm:ss，範例卻是「2016/5/12 下午 07:09:17」，兩種都認 */
+/** 信用卡明細的時間：文件 2894 寫 yyyy/MM/dd HH:mm:ss，範例卻是「2016/5/12 下午 07:09:17」，兩種都認，小時一位或兩位數都收 */
 export function cardTime(v: unknown): Date {
   const m = /^(\d{4})\/(\d\d?)\/(\d\d?) (上午|下午) (0?[1-9]|1[0-2])(:\d\d:\d\d)$/.exec(String(v));
-  if (!m) return fromTaipei(v);
+  if (!m) return fromTaipei(String(v).replace(/^(\d{4}\/\d\d\/\d\d) (\d:)/, '$1 0$2'));
   const two = (n: unknown) => String(n).padStart(2, '0');
   return fromTaipei(`${m[1]}/${two(m[2])}/${two(m[3])} ${two(Number(m[5]) % 12 + (m[4] === '下午' ? 12 : 0))}${m[6]}`);
 }
