@@ -15,7 +15,8 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | 方法與路徑 | 送 | 回 |
 |---|---|---|
 | `GET /v1/auth/start?challenge=<S256>&port=<1024-65535>&state=<隨機>` | | 302 到 Google；完成後 302 到 `http://127.0.0.1:<port>/?code=…&state=…`（只允許這個位址） |
-| `POST /v1/auth/token` | `{code, verifier}` | `{access, access_expires_at, refresh}`（時間都是 epoch 毫秒）；code 只能用一次，60 秒內有效；code 或 verifier 不對回 400 |
+| `GET /v1/auth/callback` | Google 帶回的 `code`、`state` | 302 到上面的本機位址；`state` 不對或過期（10 分鐘）回 400，不轉址 |
+| `POST /v1/auth/token` | `{code, verifier}` | `{access, access_expires_at, refresh}`（時間都是 epoch 毫秒）；code 只能用一次，60 秒內有效；code 或 verifier 不對回 400，那個 code 同時作廢 |
 | `POST /v1/auth/refresh` | `{refresh}` | 同上；舊 refresh 立即作廢，再拿舊的來用就登出這台裝置 |
 | `POST /v1/auth/logout` | | 204 |
 | `GET /v1/me` | | `{id, email, interviews_left}` |
@@ -39,11 +40,12 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | 429 | `spend_limit` | 到達個人或全站費用上限；AI 停止，App 其他功能照常 |
 | 429 | `too_fast` | 同一帳號任意 60 秒內超過 30 題（`prep` 也算）；帶 `retry-after`（秒），等完就能再問 |
 | 502 | `ai_failed` | AI 沒回應或拒絕；不含對方的原始錯誤 |
+| 503 | `unavailable` | 後端自己暫時不行，例如資料庫連不上；不含內部訊息 |
 
 已經開始轉送後才出錯：送 `event: error`，`data: {"type":"error","error":{"type":"ai_failed"}}`，然後結束。
 
 ## 扣場規則
-- `interview`：第一次送出文字（`content_block_delta` 的 `text_delta`）時扣 1 場。同一個 id 之後不再扣。沒出現過文字就不扣。
+- `interview`：第一次送出文字（`content_block_delta` 的 `text_delta`）時扣 1 場。同一個 id 之後不再扣。沒出現過文字就不扣。場次結束後才出現的第一個字也要扣，所以 `end` 回的 `charged` 之後可能從 false 變 true。
 - `practice`：不扣場。每個帳號每天（台灣時間）最多 3 次，第 4 次開場回 402。
 - `prep`（匯入履歷、整理職缺、事後檢討）：不扣場。每個帳號每天（台灣時間）最多 10 次，第 11 次開場回 402。
 - 一場開場後 4 小時自動結束。同一帳號同時最多 2 場 `interview` 或 `practice` 開著，第 3 場回 409；`prep` 另計，最多 2 個。
@@ -51,6 +53,11 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 - 費用上限以台灣日期計算、隔天歸零：每個帳號一天 3 美元、全站一天 20 美元（可由設定調整）。帳號的今日費用放在記憶體狀態裡，`allow` 同時檢查。
 - `allow` 沒過時立刻中止已送往 AI 的請求；這樣最多多花一題的錢，換取不必等待。
 - 用完的判斷在開場時：剩下的場數減去「開著還沒扣的 interview」小於 1 就回 402。
+
+- 每次送給 AI 都要記費用，包括中途斷線、被 `allow` 中止、AI 沒給完整用量。缺的部分往高估：輸入以送出的位元組數除以 2，輸出取「已知用量」與「已收到的文字位元組數除以 2」較大者；圖片每張算 1600。AI 明確拒絕（4xx、5xx）不記。
+- AI 沒送 `message_stop` 就斷線，算中途出錯。
+- 單價寫在 `src/contract.ts` 的 `PRICES`（每百萬 token 的美元：輸入、輸出、快取讀、快取寫），兩個模型都要有，金額由它計算，不接受呼叫端給的金額。
+- 已知限制：刪除帳號再重新登入，每日次數與個人費用會歸零；全站上限仍然有效（`deleted_spend` 只留每日總數，不含身分）。
 
 ## 內部模組
 ```ts
@@ -60,6 +67,7 @@ interface Auth { identify(request: Request): Promise<Account | null> }          
 type Grant = { interview: string; account: string; kind: Kind; expiresAt: number };
 interface Quota {
   open(a: Account, id: string, kind: Kind): Promise<{ grant: Grant; charged: boolean }>; // 可以查資料庫
+  grant(a: Account, id: string): Promise<Grant>; // 用 id 找開著的場次；不查資料庫；沒有或不是自己的丟 404，已結束或到期丟 409
   allow(g: Grant): Promise<void>;            // 每題呼叫；不查資料庫；不行就丟 ApiError
   firstText(g: Grant): Promise<void>;        // 扣場；可重複呼叫，只算一次；失敗要能補做，不擋住文字
   settle(g: Grant, usage: Usage): Promise<void>; // 記費用；在回應結束後做
@@ -72,10 +80,11 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 每個介面都有假的替身（`src/fake/`），和真的程式通過同一套 `test/contract/*.ts`。中途斷線也要 `settle`，用已知的用量。
 
 ## 資料表（schema `ow`，一次建好）
-`accounts(id, email, google_sub, disabled_at)`、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id)`（其他欄位留給付款）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；`action` 是 `login`、`logout`、`disable`、`delete`、`charge`、`admin`；不含內容）。各表另有時間欄位。
+`accounts(id, email, google_sub, disabled_at)`、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id)`（其他欄位留給付款）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；`action` 是 `login`、`logout`、`disable`、`delete`、`charge`、`admin`；不含內容；資料庫限定只能是這些值）、`deleted_spend(day, micros)`。各表另有時間欄位。`credits.interview_id` 有值時一定是同一帳號真的場次（外鍵）；`open` 要先寫好場次。
+- 交易裡一律先寫 `credits` 再改 `interviews`，和刪除帳號的順序一致。同一帳號的開場與扣場由它的 Durable Object 排隊。
 - 「只加不改」是對網站帳號而言。刪除帳號由 `ow.delete_account()` 執行：場次帳、登入、場次、費用整列刪除，`orders` 留下依法要留的欄位並清空 `account_id`，`audit` 留一筆不含身分的刪除紀錄。
 - 建帳號、用 Google 識別碼或 refresh 找人、加總全站費用，都走 `security definer` 函式，並固定 `search_path`。
-角色：`ow_app` 只能經 RLS 存取 `app.me` 那個帳號；`ow_admin` 給 Sean 的管理指令；網站不能用管理員連線。
+角色：`ow_app` 只能經 RLS 存取 `app.me` 那個帳號；`ow_admin` 給管理指令，每個動作都記一筆 `admin`；網站不能用管理員連線。
 
 ## 範圍
 `src/contract.ts`、`src/fake/`、`test/contract/`、`db/`、`src/index.ts`、設定檔只由總控改。`cloud:auth`→`src/auth/`、`cloud:relay`→`src/relay/`、`cloud:quota`→`src/quota/`、`cloud:pay`→`src/pay/`、`cloud:ops`→`src/ops/`，各自的測試在 `test/<名稱>/`。
