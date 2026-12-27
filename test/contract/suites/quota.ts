@@ -1,8 +1,8 @@
-// 約定「扣場規則」、內部模組 Quota
+// 約定「扣場規則」、內部模組 Quota、429、audit 的扣場
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { ApiError, INTERVIEW_MS, MODELS, type Account, type Grant, type Usage } from '../../../src/contract.ts';
+import { ApiError, INTERVIEW_MS, MODELS, type Account, type Grant, type Kind, type Usage } from '../../../src/contract.ts';
 import { clock, HOUR, rejectsWith, within, type MakeQuota, type QuotaHarness, type QuotaOptions } from '../harness.ts';
 
 const usage = (micros: number): Usage => ({ model: MODELS[0]!, input: 100, output: 50, cacheRead: 0, cacheWrite: 0, micros });
@@ -10,15 +10,20 @@ const usage = (micros: number): Usage => ({ model: MODELS[0]!, input: 100, outpu
 export function quotaContract(make: MakeQuota) {
   const run = (name: string, body: (h: QuotaHarness, time: ReturnType<typeof clock>) => Promise<void>, o: Partial<QuotaOptions> = {}) =>
     test(`quota｜${name}`, { timeout: 10_000 }, async () => {
-      const time = clock(), h = await make({ now: time.now, perAccountMicros: 1_000_000, globalMicros: 100_000_000, ...o });
+      const time = clock(), h = await make({ now: time.now, ...o });
       try { await body(h, time); } finally { h.db.mode('ok'); await h.flush(); await h.close?.(); }
     });
-  const open = (h: QuotaHarness, a: Account, kind: 'interview' | 'practice' = 'interview', id: string = randomUUID()) => h.quota.open(a, id, kind);
+  const open = (h: QuotaHarness, a: Account, kind: Kind = 'interview', id: string = randomUUID()) => h.quota.open(a, id, kind);
+  /** 開一場、結束，重複 n 次（用掉每日次數但不占名額） */
+  const use = async (h: QuotaHarness, a: Account, kind: Kind, n: number) => {
+    for (let i = 0; i < n; i++) await h.quota.end(a, (await open(h, a, kind)).grant.interview);
+  };
+  const ask = async (h: QuotaHarness, g: Grant, n: number) => { for (let i = 0; i < n; i++) await h.quota.allow(g); };
 
   run('open：回核准，4 小時到期，不先扣', async (h, time) => {
     const a = await h.account({ credits: 2 }), id = randomUUID();
     const r = await open(h, a, 'interview', id);
-    assert.deepEqual(r.grant, { interview: id, account: a.id, expiresAt: time.now() + INTERVIEW_MS });
+    assert.deepEqual(r.grant, { interview: id, account: a.id, kind: 'interview', expiresAt: time.now() + INTERVIEW_MS });
     assert.equal(r.charged, false);
     assert.equal(await h.left(a), 2);
     await h.quota.allow(r.grant);
@@ -50,6 +55,7 @@ export function quotaContract(make: MakeQuota) {
     await h.quota.end(a, id);
     await open(h, a, 'practice', pid);
     await rejectsWith(open(h, a, 'interview', pid), 'conflict');
+    await rejectsWith(open(h, a, 'prep', pid), 'conflict');
   });
 
   run('402：沒有場次開不了 interview，practice 可以且不扣', async (h) => {
@@ -93,8 +99,7 @@ export function quotaContract(make: MakeQuota) {
     const one = await open(h, a);
     await open(h, a, 'practice');
     for (const kind of ['interview', 'practice'] as const) {
-      // 約定沒寫這時用哪個代碼
-      await rejectsWith(open(h, a, kind), 'conflict', 'too_fast');
+      await rejectsWith(open(h, a, kind), 'conflict');
     }
     await open(h, b);
     await h.quota.end(a, one.grant.interview);
@@ -105,7 +110,7 @@ export function quotaContract(make: MakeQuota) {
     const a = await h.account({ credits: 20 });
     const all = await Promise.allSettled(Array.from({ length: 10 }, () => open(h, a)));
     assert.equal(all.filter((r) => r.status === 'fulfilled').length, 2);
-    for (const r of all) if (r.status === 'rejected') assert.ok(r.reason instanceof ApiError, String(r.reason));
+    for (const r of all) if (r.status === 'rejected') { assert.ok(r.reason instanceof ApiError, String(r.reason)); assert.equal(r.reason.code, 'conflict'); }
   });
 
   run('practice 每天 3 次，第 4 次 402；重送不算次數；別的帳號不受影響', async (h) => {
@@ -136,18 +141,110 @@ export function quotaContract(make: MakeQuota) {
     await rejectsWith(open(h, a, 'practice'), 'no_interviews_left');
   });
 
+  run('prep：不扣場、沒有場次也能開、不占 interview 的場次', async (h) => {
+    const none = await h.account(), one = await h.account({ credits: 1 });
+    const p = await open(h, none, 'prep');
+    assert.equal(p.grant.kind, 'prep');
+    assert.equal(p.charged, false);
+    await h.quota.allow(p.grant);
+    await h.quota.firstText(p.grant);
+    await h.flush();
+    assert.equal(await h.left(none), 0);
+    assert.equal((await open(h, none, 'prep', p.grant.interview)).charged, false);
+    await open(h, one, 'prep');
+    await open(h, one);
+  });
+
+  run('prep 另計名額，最多 2 個，第 3 個 409；和 interview、practice 互不占用', async (h) => {
+    const a = await h.account({ credits: 10 });
+    await open(h, a);
+    await open(h, a, 'practice');
+    const first = await open(h, a, 'prep');
+    await open(h, a, 'prep');
+    await rejectsWith(open(h, a, 'prep'), 'conflict');
+    await rejectsWith(open(h, a), 'conflict');
+    await h.quota.end(a, first.grant.interview);
+    await open(h, a, 'prep');
+    await rejectsWith(open(h, a), 'conflict');
+    const b = await h.account();
+    const all = await Promise.allSettled(Array.from({ length: 10 }, () => open(h, b, 'prep')));
+    assert.equal(all.filter((r) => r.status === 'fulfilled').length, 2);
+  });
+
+  run('prep 每天 10 次，第 11 次 402；重送不算；和 practice 分開算；台北 00:00 歸零', async (h, time) => {
+    const a = await h.account();
+    time.set(Date.parse('2027-01-05T15:59:00Z'));
+    await use(h, a, 'prep', 9);
+    const tenth = await open(h, a, 'prep');
+    await open(h, a, 'prep', tenth.grant.interview);
+    await h.quota.end(a, tenth.grant.interview);
+    await rejectsWith(open(h, a, 'prep'), 'no_interviews_left');
+    await use(h, a, 'practice', 3);
+    await rejectsWith(open(h, a, 'practice'), 'no_interviews_left');
+    time.set(Date.parse('2027-01-05T16:00:01Z'));
+    await use(h, a, 'prep', 10);
+    await rejectsWith(open(h, a, 'prep'), 'no_interviews_left');
+    time.set(Date.parse('2027-01-06T00:00:01Z'));
+    await rejectsWith(open(h, a, 'prep'), 'no_interviews_left');
+  });
+
+  run('兩個帳號用同一個 id 開場，各扣各的', async (h) => {
+    const a = await h.account({ credits: 2 }), b = await h.account({ credits: 2 }), id = randomUUID();
+    const ga = (await open(h, a, 'interview', id)).grant, gb = (await open(h, b, 'interview', id)).grant;
+    await h.quota.firstText(ga);
+    await h.quota.firstText(gb);
+    await h.flush();
+    assert.deepEqual([await h.left(a), await h.left(b)], [1, 1]);
+  });
+
+  run('429 too_fast：60 秒內第 31 題拒絕，跨場次合計，別人不受影響；等 retry-after 秒就可以', async (h, time) => {
+    const a = await h.account({ credits: 2 }), b = await h.account({ credits: 1 });
+    const one = (await open(h, a)).grant, two = (await open(h, a)).grant, other = (await open(h, b)).grant;
+    await ask(h, one, 15);
+    await ask(h, two, 15);
+    const e = await rejectsWith(h.quota.allow(one), 'too_fast');
+    assert.ok(Number.isInteger(e.retryAfter) && e.retryAfter! >= 1 && e.retryAfter! <= 60, `retryAfter ${e.retryAfter}`);
+    await h.quota.allow(other);
+    time.advance(59_000);
+    await rejectsWith(h.quota.allow(two), 'too_fast');
+    time.advance((await rejectsWith(h.quota.allow(one), 'too_fast')).retryAfter! * 1000 + 1);
+    await h.quota.allow(one);
+  });
+
+  run('429 too_fast：任意 60 秒都算，不是整分鐘歸零', async (h, time) => {
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    time.advance(59_000);
+    await ask(h, g, 30);
+    time.advance(2_000);
+    await rejectsWith(h.quota.allow(g), 'too_fast');
+    time.advance(59_000);
+    await h.quota.allow(g);
+  });
+
+  run('audit：扣場記一筆 charge，重複與並行也只有一筆；沒扣就沒有', async (h) => {
+    const a = await h.account({ credits: 3 });
+    const charges = async () => (await h.audit()).filter((e) => e.action === 'charge' && e.account === a.id).length;
+    const g = (await open(h, a)).grant;
+    await h.quota.firstText((await open(h, a, 'practice')).grant);
+    await h.flush();
+    assert.equal(await charges(), 0);
+    await Promise.all(Array.from({ length: 10 }, () => h.quota.firstText(g)));
+    await h.flush();
+    assert.equal(await charges(), 1);
+  });
+
   run('4 小時自動結束：之前可用，之後 409，占用的名額和場次放出來', async (h, time) => {
-    const a = await h.account({ credits: 2 }), one = await open(h, a), two = await open(h, a);
+    const a = await h.account({ credits: 3 }), one = await open(h, a), two = await open(h, a);
     time.advance(INTERVIEW_MS - 1000);
     await h.quota.allow(one.grant);
-    await rejectsWith(open(h, a), 'no_interviews_left', 'conflict', 'too_fast');
+    await rejectsWith(open(h, a), 'conflict');
     time.advance(2000);
     await rejectsWith(h.quota.allow(one.grant), 'conflict');
     await rejectsWith(h.quota.allow(two.grant), 'conflict');
     await rejectsWith(open(h, a, 'interview', one.grant.interview), 'conflict');
     await open(h, a);
     await open(h, a);
-    assert.equal(await h.left(a), 2);
+    assert.equal(await h.left(a), 3);
   });
 
   run('end：回 charged，重送相同；結束後不能再用；沒出現文字不扣', async (h) => {
@@ -181,7 +278,7 @@ export function quotaContract(make: MakeQuota) {
 
   run('allow：自己捏造或改過到期時間的核准沒有用', async (h, time) => {
     const a = await h.account({ credits: 1 });
-    await rejectsWith(h.quota.allow({ interview: randomUUID(), account: a.id, expiresAt: time.now() + HOUR }), 'not_found', 'conflict');
+    await rejectsWith(h.quota.allow({ interview: randomUUID(), account: a.id, kind: 'interview', expiresAt: time.now() + HOUR }), 'not_found', 'conflict');
     const g = (await open(h, a)).grant;
     time.advance(INTERVIEW_MS + 1000);
     await rejectsWith(h.quota.allow({ ...g, expiresAt: time.now() + HOUR } satisfies Grant), 'conflict', 'not_found');
@@ -226,7 +323,7 @@ export function quotaContract(make: MakeQuota) {
     assert.deepEqual(await h.quota.end(a, g.interview), { charged: true });
   });
 
-  run('429 spend_limit：個人到上限後 allow 拒絕，別人不受影響；沒出現文字也記費用', async (h) => {
+  run('429 spend_limit：個人到上限後 allow 拒絕，別人不受影響；沒出現文字也記費用；上限可設定', async (h) => {
     const a = await h.account({ credits: 2 }), b = await h.account({ credits: 2 });
     const ga = (await open(h, a)).grant, gb = (await open(h, b)).grant;
     await h.quota.settle(ga, usage(600));
@@ -240,11 +337,55 @@ export function quotaContract(make: MakeQuota) {
     assert.deepEqual(await h.quota.end(a, ga.interview), { charged: false }, 'AI 停了，結束場次照常');
   }, { perAccountMicros: 1000 });
 
-  run('429 spend_limit：全站到上限後，沒花過錢的帳號也不能用 AI', async (h) => {
-    const a = await h.account({ credits: 1 }), b = await h.account({ credits: 1 }), c = await h.account({ credits: 1 });
+  run('429 spend_limit：沒設定時每帳號每天 3 美元；資料庫壞掉照樣擋', async (h) => {
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    await h.quota.settle(g, usage(2_999_999));
+    await h.quota.allow(g);
+    await h.quota.settle(g, usage(1));
+    await h.flush();
+    h.db.mode('error');
+    await rejectsWith(h.quota.allow(g), 'spend_limit');
+  });
+
+  run('429 spend_limit：沒設定時全站每天 20 美元', async (h) => {
+    const spend = async (n: number) => {
+      for (let i = 0; i < n; i++) await h.quota.settle((await open(h, await h.account({ credits: 1 }))).grant, usage(2_900_000));
+      await h.flush();
+    };
+    const probe = async () => h.quota.allow((await open(h, await h.account({ credits: 1 }))).grant);
+    await spend(6); // 17.4 美元
+    await probe();
+    await spend(1); // 20.3 美元
+    await rejectsWith(probe(), 'spend_limit');
+  });
+
+  run('429 spend_limit：全站到上限後，沒花過錢的帳號也不能用 AI；隔天（台灣）歸零', async (h, time) => {
+    time.set(Date.parse('2027-01-05T15:00:00Z'));
+    const a = await h.account({ credits: 1 }), b = await h.account({ credits: 1 }), c = await h.account({ credits: 2 });
     await h.quota.settle((await open(h, a)).grant, usage(800));
     await h.quota.settle((await open(h, b)).grant, usage(800));
     await h.flush();
     await rejectsWith(open(h, c).then((r) => h.quota.allow(r.grant)), 'spend_limit');
+    time.set(Date.parse('2027-01-05T16:00:01Z'));
+    await h.quota.allow((await open(h, c)).grant);
   }, { perAccountMicros: 1000, globalMicros: 1500 });
+
+  run('費用上限以台灣日期計：台北 00:00 歸零，UTC 00:00 不歸零', async (h, time) => {
+    time.set(Date.parse('2027-01-05T15:59:00Z'));
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    await h.quota.settle(g, usage(1000));
+    await h.flush();
+    time.set(Date.parse('2027-01-05T15:59:59Z'));
+    await rejectsWith(h.quota.allow(g), 'spend_limit');
+    time.set(Date.parse('2027-01-05T16:00:01Z'));
+    await h.quota.allow(g);
+    await h.quota.settle(g, usage(1000));
+    await h.flush();
+    assert.equal(await h.spent(a), 2000);
+    time.set(Date.parse('2027-01-05T23:00:00Z'));
+    const later = (await open(h, a, 'practice')).grant;
+    await rejectsWith(h.quota.allow(later), 'spend_limit');
+    time.set(Date.parse('2027-01-06T00:30:00Z'));
+    await rejectsWith(h.quota.allow(later), 'spend_limit');
+  }, { perAccountMicros: 1000 });
 }

@@ -1,10 +1,10 @@
 // CONTRACT.md 的型別、錯誤代碼與上限。只有定義，沒有功能。
 
 export type Account = { id: string; email: string };
-export type InterviewKind = 'interview' | 'practice';
+export type Kind = 'interview' | 'practice' | 'prep';
 
 /** expiresAt：epoch 毫秒 */
-export type Grant = { interview: string; account: string; expiresAt: number };
+export type Grant = { interview: string; account: string; kind: Kind; expiresAt: number };
 
 /** micros＝百萬分之一美元 */
 export type Usage = { model: string; input: number; output: number; cacheRead: number; cacheWrite: number; micros: number };
@@ -27,7 +27,7 @@ export interface Auth {
 
 export interface Quota {
   /** 可以查資料庫 */
-  open(a: Account, id: string, kind: InterviewKind): Promise<{ grant: Grant; charged: boolean }>;
+  open(a: Account, id: string, kind: Kind): Promise<{ grant: Grant; charged: boolean }>;
   /** 每題呼叫；不查資料庫；不行就丟 ApiError */
   allow(g: Grant): Promise<void>;
   /** 扣場；可重複呼叫，只算一次；失敗要能補做，不擋住文字 */
@@ -77,10 +77,24 @@ export class ApiError extends Error {
 
 export const MODELS: readonly string[] = ['claude-sonnet-5-6', 'claude-haiku-5-5'];
 export const MESSAGE_FIELDS = ['model', 'max_tokens', 'system', 'messages', 'stream', 'thinking', 'output_config'] as const;
-export const MAX_TOKENS = 2048;
+export const MAX_TOKENS: Record<Kind, number> = { interview: 4096, practice: 4096, prep: 16000 };
 export const MAX_BODY_BYTES = 6 * 1024 * 1024;
+/** interview 與 practice 合計 */
 export const MAX_OPEN_INTERVIEWS = 2;
+/** prep 另計 */
+export const MAX_OPEN_PREP = 2;
 export const PRACTICE_PER_DAY = 3;
+export const PREP_PER_DAY = 10;
+/** 同一帳號任意 60 秒內最多幾題 */
+export const QUESTIONS_PER_WINDOW = 30;
+export const QUESTION_WINDOW_MS = 60 * 1000;
+/** 每日費用上限的預設值（可由設定調整），台灣日期、隔天歸零；到達就停 */
+export const SPEND_PER_ACCOUNT_DAY_MICROS = 3_000_000;
+export const SPEND_GLOBAL_DAY_MICROS = 20_000_000;
+/** ow.audit.action 的值；admin＝其他管理動作。delete 那一筆不含身分 */
+export const AUDIT_ACTIONS = ['login', 'logout', 'disable', 'delete', 'charge', 'admin'] as const;
+export type AuditAction = (typeof AUDIT_ACTIONS)[number];
+export type AuditEntry = { account: string | null; action: AuditAction };
 /** 「每天」以台灣時間計 */
 export const DAY_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
 export const INTERVIEW_MS = 4 * 60 * 60 * 1000;

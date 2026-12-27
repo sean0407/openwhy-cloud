@@ -8,7 +8,7 @@ import { captureLogs, done, ev, reading, start, textDelta, thinkingDelta, upstre
 const KEY = 'test-key-not-real-0123456789';
 const QUESTION = 'QUESTION-ONLY-PASSING-THROUGH';
 const ANSWER = 'ANSWER-ONLY-PASSING-THROUGH';
-const grant: Grant = { interview: '11111111-1111-4111-8111-111111111111', account: '22222222-2222-4222-8222-222222222222', expiresAt: Date.parse('2027-01-05T06:00:00Z') };
+const grant: Grant = { interview: '11111111-1111-4111-8111-111111111111', account: '22222222-2222-4222-8222-222222222222', kind: 'interview', expiresAt: Date.parse('2027-01-05T06:00:00Z') };
 const body: Checked = { model: MODELS[0]!, max_tokens: 256, stream: true, system: 'sys', messages: [{ role: 'user', content: QUESTION }] };
 
 function spy(over: Partial<Quota>) {
@@ -74,20 +74,31 @@ export function relayContract(make: MakeRelay) {
     assert.equal(await r.all(), start + textDelta('FIRST-WORD') + done);
   });
 
-  for (const code of ['signed_out', 'conflict', 'spend_limit'] satisfies ErrorCode[]) {
-    run(`allow 拒絕（${code}）：沒有任何文字出去、不扣場、放掉 AI 請求`, async () => {
-      const ai = upstream(), gate = deferred(), s = await setup(ai.fetch, { allow: () => gate.promise });
-      const sending = send(s);
-      sending.catch(() => {});
-      await within(ai.called, '送往 AI');
-      ai.push(start + textDelta('MUST-NOT-LEAK'));
-      gate.reject(new ApiError(code));
-      const got = await within(sending.then((res) => res, (e: unknown) => e), 'send 要有結果');
-      if (got instanceof Response) await isError(got, code);
-      else { assert.ok(got instanceof ApiError, String(got)); assert.equal(got.code, code); assert.equal(got.status, ERRORS[code].status); }
-      await ai.aborted();
-      assert.equal(s.calls.firstText, 0);
-    });
+  for (const code of ['signed_out', 'conflict', 'spend_limit', 'too_fast'] satisfies ErrorCode[]) {
+    for (const silent of [false, true]) {
+      run(`allow 拒絕（${code}，AI ${silent ? '還沒回應' : '已經在回'}）：上游 signal 立刻 abort、沒有文字出去、不扣場`, async () => {
+        const ai = upstream({ silent }), gate = deferred(), s = await setup(ai.fetch, { allow: () => gate.promise });
+        const sending = send(s);
+        sending.catch(() => {});
+        const request = await within(ai.called, '送往 AI');
+        if (!silent) ai.push(start + textDelta('MUST-NOT-LEAK'));
+        assert.equal(request.signal.aborted, false);
+        gate.reject(new ApiError(code, undefined, code === 'too_fast' ? 17 : undefined));
+        const got = await within(sending.then((res) => res, (e: unknown) => e), 'send 要有結果');
+        // isError 會讀完整個回應，錯誤格式以外的任何文字都會失敗
+        if (got instanceof Response) {
+          if (code === 'too_fast') assert.equal(got.headers.get('retry-after'), '17');
+          assert.ok(!(await isError(got, code)).text.includes('MUST-NOT-LEAK'));
+        } else {
+          assert.ok(got instanceof ApiError, String(got));
+          assert.equal(got.code, code);
+          assert.equal(got.status, ERRORS[code].status);
+          if (code === 'too_fast') assert.equal(got.retryAfter, 17);
+        }
+        await until(() => request.signal.aborted, '上游的 signal 要被 abort');
+        assert.equal(s.calls.firstText, 0);
+      });
+    }
   }
 
   run('逐段原樣轉送：AI 給一段就到一段，不等整個回應', async () => {

@@ -8,7 +8,7 @@ export const textDelta = (text: string) => ev('content_block_delta', { index: 0,
 export const thinkingDelta = (thinking: string) => ev('content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking } });
 export const done = ev('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 444 } }) + ev('message_stop');
 
-export function upstream() {
+export function upstream(o: { silent?: boolean } = {}) {
   const called = deferred<Request>(), gone = deferred();
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   const state = { requests: [] as Request[], bodies: [] as string[] };
@@ -27,6 +27,11 @@ export function upstream() {
       const abort = () => { gone.resolve(); try { controller.error(new DOMException('aborted', 'AbortError')); } catch { /* 已關閉 */ } };
       if (request.signal.aborted) abort(); else request.signal.addEventListener('abort', abort, { once: true });
       called.resolve(request);
+      // silent：AI 一直還沒回應標頭，只有中止 signal 才結束
+      if (o.silent) return new Promise<Response>((_, no) => {
+        const stop = () => no(new DOMException('aborted', 'AbortError'));
+        if (request.signal.aborted) stop(); else request.signal.addEventListener('abort', stop, { once: true });
+      });
       return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
     },
     push: (s: string | Uint8Array) => controller.enqueue(typeof s === 'string' ? new TextEncoder().encode(s) : s),

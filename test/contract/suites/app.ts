@@ -1,4 +1,4 @@
-// 約定「HTTP」整張表、錯誤表、messages 的限制，接上假的 AI
+// 約定「HTTP」整張表、錯誤表、messages 的限制、audit，接上假的 AI
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -122,6 +122,53 @@ export function appContract(make: MakeApp) {
     assert.equal(await left(h, u.access), 1);
   });
 
+  run('messages：max_tokens 上限依 kind：interview、practice 4096，prep 16000', async ({ h, sent }) => {
+    const u = await user(h, 3);
+    for (const [kind, max] of [['interview', 4096], ['practice', 4096], ['prep', 16000]] as const) {
+      assert.equal(MAX_TOKENS[kind], max);
+      const id = randomUUID();
+      assert.deepEqual(await json(await put(h, u.access, id, kind)), { id, kind, state: 'open', charged: false });
+      for (const max_tokens of [1, max]) {
+        const res = await say(h, u.access, id, message({ max_tokens }));
+        assert.equal(res.status, 200, `${kind} ${max_tokens}`);
+        await res.text();
+      }
+      const before = sent().length;
+      await isError(await say(h, u.access, id, message({ max_tokens: max + 1 })), 'bad_request');
+      assert.equal(sent().length, before);
+      await json(await call(h, 'POST', path(id, '/end'), u.access));
+    }
+  });
+
+  run('429 too_fast：第 31 題帶 retry-after，之後可以再問', async ({ h, time }) => {
+    const { u, id } = await opened(h);
+    for (let i = 0; i < 30; i++) await (await say(h, u.access, id)).text();
+    const res = await say(h, u.access, id);
+    const wait = Number(res.headers.get('retry-after'));
+    await isError(res, 'too_fast');
+    time.advance(wait * 1000 + 1);
+    const t = await json(await h.fetch(post('/v1/auth/refresh', { refresh: u.refresh })));
+    const again = await say(h, t.access, id);
+    assert.equal(again.status, 200);
+    await again.text();
+  });
+
+  run('audit：登入、扣場、登出、刪除都有紀錄，內容不含題目', async ({ h }) => {
+    const { u, id } = await opened(h);
+    await (await say(h, u.access, id)).text();
+    await h.flush();
+    const mine = async () => (await h.audit()).filter((e) => e.account === u.id).map((e) => e.action).sort();
+    assert.deepEqual(await mine(), ['charge', 'login']);
+    assert.equal((await call(h, 'POST', '/v1/auth/logout', u.access)).status, 204);
+    assert.deepEqual(await mine(), ['charge', 'login', 'logout']);
+    assert.ok(!JSON.stringify(await h.audit()).includes(QUESTION));
+    const again = await signIn((r) => h.fetch(r), h.approveGoogle, u.google);
+    assert.equal((await call(h, 'DELETE', '/v1/me', again.access, { confirm: u.email })).status, 204);
+    await h.flush();
+    assert.deepEqual(await mine(), []);
+    assert.deepEqual((await h.audit()).filter((e) => e.action === 'delete'), [{ account: null, action: 'delete' }]);
+  });
+
   run('messages：允許的欄位原樣轉送', async ({ h, sent }) => {
     const { u, id } = await opened(h);
     const full = message({ system: [{ type: 'text', text: 's' }], thinking: { type: 'disabled' }, output_config: { effort: 'low' } });
@@ -130,11 +177,6 @@ export function appContract(make: MakeApp) {
       assert.equal(res.status, 200, await res.clone().text());
       await res.text();
       assert.deepEqual(JSON.parse(sent().at(-1)!), { ...full, model });
-    }
-    for (const max_tokens of [1, MAX_TOKENS]) {
-      const res = await say(h, u.access, id, message({ max_tokens }));
-      assert.equal(res.status, 200);
-      await res.text();
     }
   });
 
@@ -145,7 +187,7 @@ export function appContract(make: MakeApp) {
       noStream, noMax, noMessages, noModel,
       message({ stream: false }), message({ stream: 'true' }),
       message({ model: 'claude-opus-5-6' }), message({ model: 'gpt-x' }), message({ model: `${MODELS[0]}x` }),
-      ...[0, -1, MAX_TOKENS + 1, 1.5, '100', null].map((max_tokens) => message({ max_tokens })),
+      ...[0, -1, MAX_TOKENS.interview + 1, 1.5, '100', null].map((max_tokens) => message({ max_tokens })),
       ...['temperature', 'tools', 'tool_choice', 'metadata', 'stop_sequences', 'mcp_servers', 'service_tier', 'anything_else'].map((k) => message({ [k]: k === 'temperature' ? 1 : [] })),
       message({ messages: 'hi' }), '{', '[]', 'null',
     ];

@@ -1,4 +1,4 @@
-// 約定「HTTP」表的 /v1/auth/*，不變的規則 4，內部模組 Auth
+// 約定「HTTP」表的 /v1/auth/*，不變的規則 4，內部模組 Auth，audit 的登入類動作
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { clock, isError, within, type AuthHarness, type MakeAuth } from '../harness.ts';
@@ -80,17 +80,17 @@ export function authContract(make: MakeAuth) {
 
   run('HTTP token：verifier 不對拿不到', async (h) => {
     const a = await getCode(send(h), h.approveGoogle, newUser());
-    await isError(await exchange(h, a.code, pkce().verifier), 'bad_request', 'signed_out');
+    await isError(await exchange(h, a.code, pkce().verifier), 'bad_request');
     const b = await getCode(send(h), h.approveGoogle, newUser());
     const c = await getCode(send(h), h.approveGoogle, newUser());
-    await isError(await exchange(h, b.code, c.verifier), 'bad_request', 'signed_out');
-    await isError(await h.handle(post('/v1/auth/token', { code: c.code })), 'bad_request', 'signed_out');
+    await isError(await exchange(h, b.code, c.verifier), 'bad_request');
+    await isError(await h.handle(post('/v1/auth/token', { code: c.code })), 'bad_request');
   });
 
   run('HTTP token：code 只能用一次，同時送也只成功一次', async (h) => {
     const a = await getCode(send(h), h.approveGoogle, newUser());
     await tokens(await exchange(h, a.code, a.verifier));
-    await isError(await exchange(h, a.code, a.verifier), 'bad_request', 'signed_out');
+    await isError(await exchange(h, a.code, a.verifier), 'bad_request');
     const b = await getCode(send(h), h.approveGoogle, newUser());
     const all = await Promise.all(Array.from({ length: 10 }, () => exchange(h, b.code, b.verifier)));
     assert.equal(all.filter((r) => r.status === 200).length, 1);
@@ -102,7 +102,7 @@ export function authContract(make: MakeAuth) {
     await tokens(await exchange(h, a.code, a.verifier));
     const b = await getCode(send(h), h.approveGoogle, newUser());
     time.advance(61_000);
-    await isError(await exchange(h, b.code, b.verifier), 'bad_request', 'signed_out');
+    await isError(await exchange(h, b.code, b.verifier), 'bad_request');
   });
 
   run('access 過了 access_expires_at 就失效；refresh 換一組新的', async (h, time) => {
@@ -163,6 +163,23 @@ export function authContract(make: MakeAuth) {
     await h.disable(me.id);
     const got = await login(h, user).then((t) => t, () => null);
     if (got) assert.equal(await who(h, got.access), null);
+  });
+
+  run('audit：登入、登出、停用各記一筆；刪除帳號留一筆不含身分的紀錄', async (h) => {
+    const user = newUser(), one = await login(h, user), two = await login(h, user);
+    const me = (await who(h, one.access))!;
+    const mine = async () => (await h.audit()).filter((e) => e.account === me.id).map((e) => e.action).sort();
+    assert.deepEqual(await mine(), ['login', 'login']);
+    await h.handle(post('/v1/auth/logout', undefined, two.access));
+    assert.deepEqual(await mine(), ['login', 'login', 'logout']);
+    await h.disable(me.id);
+    assert.deepEqual(await mine(), ['disable', 'login', 'login', 'logout']);
+    const deletions = async () => (await h.audit()).filter((e) => e.action === 'delete');
+    assert.equal((await deletions()).length, 0);
+    await h.remove(me.id);
+    assert.deepEqual(await deletions(), [{ account: null, action: 'delete' }]);
+    assert.deepEqual(await mine(), []);
+    assert.ok(!JSON.stringify(await h.audit()).includes(user.email));
   });
 
   run('identify 只查記憶體：不查資料庫，資料庫壞掉或卡住也認得、登出照樣認不得', async (h) => {

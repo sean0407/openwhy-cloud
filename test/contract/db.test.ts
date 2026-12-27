@@ -195,7 +195,12 @@ test('對照組：ow_app 對自己的帳可以做事', async () => {
   });
 });
 
-test('interviews：id＋account_id 是主鍵，kind 只有兩種', async () => {
+test('interviews：account_id＋id 是主鍵，kind 只有三種', async () => {
+  const key = await sql`select a.attname from pg_index i join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any(i.indkey)
+    where i.indrelid = to_regclass('ow.interviews') and i.indisprimary order by 1`;
+  assert.deepEqual(key.map((r) => r.attname), ['account_id', 'id']);
+  await sql`insert into ow.interviews (id, account_id, kind) values (${randomUUID()}, ${A.id}, 'prep')`;
+  await sql`insert into ow.interviews (id, account_id, kind) values (${randomUUID()}, ${A.id}, 'interview')`;
   const id = randomUUID();
   await sql`insert into ow.interviews (id, account_id, kind) values (${id}, ${A.id}, 'practice')`;
   await sql`insert into ow.interviews (id, account_id, kind) values (${id}, ${B.id}, 'practice')`;
@@ -216,6 +221,13 @@ test('場次帳：同一場只扣一次', async () => {
   await denied(charge(), '第二次扣');
   const [r] = await sql`select sum(delta)::int as n from ow.credits where account_id = ${c.id}`;
   assert.equal(r!.n, 4);
+});
+
+test('場次帳：兩個帳號用同一個 id，各扣各的', async () => {
+  const one = await seed(), two = await seed(), id = randomUUID();
+  for (const w of [one, two]) await as('ow_app', w.id, (tx) => tx`insert into ow.credits (account_id, delta, interview_id) values (${w.id}, -1, ${id})`);
+  const rows = await sql`select sum(delta)::int as n from ow.credits where account_id in (${one.id}, ${two.id}) group by account_id`;
+  assert.deepEqual(rows.map((r) => r.n), [4, 4]);
 });
 
 test('場次帳：30 個並行扣場只成功一次', async () => {
@@ -261,16 +273,32 @@ test('管理指令：ow_admin 看得到所有帳號、能加場次與退款、�
   await sql`update ow.accounts set disabled_at = null where id = ${B.id}`;
 });
 
-test('刪除帳號：ow.delete_account() 只刪自己；之後查不到，付款紀錄留著但切斷關聯', async () => {
+test('刪除帳號：ow.delete_account() 整列刪除自己的資料，orders 清空關聯，audit 留一筆不含身分的紀錄', async () => {
   const gone = await seed();
-  await as('ow_app', gone.id, (tx) => tx`insert into ow.credits (account_id, delta, interview_id) values (${gone.id}, -1, ${gone.interview})`);
-  const orders = async () => (await sql`select count(*)::int as n from ow.orders`)[0]!.n as number;
+  await as('ow_app', gone.id, async (tx) => {
+    await tx`insert into ow.credits (account_id, delta, interview_id) values (${gone.id}, -1, ${gone.interview})`;
+    await tx`insert into ow.audit (account_id, action) values (${gone.id}, 'charge')`;
+  });
+  const count = async (table: string, where = 'true') => (await sql.unsafe(`select count(*)::int as n from ow.${table} where ${where}`))[0]!.n as number;
+  const removed = ['accounts', 'logins', 'interviews', 'credits', 'spend'];
+  const expected: number[] = [];
+  for (const t of removed) expected.push(await count(t) - await count(t, `${owner(t)} = '${gone.id}'`));
+  const orders = await count('orders'), loose = await count('orders', 'account_id is null');
+  const deletions = () => count('audit', "account_id is null and action = 'delete'");
+  const noted = await deletions();
   const mine = async (w: Who) => (await everything()).split('\n').filter((l) => l.includes(w.id) || l.includes(w.email)).length;
-  const before = await orders(), others = [await mine(A), await mine(B)];
+  const others = [await mine(A), await mine(B)];
+
   await as('ow_app', gone.id, (tx) => tx`select ow.delete_account()`);
+
   const all = await everything();
   for (const secret of [gone.id, gone.email, gone.sub, `hash-${gone.id}`]) assert.ok(!all.includes(secret), `刪除後還查得到 ${secret}`);
-  assert.equal(await orders(), before, '付款紀錄要留');
+  const after: number[] = [];
+  for (const t of removed) after.push(await count(t));
+  assert.deepEqual(after, expected, '這五張表要整列刪掉，不是清空欄位');
+  assert.equal(await count('orders'), orders, '付款紀錄要留');
+  assert.equal(await count('orders', 'account_id is null'), loose + 1);
+  assert.equal(await deletions(), noted + 1);
   assert.deepEqual([await mine(A), await mine(B)], others);
 });
 

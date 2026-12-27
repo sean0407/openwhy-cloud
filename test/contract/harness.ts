@@ -2,7 +2,7 @@
 // 替身放在：src/fake/auth.ts（makeAuth）、quota.ts（makeQuota）、relay.ts（makeRelay）、app.ts（makeApp）。
 // 真的模組在自己的 test/<名稱>/ 裡寫工廠，呼叫 suites/ 的同一套案例。
 import assert from 'node:assert/strict';
-import { ApiError, ERRORS, type Account, type Auth, type ErrorCode, type Quota, type Relay } from '../../src/contract.ts';
+import { ApiError, ERRORS, type Account, type AuditEntry, type Auth, type ErrorCode, type Quota, type Relay } from '../../src/contract.ts';
 
 export type Now = () => number;
 
@@ -22,12 +22,15 @@ export type AuthHarness = {
   /** 停用／刪除帳號（管理指令、DELETE /v1/me 走到的那條路） */
   disable(accountId: string): Promise<void>;
   remove(accountId: string): Promise<void>;
+  /** 目前所有的 audit 紀錄 */
+  audit(): Promise<AuditEntry[]>;
   db: DbControl;
   close?(): Promise<void>;
 };
 export type MakeAuth = (o: { now: Now }) => Promise<AuthHarness>;
 
-export type QuotaOptions = { now: Now; perAccountMicros: number; globalMicros: number };
+/** 兩個上限沒給就用 contract.ts 的預設值 */
+export type QuotaOptions = { now: Now; perAccountMicros?: number; globalMicros?: number };
 export type QuotaHarness = {
   quota: Quota;
   /** 建一個新帳號，帳上剛好有 credits 場（預設 0） */
@@ -37,6 +40,7 @@ export type QuotaHarness = {
   /** 已記下的費用（百萬分之一美元） */
   spent(a: Account): Promise<number>;
   disable(accountId: string): Promise<void>;
+  audit(): Promise<AuditEntry[]>;
   /** 把等著補做的事做完 */
   flush(): Promise<void>;
   db: DbControl;
@@ -56,6 +60,7 @@ export type AppHarness = {
   addCredits(accountId: string, n: number): Promise<void>;
   disable(accountId: string): Promise<void>;
   spent(accountId: string): Promise<number>;
+  audit(): Promise<AuditEntry[]>;
   /** 把後端保存的所有東西（資料表、Durable Object storage、紀錄）倒成一個字串 */
   dump(): Promise<string>;
   flush(): Promise<void>;
@@ -116,5 +121,10 @@ export async function isError(res: Response, ...codes: ErrorCode[]) {
   assert.ok(codes.includes(code), `代碼應為 ${codes.join('|')}，實際 ${res.status} ${text}`);
   assert.equal(res.status, ERRORS[code].status, text);
   assert.ok(typeof body.error.message === 'string' && body.error.message.length > 0);
+  if (code === 'too_fast') {
+    const after = res.headers.get('retry-after') ?? '';
+    assert.match(after, /^[0-9]+$/, 'too_fast 要帶 retry-after（秒）');
+    assert.ok(Number(after) >= 1 && Number(after) <= 60, `retry-after ${after}`);
+  }
   return { status: res.status, body, text };
 }
