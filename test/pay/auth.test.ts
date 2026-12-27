@@ -1,7 +1,7 @@
 // 授權單號填錯：不能把別張的退款看成這一張的；填錯的可以更正。寫功能的人不能改 test/pay。
 import assert from 'node:assert/strict';
 import { PATH } from './ecpay.ts';
-import { DAY, MIN, overlap, raises, suite, value, type Order, type World } from './kit.ts';
+import { DAY, HOUR, MIN, overlap, raises, suite, value, type Order, type World } from './kit.ts';
 
 const check = suite();
 /** 靠查詢成立、綠界沒給授權單號 */
@@ -97,6 +97,46 @@ check('明細的授權時間和付款時間差 1 天以內照退，超過就停�
     await stays(w, o, sent);
   }
 });
+for (const [state, acts] of [['已授權', 'N'], ['要關帳', 'EN'], ['已關帳', 'R']] as const)
+  for (const at of ['2027-01-05T00:20:00+08:00', '2027-01-05T09:00:00+08:00', '2027-01-05T12:20:00+08:00', '2027-01-05T19:09:17+08:00'])
+    check(`明細的授權時間寫成「上午／下午」，台灣 ${at.slice(11, 16)} 付款、狀態「${state}」：照樣退完`, async (w) => {
+      w.ec.twelve();
+      const o = await w.paid();
+      w.ec.settle(o.t, state);
+      if (state === '要關帳') w.later(31 * HOUR); // 隔天 06:00 之後才能取消關帳
+      await w.refund(o);
+      assert.equal(w.ec.acts(), acts);
+      await w.books(0, [[o, 'refunded']]);
+    }, { at });
+check('「上午／下午」換算：凌晨 12 點是 0 點、中午 12 點是 12 點；差不到 1 天照退，超過就停手', async (w) => {
+  // 都差 23 或 25 小時：算錯 12 小時，答案就會相反
+  for (const [paid, authorised, fine] of [
+    ['05T13:00', '2027/1/6 下午 12:00:00', true], ['06T11:00', '2027/1/5 下午 12:00:00', true],
+    ['07T01:00', '2027/1/8 上午 12:00:00', true], ['07T23:00', '2027/1/7 上午 12:00:00', true],
+    ['08T14:00', '2027/1/7 下午 03:00:00', true],
+    ['09T11:00', '2027/1/10 下午 12:00:00', false], ['09T13:00', '2027/1/8 下午 12:00:00', false],
+    ['10T23:00', '2027/1/12 上午 12:00:00', false], ['11T01:00', '2027/1/10 上午 12:00:00', false],
+  ] as const) {
+    w.until(`2027-01-${paid}:00+08:00`);
+    const o = await w.paid(), sent = w.ec.acts();
+    w.ec.authTime(o.t, authorised);
+    await w.refund(o);
+    assert.equal((await w.row(o)).status, fine ? 'refunded' : 'refunding', `${paid} 付款，明細 ${authorised}`);
+    if (fine) await w.books(0, [[o, 'refunded']]); else await stays(w, o, sent);
+  }
+}, { at: '2027-01-05T08:00:00+08:00' });
+check('授權時間看不懂：停手，記錄寫得出原因；不猜', async (w) => {
+  for (const time of ['', ' ', '2027/1/5 PM 03:00:00', '2027/01/05 03:00:00 PM', '2027/01/05 15:00:00 PM', '2027/1/5 下午 13:00:00', '2027/1/5 上午 13:00:00', '2027/1/5 下午 00:30:00', '2027/1/5 下午 03:61:00', '2027/1/5 03:00:00 下午', '2027/1/5 下午']) {
+    const o = await w.paid();
+    w.ec.authTime(o.t, time);
+    const lines = await w.said(() => w.refund(o));
+    assert.ok(lines.some((l) => l.includes('[pay]') && l.includes(o.t.no) && l.includes('detail_bad_auth_time')), `「${time}」：${lines.join('\n')}`);
+    await w.books(0, [[o, 'refunding']]);
+  }
+  w.later(11 * MIN);
+  await w.sweep();
+  assert.equal(w.ec.acts(), '');
+}, { at: '2027-01-05T15:00:00+08:00' });
 check('綠界給的單號人不能改；紀錄裡沒寫的更正，資料庫自己擋', async (w) => {
   const a = await w.paid(), b = await noAuth(w);
   await raises(w.setAuth(a, '777'), 'auth_state');

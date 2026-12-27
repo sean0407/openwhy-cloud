@@ -3,7 +3,8 @@
 // 文件（https://developers.ecpay.com.tw 底下）：檢查碼 /2902/、產生訂單 /2862/、付款結果通知 /2878/、額外回傳參數 /5675/、查詢訂單 /2890/、
 //   請退款 /2885/ 與流程 /2883/、信用卡明細 /2894/、用訂單編號查明細 /9088/（加密 /9103/）、手機條碼驗證 /7886/、開立發票 /7896/、作廢 /7906/、
 //   折讓 /7901/、查發票 /7923/、加密 /7958/
-// 文件互相矛盾，兩種都做得出來（預設是比較難的那種）：查詢訂單的回覆有沒有授權單號（/2890/ 沒列、/5675/ 說有），見 extra()。
+// 文件互相矛盾，兩種都做得出來：查詢訂單的回覆有沒有授權單號（/2890/ 沒列、/5675/ 說有；預設是比較難的沒有），見 extra()；
+//   明細的授權時間是 24 小時制還是「上午／下午」（/2894/ 的說明和範例不同；預設 24 小時制），見 twelve()。
 // 文件沒寫、這裡用猜的（到測試環境要核對）：退刷在 close_data 是一筆負的還是正的金額，見 plus()；沒成立的訂單查詢回 10200047；
 //   查不到發票與編號重複的代碼；查詢與退款的回覆是沒有編碼的 a=b&c=d；不存在的手機條碼開立時會被拒；
 //   個人發票不帶統編時 CustomerIdentifier 送空字串、CustomerName 可以是空的；放棄（N）當天就能送。
@@ -36,6 +37,11 @@ export const signed = (f: Fields): Fields => ({ ...f, CheckMacValue: mac(f) });
 export const form = (f: Fields) => new URLSearchParams(f).toString();
 /** 台灣時間 yyyy/MM/dd HH:mm:ss */
 export const taipei = (ms: number) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ').replaceAll('-', '/');
+/** /2894/ 的範例是另一種寫法：2016/5/12 下午 07:09:17。月、日不補零，凌晨與中午都是 12 點 */
+export const taipei12 = (ms: number) => {
+  const [, y, m, d, h, rest] = /^(\d+)\/(\d+)\/(\d+) (\d+)(:.+)$/.exec(taipei(ms))!, hour = Number(h);
+  return `${y}/${Number(m)}/${Number(d)} ${hour < 12 ? '上午' : '下午'} ${String(hour % 12 || 12).padStart(2, '0')}${rest}`;
+};
 function seal(v: unknown, who = BILL) {
   const c = createCipheriv('aes-128-cbc', who.key, who.iv);
   return Buffer.concat([c.update(encode(JSON.stringify(v)), 'utf8'), c.final()]).toString('base64');
@@ -112,7 +118,7 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
   const text = (body: string, type = 'text/html') => new Response(body, { headers: { 'content-type': type } });
   const plain = (f: Fields) => text(Object.entries(f).map(([k, v]) => `${k}=${v}`).join('&'));
 
-  let twist: Fields = {}, forged = false, extra = false, positive = false, zeros = false;
+  let twist: Fields = {}, forged = false, extra = false, positive = false, zeros = false, twelve = false;
   /** 不存在的手機條碼；財政部維護中 */
   const unknown = new Set<string>();
   let treasury: 'ok' | 'down' = 'ok';
@@ -140,7 +146,7 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
     const none = !t?.paid || f.CreditAmount !== String(t.amount);
     if (none) bad('信用卡明細：授權單號或金額不對');
     if (none || refuse) return text(JSON.stringify({ RtnMsg: refuse ? 'error' : 'error_nopay', RtnValue: '' }), 'application/json');
-    return text(JSON.stringify({ RtnMsg: '', RtnValue: { TradeID: `${zeros ? '00' : ''}${t.auth}`, amount: String(t.amount), clsamt: t.status === '已關帳' ? String(t.amount) : '0', authtime: authTimes.get(t) ?? taipei(t.at), status: t.status, close_data: t.close } }), 'application/json');
+    return text(JSON.stringify({ RtnMsg: '', RtnValue: { TradeID: `${zeros ? '00' : ''}${t.auth}`, amount: String(t.amount), clsamt: t.status === '已關帳' ? String(t.amount) : '0', authtime: authTimes.get(t) ?? (twelve ? taipei12 : taipei)(t.at), status: t.status, close_data: t.close } }), 'application/json');
   }
   /** 用訂單編號查明細（/9088/）：加密的 JSON，用付款那一組金鑰；狀態是英文，沒有 RtnCode */
   function find(body: string, refuse: boolean) {
@@ -275,6 +281,8 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
     plus: () => { positive = true; },
     /** 明細的授權單號前面補零，和文件的範例一樣 */
     zeros: () => { zeros = true; },
+    /** 明細的授權時間寫成「上午／下午」。文件的說明寫 24 小時制，範例卻是這種 */
+    twelve: () => { twelve = true; },
     /** 明細的授權時間 */
     authTime: (t: Trade, v: number | string) => { authTimes.set(t, typeof v === 'number' ? taipei(v) : v); },
     /** 同一個商店的另一筆付款，不是我們的訂單 */
