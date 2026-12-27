@@ -26,7 +26,7 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | `POST /v1/interviews/<uuid>/end` | | `{id, state: "ended", charged}`；重送結果相同 |
 | `POST /v1/admin/accounts/<uuid>/reload` | `Authorization: Bearer <管理通道專用密鑰>` | 204；重新從資料庫讀這個帳號的停用與登入狀態，立即生效。只給管理指令用；沒帶或不對回 404，不透露有這條路徑；不會改任何資料，可重複呼叫 |
 
-`messages` 的限制：`stream` 必須是 `true`；`model` 只收允許的清單；允許的模型是 `claude-sonnet-5-6`、`claude-haiku-5-5`；`max_tokens` 從 1 起，`interview` 與 `practice` 最多 4096，`prep` 最多 16000；內容最大 6 MB，扣掉圖片的 base64 之後最大 400 KB，超過回 413；內容區塊只收文字與 base64 圖片（不收網址來源、文件、工具），快取只收 5 分鐘那種（`cache_control` 不可帶 `ttl`），不合回 400，巢狀的內容也要查；圖片最多 20 張，超過回 400；App 送歷史對話時要先去掉上一輪的思考內容；只轉送 `model、max_tokens、system、messages、stream、thinking、output_config` 這幾個欄位，其他回 400。
+`messages` 的限制：`stream` 必須是 `true`；`model` 只收允許的清單；允許的模型是 `claude-sonnet-5-6`、`claude-haiku-5-5`；`max_tokens` 從 1 起，`interview` 與 `practice` 最多 4096，`prep` 最多 16000；內容最大 6 MB，扣掉圖片的 base64 之後最大 400 KB，超過回 413；內容區塊只收文字與 base64 圖片（不收網址來源、文件、工具），快取只收 5 分鐘那種（`cache_control` 不可帶 `ttl`），不合回 400，巢狀的內容也要查；圖片只能放在 `messages` 裡（`system` 只收文字），最多 20 張，不合回 400；App 送歷史對話時要先去掉上一輪的思考內容；只轉送 `model、max_tokens、system、messages、stream、thinking、output_config` 這幾個欄位，其他回 400。
 
 錯誤一律 `{"error": {"code": "…", "message": "給人看的一句話"}}`：
 
@@ -39,7 +39,7 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | 409 | `conflict` | 同一個 id 用在不同用途，或場次已結束 |
 | 413 | `too_large` | 太大 |
 | 429 | `spend_limit` | 到達個人或全站費用上限；AI 停止，App 其他功能照常 |
-| 429 | `too_fast` | 同一帳號任意 60 秒內超過 30 題（`prep` 也算）；帶 `retry-after`（秒），等完就能再問 |
+| 429 | `too_fast` | 同一帳號任意 60 秒內超過 30 題（`prep` 與被拒的題也算）；帶 `retry-after`（秒），等完就能再問 |
 | 502 | `ai_failed` | AI 沒回應或拒絕；不含對方的原始錯誤 |
 | 503 | `unavailable` | 後端自己暫時不行，例如資料庫連不上；不含內部訊息 |
 
@@ -58,7 +58,7 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 - 一場開場後 4 小時自動結束。同一帳號同時最多 2 場 `interview` 或 `practice` 開著，第 3 場回 409；`prep` 另計，最多 2 個。
 - 新帳號的場數是 0。
 - 費用上限以台灣日期計算、隔天歸零：每個帳號一天 3 美元、全站一天 20 美元（可由設定調整）。`allow` 檢查「已記的費用＋在途各題的預扣＋這一題的預扣」，超過就拒絕；預扣是輸入估算（用最貴的快取寫入單價）加上 `max_tokens` 全部用完的金額；有長文單價的模型，只要「文字位元組數＋圖片數×4784」達到門檻就用長文單價預扣。`settle`（或 10 分鐘釋放）時換成實際金額。所以同時送很多題也不會超過上限。
-- 全站的今日費用與預扣放在一個全站共用的 Durable Object，`allow` 一併檢查；它連不上就回 503，不放行。今日累計與在途預扣都存在它自己的儲存裡，重啟後直接讀回，不查資料庫；儲存是空的才用 `ow.spend_total` 算一次，算好前回 503。帳號端送不到的 `settle` 要先存著，恢復後補送，同一個 `call` 不重複算。預扣是估算，實際帳單仍可能略高，最多差在途那幾題。
+- 全站的今日費用與預扣放在一個全站共用的 Durable Object，`allow` 一併檢查；它連不上就回 503，不放行。今日累計與在途預扣都存在它自己的儲存裡，重啟後直接讀回，不查資料庫；儲存是空的才用 `ow.spend_total` 算一次，算好前回 503。帳號端送不到的 `settle` 要先存著，恢復後補送，同一個 `call` 不重複算；隔天才補到的算在補到的那天。預扣是估算，實際帳單仍可能略高，最多差在途那幾題。
 - `allow` 沒過的題沒有送出，不記費用，仍要 `settle` 帶 null。
 - 用完的判斷在開場時：剩下的場數減去「開著還沒扣的 interview」小於 1 就回 402。已結束或到期但還有請求在途（那個 `call` 的 `allow` 過、還沒 `settle`）的也算占用，所以餘額不會變成負數。一題從送出到結束最長 5 分鐘（`src/contract.ts` 的 `SEND_MS`），超過就中止並 `settle`；`allow` 後 10 分鐘還沒 `settle` 就當作 Worker 中斷，釋放占用；之後才到的 `settle` 仍記費用。
 
