@@ -37,10 +37,13 @@ expose(Accounts, objects.ACCOUNTS);
 
 export class Signins extends DurableObject {
   auth: any;
+  storage: any;
   constructor(ctx: any, env: any) {
     super(ctx, env);
+    this.storage = ctx.storage;
     this.auth = new objects.SIGNINS(ctx, wire(env));
   }
+  async stored() { return [...(await this.storage.list()).keys()]; }
   async alarm() { await this.auth.alarm(); }
 }
 expose(Signins, objects.SIGNINS);
@@ -49,6 +52,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const id = /^\/test\/quota\/(.+)$/.exec(new URL(request.url).pathname)?.[1]; // 只給檢查看扣場收到什麼
     if (id) return Response.json(await accounts(env, id).quotaState());
+    if (new URL(request.url).pathname === '/test/signins') return Response.json(await (env.SIGNINS.get(env.SIGNINS.idFromName('all')) as any).stored());
     return createAuth(wire(env)).handle(request);
   },
 };

@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
-import { BASE, getCode, newUser, post, tokens, type Send } from '../contract/signin.ts';
+import { BASE, getCode, newUser, pkce, post, startUrl, tokens, type Send } from '../contract/signin.ts';
 import { CLIENT_ID, CLIENT_SECRET, fakeGoogle, testUrls, type FakeGoogle } from '../auth/google.ts';
 import { makeDatabase, type Database } from '../auth/pg.ts';
 
@@ -86,4 +86,36 @@ test('workerd｜登入、換新、登出、刪除走得完；登入和扣場兩�
   assert.deepEqual([...await db.root`select 1 from ow.accounts`], []);
   assert.deepEqual([...await db.root`select 1 from ow.logins`], []);
   assert.deepEqual(google.strays, []);
+});
+
+// 防止退步：a0c6e61 上就會過。workerd 不理會 authTagLength，截短的驗證碼它照樣收，所以長度要由程式自己擋；這件事在 Node 裡測不出來
+test('workerd｜state 被改、截短（驗證碼少幾個位元組、短到放不下 IV 加驗證碼）都回 400，不問 Google、不留東西；原本的照樣能用', { timeout: 90_000 }, async (t) => {
+  await open(t);
+  const stored = async () => (await (await send(new Request(`${BASE}/test/signins`))).json() as string[]).length;
+  const start = await send(new Request(startUrl({ challenge: pkce().challenge, port: '50123', state: 'app-state-0123456789' })));
+  assert.equal(start.status, 302);
+  const location = start.headers.get('location')!, state = new URL(location).searchParams.get('state')!;
+  google.begin(location);
+  const back = (s: string) => {
+    const given = google.issue(newUser());
+    google.bind(given, state);
+    return send(new Request(`${BASE}/v1/auth/callback?${new URLSearchParams({ code: given, state: s })}`));
+  };
+  const raw = Buffer.from(state, 'base64url'), all: [string, string][] = [];
+  for (let i = 0; i < raw.length; i += i < raw.length - 20 && i > 14 ? 9 : 1) {
+    const other = Buffer.from(raw);
+    other[i]! ^= 1;
+    all.push([`改第 ${i} 個位元組`, other.toString('base64url')]);
+  }
+  for (let n = 1; n <= 20; n++) all.push([`少 ${n} 個位元組`, raw.subarray(0, -n).toString('base64url')], [`少 ${n} 個字`, state.slice(0, -n)]);
+  for (let n = 1; n <= 30; n++) all.push([`只剩 ${n} 個位元組`, raw.subarray(0, n).toString('base64url')], [`${n} 個 0`, Buffer.alloc(n).toString('base64url')]);
+  for (const [what, s] of all) {
+    const res = await back(s);
+    assert.equal(res.status, 400, `${what}：回 ${res.status}`);
+    assert.equal(res.headers.get('location'), null);
+  }
+  assert.deepEqual(google.seen, []);
+  assert.equal(await stored(), 0, '占了名額');
+  assert.equal((await back(state)).status, 302);
+  assert.ok(await stored() > 0, '對照組：成功的會留');
 });

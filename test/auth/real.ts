@@ -108,8 +108,8 @@ export type RealHarness = AuthHarness & {
   /** 資料庫與 Durable Object 的每次往返都隨機慢 0 到 ms 毫秒（可以分開給），打亂同時發生的事的先後 */
   jitter(ms: number, objects?: number): void;
   /** 資料庫連線的各種毛病，見 pg.ts */
-  line: Pick<Database, 'refuse' | 'refusing' | 'stallNext' | 'loseCommit' | 'count'>;
-  objects: { hang(on: boolean): void; rings: { binding: string; at: number }[]; largest(): number; traffic(): { calls: Record<string, number>; writes: Record<string, number> } };
+  line: Pick<Database, 'refuse' | 'refusing' | 'stallNext' | 'loseCommit' | 'land' | 'count'>;
+  objects: { hang(on: boolean): void; late(on: boolean): void; delivered(): number; rings: { binding: string; at: number }[]; largest(): number; traffic(): { calls: Record<string, number>; writes: Record<string, number> } };
   /** 設定不同、其他都一樣的另一台 Worker */
   worker(settings: Settings): Worker;
   /** 下一次呼叫 Durable Object 時失敗一次 */
@@ -120,6 +120,8 @@ export type RealHarness = AuthHarness & {
   restart(): void;
   /** 做完照時鐘已經到期的鬧鐘 */
   flush(): Promise<void>;
+  /** 正在等別人的鎖的連線有幾條 */
+  blocked(): Promise<number>;
   /** 資料庫每一張表（從目錄列出）的每一列；ow 以外的寫成 schema.表 */
   rows(): Promise<Record<string, string[]>>;
   /** 資料庫＋Durable Object storage 的所有內容 */
@@ -242,6 +244,7 @@ export async function makeReal({ now, settings = {} }: { now: () => number; sett
     remove: (id) => workers[turn++ % workers.length]!.remove(id), // 不等 settled：約定測試靠呼叫的先後
     audit: async () => (await db.root`select account_id, action from ow.audit order by id`).map((r) => ({ account: r.account_id, action: r.action }) as AuditEntry),
     async flush() { await db.settled(); await rooms.runAlarms(); },
+    blocked: async () => (await db.root`select count(*)::int as n from pg_stat_activity where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0`)[0]!.n as number,
     storage: rooms.dump,
     dump: async () => JSON.stringify(await rows()) + rooms.dump(),
     logs: logs.text,

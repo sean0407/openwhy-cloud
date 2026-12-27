@@ -1,6 +1,7 @@
 // 開始登入：不用登入就能叫，所以什麼都不留；要記得的都加密放在給 Google 的 state 裡，被改、過期、拿別的東西充當都不收
 import assert from 'node:assert/strict';
-import { createDecipheriv, createHash, createHmac } from 'node:crypto';
+import crypto, { createDecipheriv, createHash, createHmac } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { AUTH_STATE_MS, CODE_MS } from '../../src/contract.ts';
 import { HOUR, isError } from '../contract/harness.ts';
 import { BASE, pkce, post, startUrl } from '../contract/signin.ts';
@@ -134,6 +135,27 @@ check('state：改任何一個字、截短、加長、兩個拼在一起都回 4
   });
   assert.equal((await back(h, await h.googleCode(newUser()), a.state)).status, 302);
 }, undefined, 60_000);
+
+check('state：放不下 IV（12）加驗證碼（16）的，先擋掉，不拿去解密；拿去解密的，IV 和驗證碼一定是完整長度', async (h) => {
+  const s = await begin(h), raw = Buffer.from(s.state, 'base64url'), real = crypto.createDecipheriv;
+  const opened: { iv: number; tag: number }[] = [];
+  crypto.createDecipheriv = ((...args: Parameters<typeof real>) => {
+    const d = real(...args), one = { iv: (args[2] as Buffer).length, tag: 0 }, set = d as unknown as { setAuthTag(tag: Buffer): unknown }, keep = set.setAuthTag.bind(d);
+    opened.push(one);
+    set.setAuthTag = (tag) => { one.tag = tag.length; keep(tag); return d; };
+    return d;
+  }) as typeof real;
+  syncBuiltinESMExports(); // 程式裡用名稱匯入的也會換成這一個
+  try {
+    const short = (n: number) => [raw.subarray(0, n), raw.subarray(-n), Buffer.alloc(n)].map((b, i) => [`${n} 個位元組（${i}）`, b.toString('base64url')]);
+    await rejects(h, Object.fromEntries(many(27, (i) => short(i + 1)).flat()));
+    assert.equal(opened.length, 0, `有 ${opened.length} 次太短還拿去解密`);
+    await rejects(h, Object.fromEntries(many(20, (i) => [`少 ${i + 1} 個位元組`, raw.subarray(0, -1 - i).toString('base64url')])));
+    assert.equal((await back(h, await h.googleCode(newUser()), s.state)).status, 302);
+    assert.ok(opened.length > 0, '對照組：正常的有拿去解密');
+    for (const one of opened) assert.deepEqual(one, { iv: 12, tag: 16 });
+  } finally { crypto.createDecipheriv = real; syncBuiltinESMExports(); }
+});
 
 check('state：過期就回 400，不去問 Google、什麼都不存；再久也一樣，重新啟動也一樣', async (h, time) => {
   const s = await begin(h);

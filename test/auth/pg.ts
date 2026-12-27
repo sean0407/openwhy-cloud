@@ -84,9 +84,12 @@ export type Database = {
   stallNext(): void;
   /**
    * 跳過 skip 個之後的下一個 commit 出事。
-   * cut：真的提交了，但回應送不回後端，連線斷掉；silent：真的提交了，但回應永遠不來，連線開著；never：沒送到資料庫就斷線，沒有提交
+   * cut：真的提交了，但回應送不回後端，連線斷掉；silent：真的提交了，但回應永遠不來，連線開著；never：沒送到資料庫就斷線，沒有提交；
+   * held：還在路上，後端斷線了交易也還開著，等 land() 決定
    */
-  loseCommit(skip?: number, how?: 'cut' | 'silent' | 'never'): void;
+  loseCommit(skip?: number, how?: 'cut' | 'silent' | 'never' | 'held'): void;
+  /** 停在路上的 commit：true＝終於送到、真的提交；false＝沒送到，整筆退回。回傳有沒有這樣的 commit */
+  land(commit: boolean): boolean;
   /** 後端同時開著的連線：現在幾條；上次 count(true) 之後最多幾條 */
   /** 轉接站現在是不是正常 */
   ok(): boolean;
@@ -103,7 +106,7 @@ export async function makeDatabase(): Promise<Database> {
   const root = open('postgres', c.rootPassword, 3), admin = open('ow_admin', c.adminPassword, 2);
   return {
     url: `postgres://ow_app:${c.appPassword}@${HOST}:${proxy.port}/${database}`,
-    appPassword: c.appPassword, root, admin, control: proxy.control, settled: proxy.settled, jitter: proxy.jitter, refuse: proxy.refuse, refusing: proxy.refusing, stallNext: proxy.stallNext, loseCommit: proxy.loseCommit, count: proxy.count, ok: proxy.ok,
+    appPassword: c.appPassword, root, admin, control: proxy.control, settled: proxy.settled, jitter: proxy.jitter, refuse: proxy.refuse, refusing: proxy.refusing, stallNext: proxy.stallNext, loseCommit: proxy.loseCommit, land: proxy.land, count: proxy.count, ok: proxy.ok,
     async close() {
       proxy.close();
       await Promise.all([root.end({ timeout: 2 }), admin.end({ timeout: 2 })]);
@@ -122,7 +125,8 @@ const tooMany = (() => {
 
 async function makeProxy(target: number) {
   let mode: 'ok' | 'error' | 'hang' = 'ok', calls = 0, slow = 0, settled = Promise.resolve();
-  let refusing = 0, skipping = 0, stalling = false, losing = -1, how: 'cut' | 'silent' | 'never' = 'cut', peak = 0;
+  let refusing = 0, skipping = 0, stalling = false, losing = -1, how: 'cut' | 'silent' | 'never' | 'held' = 'cut', peak = 0;
+  let held: ((commit: boolean) => void) | undefined;
   const open = new Set<{ kill(): void; drain(): void }>();
   const server = createServer((client: Socket) => {
     if (mode === 'error') { client.destroy(); return; }
@@ -134,7 +138,7 @@ async function makeProxy(target: number) {
       return;
     }
     const up = connect(target, HOST), waiting: Buffer[] = [];
-    let stuck = false, lost = false;
+    let stuck = false, lost = false, holding = false, gone = false;
     client.setNoDelay(true);
     up.setNoDelay(true);
     let timer: NodeJS.Timeout | undefined;
@@ -148,18 +152,25 @@ async function makeProxy(target: number) {
         drain();
       }, Math.random() * slow);
     };
-    const me = { kill() { clearTimeout(timer); open.delete(me); client.destroy(); up.destroy(); }, drain };
+    const me = { kill() { clearTimeout(timer); open.delete(me); client.destroy(); if (holding) gone = true; else up.destroy(); }, drain };
     open.add(me);
     peak = Math.max(peak, open.size);
     client.on('data', (b: Buffer) => {
+      if (holding) return; // 後端道別也傳不過去
       if (b[0] === 0x51 || b[0] === 0x50 || b[0] === 0x42) calls++; // Q、P、B 開頭才是查詢；連線、登入、道別不算
       if (stalling && (b[0] === 0x51 || b[0] === 0x50 || b[0] === 0x42)) { stalling = false; stuck = true; }
       if (losing >= 0 && /commit/i.test(b.toString('latin1'))) lost = losing-- === 0;
       if (lost && how === 'never') { me.kill(); return; }
+      if (lost && how === 'held') {
+        lost = false;
+        holding = true;
+        held = (commit) => { holding = false; if (commit) up.write(b); else me.kill(); };
+        return;
+      }
       waiting.push(b);
       drain();
     });
-    up.on('data', (b: Buffer) => { if (!lost || !b.includes('COMMIT')) client.write(b); else if (how === 'cut') me.kill(); });
+    up.on('data', (b: Buffer) => { if (gone) me.kill(); else if (!lost || !b.includes('COMMIT')) client.write(b); else if (how === 'cut') me.kill(); });
     for (const s of [client, up]) { s.on('error', me.kill); s.on('close', me.kill); }
   });
   /** 斷線的消息都傳到了，而且新的連線真的通得到資料庫（只打招呼，不算查詢） */
@@ -187,8 +198,9 @@ async function makeProxy(target: number) {
     stallNext: () => { stalling = true; },
     ok: () => mode === 'ok',
     loseCommit: (skip = 0, kind = 'cut' as typeof how) => { losing = skip; how = kind; },
+    land: (commit: boolean) => { const go = held; held = undefined; go?.(commit); return !!go; },
     count: (reset = false) => { if (reset) peak = open.size; return { open: open.size, peak }; },
     jitter: (ms: number) => { slow = ms; for (const c of open) c.drain(); },
-    close: () => { mode = 'error'; for (const c of [...open]) c.kill(); server.close(); },
+    close: () => { mode = 'error'; held?.(false); for (const c of [...open]) c.kill(); server.close(); },
   };
 }
