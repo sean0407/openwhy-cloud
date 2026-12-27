@@ -99,7 +99,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - 金鑰只送往 `https://api.anthropic.com/v1/messages`，不跟轉址（`redirect: 'manual'`），3xx 對 App 是 502 `ai_failed`。後端不自己重試，由 App 決定。
 - 部署設定：相容日期要在 2026-11-17 以後，或開 `enable_request_signal`，否則 App 斷線時 `request.signal` 不會觸發。
 
-每個介面都有假的替身（`src/fake/`），和真的程式通過同一套 `test/contract/*.ts`。中途斷線也要 `settle`，用已知的用量。
+每個介面都有假的替身（`src/fake/`），和真的程式通過同一套 `test/contract/*.ts`。中途斷線也要 `settle`，費用照轉送段落的規則算。
 
 ## 資料表（schema `ow`，一次建好）
 `accounts(id, email, google_sub, disabled_at)`、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id)`（其他欄位留給付款）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；`action` 是 `login`、`logout`、`disable`、`delete`、`charge`、`admin`；不含內容；資料庫限定只能是這些值）、`deleted_spend(day, micros)`。各表另有時間欄位。`credits.interview_id` 有值時一定是同一帳號真的場次（外鍵）；`open` 要先寫好場次。
