@@ -30,7 +30,7 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
     const usage: Usage = { model: body.model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, micros: 0 };
 
     try {
-      await quota.allow(g, call, costMicros(body.model, { ...usage, input: estimated, output: body.max_tokens }));
+      await quota.allow(g, call, costMicros(body.model, { ...usage, cacheWrite: estimated, output: body.max_tokens }));
       if (signal.aborted) throw new ApiError('ai_failed');
     } catch (e) {
       quota.settle(g, call, null).catch(() => {}); // 還沒送出，不記費用

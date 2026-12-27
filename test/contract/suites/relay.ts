@@ -122,7 +122,7 @@ export function relayContract(make: MakeRelay) {
       await reading(await within(sending, '回應')).all();
       const sent = ai.state.bodies[0]!, images = asked === pictured ? 2 : 0;
       const input = Math.floor((Buffer.byteLength(sent) - (images ? 500_000 : 0)) / 2) + images * 1600;
-      const low = costMicros(asked.model, { input, output: asked.max_tokens, cacheRead: 0, cacheWrite: 0 });
+      const low = costMicros(asked.model, { input: 0, output: asked.max_tokens, cacheRead: 0, cacheWrite: input }); // 最貴的情況：全部寫進快取
       // 上限：輸入全部當快取寫（最貴的輸入價）再多一點餘裕
       const high = costMicros(asked.model, { input: 0, output: asked.max_tokens, cacheRead: 0, cacheWrite: input + 60 });
       const got = s.calls.reserve[0]!;
