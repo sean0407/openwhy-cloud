@@ -430,6 +430,7 @@ export function makeAccount({ id: account, store, sql, now, site, perAccountMicr
       tidy();
       arm(current);
       await work();
+      return ![...outbox.values()].some((t) => t.do === 'charge');
     },
   };
 }

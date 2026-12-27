@@ -2,12 +2,12 @@
 // 等綠界的時候不能開著交易：領一筆、提交、問綠界、再開新的交易記結果。
 import type postgres from 'postgres';
 import type { PayConfig } from './config.ts';
-import { ITEM, Unclear, fromTaipei, parse, taipei, verified, type Ecpay, type Fields, type Row } from './ecpay.ts';
+import { ITEM, Unclear, authNo, fromTaipei, parse, taipei, verified, type Ecpay, type Fields, type Row } from './ecpay.ts';
 
 export type Tx = <T>(run: (q: postgres.TransactionSql) => Promise<T>) => Promise<T>;
 /** tx 是收款身分（ow_pay）的交易 */
 export type Work = { c: PayConfig; ec: Ecpay; tx: Tx; now: () => number };
-export type Swept = { done: boolean; stuck: { kind: 'refund' | 'invoice'; trade_no: string; since: Date }[] };
+export type Swept = { done: boolean; stuck: { kind: 'refund' | 'auth' | 'invoice'; trade_no: string; since: Date }[] };
 
 /** 資料庫函式自己丟的代碼，和這一筆的內容有關；其他的才是資料庫出錯，回 undefined */
 export const raised = (e: unknown): string | undefined => ((e as { code?: unknown })?.code === 'P0001' ? (e as Error).message : undefined);
@@ -20,8 +20,8 @@ export const note = (what: string, which: string, e: unknown) =>
 async function paid({ tx, now }: Work, f: Fields) {
   if (!/^[1-9]\d{0,8}$/.test(f.TradeAmt ?? '')) throw new Unclear('bad_amount');
   if (!/^[A-Za-z0-9]{1,20}$/.test(f.TradeNo ?? '')) throw new Unclear('bad_trade_no');
-  const at = fromTaipei(f.PaymentDate), auth = /^\d{1,12}$/.test(f.gwsr ?? '') ? f.gwsr! : null;
-  await tx((q) => q`select ow.pay_paid(${f.MerchantTradeNo ?? ''}, ${Number(f.TradeAmt)}, ${f.TradeNo!}, ${auth}, ${at}, ${new Date(now())})`);
+  // 查詢的回覆不一定有授權單號（文件說法不一），沒有就等通知補，或退款時再要
+  await tx((q) => q`select ow.pay_paid(${f.MerchantTradeNo ?? ''}, ${Number(f.TradeAmt)}, ${f.TradeNo!}, ${authNo(f.gwsr)}, ${fromTaipei(f.PaymentDate)}, ${new Date(now())})`);
 }
 const unpaid = ({ tx, now }: Work, no: string, status: 'failed' | 'expired') => tx((q) => q`select ow.pay_unpaid(${no}, ${status}, ${new Date(now())})`);
 /** 文件 2878 寫明沒付成的；其他代碼（例如 10300066 結果未定）不算失敗，由排程去查 */
@@ -46,6 +46,7 @@ async function lookUp(w: Work, o: Row) {
 }
 
 // ── 退款 ──
+const HOUR = 3600_000, DAY = 24 * HOUR;
 type Step = 'N' | 'E' | 'R';
 /** 看信用卡明細決定下一步（文件 2883）。done：已經放棄或已經全額退刷。沒寫在文件裡的組合一律 Unclear */
 async function nextStep({ c: { shop }, ec }: Work, o: Row): Promise<Step | 'done'> {
@@ -55,19 +56,18 @@ async function nextStep({ c: { shop }, ec }: Work, o: Row): Promise<Step | 'done
     const r = JSON.parse(text) as Row;
     v = r.RtnValue;
     rows = (v.close_data as Row[]).map((x) => ({ status: String(x.status), amount: Number(x.amount) }));
-    if (r.RtnMsg || String(v.TradeID) !== o.auth_no || Number(v.amount) !== o.amount || !rows.every((x) => Number.isInteger(x.amount) && x.amount)) throw new Error();
+    if (r.RtnMsg || authNo(v.TradeID) !== authNo(o.auth_no) || Number(v.amount) !== o.amount || !rows.every((x) => Math.abs(x.amount) === o.amount)) throw new Error();
   } catch { throw new Unclear('detail_unreadable'); }
-  // 退刷在明細裡是負的金額：文件沒寫明，要在測試環境核對
-  const back = rows.filter((x) => x.amount < 0), last = rows.filter((x) => x.amount > 0).at(-1)?.status;
-  if (back.length) {
-    if (back.reduce((n, x) => n + x.amount, 0) === -o.amount && back.every((x) => ['要關帳', '已關帳'].includes(x.status))) return 'done';
-  } else if (v.status === '已取消') {
-    if (!last || last === '操作取消' || last === '已取消') return 'done';
-  } else if (!last) {
-    if (v.status === '已授權') return 'N';
-  } else if (last === '要關帳') return 'E';
-  else if (last === '已關帳') return 'R';
-  else if (last === '操作取消') return 'N';
+  // 我們只做全額，所以每一筆都是全額。退刷是關帳之後再多一筆，負的還是正的文件沒寫清楚，兩種都認
+  const live = rows.filter((x) => x.status === '要關帳' || x.status === '已關帳'), [shot, back] = live, last = rows.at(-1);
+  if (!shot) {
+    const fits = rows.every((x) => x.amount > 0 && ['操作取消', '已取消'].includes(x.status));
+    if (fits && v.status === '已取消') return 'done';
+    if (fits && (last ? last.status === '操作取消' : v.status === '已授權')) return 'N';
+  } else if (v.status !== '已取消' && shot.amount > 0 && last === live.at(-1)) {
+    if (live.length === 2 && back && shot.status === '已關帳') return 'done';
+    if (live.length === 1 && rows.every((x) => x.amount > 0)) return shot.status === '要關帳' ? 'E' : 'R';
+  }
   throw new Unclear('detail_unknown_state');
 }
 /** 做成是 true，綠界明確說沒做是 false；看不懂、斷線都丟錯 */
@@ -75,6 +75,8 @@ async function act({ c, ec, now }: Work, o: Row, Action: Step): Promise<boolean>
   // 每天 20:15 到 20:30 綠界在結帳，不能呼叫（文件 2885）；前後各留一分鐘
   const clock = taipei(now()).slice(11, 16);
   if (clock >= '20:14' && clock < '20:31') throw new Unclear('closing_time');
+  // 自動關帳的要等授權隔天 06:00（台灣）之後才能取消
+  if (Action === 'E' && now() < Math.floor((o.paid_at.getTime() + 8 * HOUR) / DAY + 1) * DAY - 2 * HOUR) throw new Unclear('before_next_morning');
   const f = parse(await ec.ask('/CreditDetail/DoAction', { MerchantID: c.shop.merchant, MerchantTradeNo: o.trade_no, TradeNo: o.ecpay_no, Action, TotalAmount: String(o.amount) }));
   if (f.MerchantTradeNo !== o.trade_no || f.TradeNo !== o.ecpay_no || !/^\d+$/.test(f.RtnCode ?? '')) throw new Unclear('refund_unreadable');
   return f.RtnCode === '1';
@@ -94,16 +96,21 @@ async function giveBack(w: Work, o: Row, first: boolean): Promise<boolean> {
   throw new Unclear('refund_unfinished');
 }
 /** o 是 pay_refund 或 pay_next 給的那一列。first：剛按下退款；排程接手的不知道之前送出過什麼，不能當作沒退。
- * 回傳 refund_ 開頭的代表沒退，場次已經加回來 */
-export async function settleRefund(w: Work, o: Row, first: boolean): Promise<'refunded' | 'refunding' | 'refund_failed' | 'refund_manual'> {
-  // 沒有授權單號就查不了、也送不出任何動作，所以一定還沒退
-  if (o.auth_no && (await giveBack(w, o, first))) {
-    await w.tx((q) => q`select ow.pay_refunded(${o.id}, ${new Date(w.now())})`);
+ * refund_failed 代表沒退，場次已經加回來。要不到授權單號會丟錯，停在處理中 */
+export async function settleRefund(w: Work, o: Row, first: boolean): Promise<'refunded' | 'refunding' | 'refund_failed'> {
+  const { ec, tx, now } = w;
+  if (!o.auth_no) {
+    const auth = await ec.findAuth(o);
+    // 已付款的只會補上授權單號
+    await tx((q) => q`select ow.pay_paid(${o.trade_no}, ${o.amount}, ${o.ecpay_no}, ${auth}, ${o.paid_at}, ${new Date(now())})`);
+    o = { ...o, auth_no: auth };
+  }
+  if (await giveBack(w, o, first)) {
+    await tx((q) => q`select ow.pay_refunded(${o.id}, ${new Date(now())})`);
     return 'refunded';
   }
-  const [r] = await w.tx((q) => q`select ow.pay_refund_failed(${o.id}, ${o.tries}) as yes`);
-  if (!r!.yes) return 'refunding';
-  return o.auth_no ? 'refund_failed' : 'refund_manual';
+  const [r] = await tx((q) => q`select ow.pay_refund_failed(${o.id}, ${o.tries}) as yes`);
+  return r!.yes ? 'refund_failed' : 'refunding';
 }
 
 // ── 發票 ──
@@ -132,7 +139,14 @@ async function issue(w: Work, i: Row): Promise<{ number: string; at: Date }> {
     RelateNumber: i.relate_no, CustomerIdentifier: '', CustomerEmail: i.email, Print: '0', Donation: '0', CarrierType: i.carrier === 'mobile' ? '3' : '1', CarrierNum: i.barcode ?? '',
     TaxType: '1', SalesAmount: i.amount, InvType: '07', vat: '1', Items: line(i),
   });
-  if (Number(r.RtnCode) !== 1) throw new Unclear(`invoice_issue_${r.RtnCode}`);
+  if (Number(r.RtnCode) !== 1) {
+    // 手機條碼第 3 次以後還是被拒：除非確定條碼存在（那是別的原因，等人處理），不然改存綠界載具，馬上可以再領
+    if (i.carrier === 'mobile' && i.tries >= 3 && !(await w.ec.barcode(i.barcode))) {
+      await w.tx((q) => q`select ow.pay_invoice_to_ecpay(${i.order_id}, ${i.tries}, ${new Date(w.now())})`);
+      throw new Unclear('invoice_moved_to_ecpay');
+    }
+    throw new Unclear(`invoice_issue_${r.RtnCode}`);
+  }
   if (!NUMBER.test(r.InvoiceNo)) throw new Unclear('invoice_unreadable');
   return { number: r.InvoiceNo, at: fromTaipei(r.InvoiceDate) };
 }
@@ -166,13 +180,13 @@ async function handleInvoice(w: Work, i: Row) {
 }
 
 // ── 排程 ──
-/** 一筆一筆領、一筆一筆做；一筆失敗不影響其他筆。最多 45 秒或約 20 個要求（Workers 免費方案一次 50 個），剩下的下次再領。
+/** 一筆一筆領、一筆一筆做；一筆失敗不影響其他筆。最多 45 秒或約 most 個要求（做到一半的做完），剩下的下次再領。
  * 回傳中間是不是都沒有資料庫錯誤 */
-async function each(w: Work, what: string, claim: (q: postgres.TransactionSql, now: Date) => Promise<Row[]>, work: (o: Row) => Promise<unknown>): Promise<boolean> {
-  const end = w.now() + 45_000, most = w.ec.sent() + 20;
+async function each(w: Work, what: string, most: number, claim: (q: postgres.TransactionSql, now: Date) => Promise<Row[]>, work: (o: Row) => Promise<unknown>): Promise<boolean> {
+  const end = w.now() + 45_000, stop = w.ec.sent() + most;
   let fine = true;
   try {
-    while (w.now() < end && w.ec.sent() < most) {
+    while (w.now() < end && w.ec.sent() < stop) {
       const [o] = await w.tx((q) => claim(q, new Date(w.now())));
       if (!o) break;
       try { await work(o); } catch (e) {
@@ -189,11 +203,17 @@ async function each(w: Work, what: string, claim: (q: postgres.TransactionSql, n
   return fine;
 }
 export async function sweepAll(w: Work): Promise<Swept> {
-  const orders = await each(w, 'order', (q, at) => q`select * from ow.pay_next(${at})`, (o) => (o.status === 'refunding' ? settleRefund(w, o, false) : lookUp(w, o)));
-  const invoices = await each(w, 'invoice', (q, at) => q`select * from ow.pay_invoice_next(${at})`, (i) => handleInvoice(w, i));
+  const orders = (kind: string, most: number, work: (o: Row) => Promise<unknown>) => each(w, kind, most, (q, at) => q`select * from ow.pay_next(${at}, ${kind})`, work);
+  // 各有自己的份，待付款再多也擋不到前面的。做到一半的會做完：退款一筆最多 5 個要求、發票 3 個，所以一次最多 16 + 14 + 10 + 4 = 44 個（Workers 免費方案上限 50）
+  const fine = [
+    await orders('refund', 12, (o) => settleRefund(w, o, false)),
+    await each(w, 'invoice', 12, (q, at) => q`select * from ow.pay_invoice_next(${at})`, (i) => handleInvoice(w, i)),
+    await orders('pending', 10, (o) => lookUp(w, o)),
+    await orders('late', 4, (o) => lookUp(w, o)),
+  ].every(Boolean);
   let done = false, stuck: Swept['stuck'] = [];
   try {
-    if (orders && invoices) {
+    if (fine) {
       await w.tx((q) => q`select ow.pay_swept(${new Date(w.now())})`);
       done = true;
     }

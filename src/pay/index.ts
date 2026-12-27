@@ -13,6 +13,8 @@ export { payConfig, type PayConfig, type PayEnv, type Swept };
 
 const COOKIE = '__Host-ow_pay', SESSION_SECONDS = 1800, KEY = /^[\w-]{43}$/;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const BARCODE = /^\/[0-9A-Z+.-]{7}$/;
+type Show = (status: number, problem: Problem) => Promise<Response>;
 const newKey = () => randomBytes(32).toString('base64url');
 /** 綁住這個 cookie 的表單代碼。前面多了字，和資料庫存的雜湊不同 */
 const formKey = (session: string) => sha(`form:${session}`);
@@ -45,6 +47,9 @@ function connect(url: string) {
 export function createPay(env: PayEnv): { handle(request: Request): Promise<Response>; sweep(): Promise<Swept> } {
   const now = env.deps?.now ?? Date.now, at = () => new Date(now());
   let c: PayConfig | null = null, wrong = '';
+  const { PAY_SALES: sales = '' } = env, selling = sales === '' || sales === 'on', badSales = !selling && sales !== 'off';
+  // 寫錯先當作暫停購買
+  if (badSales) console.error('[pay]', 'config', 'PAY_SALES must be on or off');
   // 設定錯了只關閉付款，其他功能照常
   try { c = payConfig(env); } catch (e) {
     wrong = (e as Error).message;
@@ -72,7 +77,7 @@ export function createPay(env: PayEnv): { handle(request: Request): Promise<Resp
     if (path === 'GET /v1/pay') {
       const { orders, left } = await withApp((as) => state(as(me.id)));
       return json({
-        open: !!c, price: PRICE, interviews_left: left,
+        open: !!c && selling, price: PRICE, interviews_left: left,
         orders: orders.map((o) => ({ trade_no: o.trade_no, status: o.status, created_at: o.created_at.getTime(), paid_at: o.paid_at?.getTime() ?? null })),
       });
     }
@@ -107,14 +112,14 @@ export function createPay(env: PayEnv): { handle(request: Request): Promise<Resp
       const [me] = await as('')((q) => q<{ id: string; email: string }[]>`select * from ow.pay_who(${sha(session)}, ${at()})`);
       if (!me) return gonePage(lang, c);
       const mine = as(me.id), show = async (status = 200, problem?: Problem) => {
-        const v: View = { ...await state(mine), email: me.email, form: formKey(session), ...(path === 'POST /pay/buy' && { typed: f }) };
+        const v: View = { ...await state(mine), email: me.email, selling, form: formKey(session), ...(path === 'POST /pay/buy' && { typed: f }) };
         return payPage(lang, c, v, status, problem);
       };
       if (path === 'GET /pay') return show();
       if (!same(f.form ?? '', formKey(session))) return show(409, 'other_account');
       if (!c) return show(503);
       try {
-        return path === 'POST /pay/buy' ? await buy(c, mine, me.email, lang, f) : await refund(c, mine, me.id, lang, f.order ?? '', show);
+        return path === 'POST /pay/buy' ? await buy(c, mine, me.email, lang, f, show) : await refund(c, mine, me.id, lang, f.order ?? '', show);
       } catch (e) {
         const code = raised(e);
         if (code === 'signed_out') return gonePage(lang, c);
@@ -124,15 +129,31 @@ export function createPay(env: PayEnv): { handle(request: Request): Promise<Resp
     });
   }
 
-  async function buy(config: PayConfig, mine: Tx, email: string, lang: Lang, f: Record<string, string>): Promise<Response> {
+  /** 確定不存在才是 true；問不到就照格式收下，不能因為驗證的服務停了就不能買 */
+  async function unknownBarcode(config: PayConfig, code: string): Promise<boolean> {
+    try {
+      return await withPay(config, async ({ ec, tx }) => {
+        const [r] = await tx((q) => q`select ow.pay_paused(${at()}) as yes`);
+        return !r!.yes && await ec.barcode(code) === false;
+      });
+    } catch (e) {
+      note('buy', '驗證不了手機條碼', e);
+      return false;
+    }
+  }
+  async function buy(config: PayConfig, mine: Tx, email: string, lang: Lang, f: Record<string, string>, show: Show): Promise<Response> {
+    if (!selling) return show(503, 'sales_off');
+    if (f.carrier === 'mobile' && BARCODE.test(f.barcode ?? '') && await unknownBarcode(config, f.barcode!)) return show(400, 'no_barcode');
     const carrier = f.carrier ?? '', [o] = await mine((q) => q`select * from ow.pay_start(${carrier}, ${carrier === 'mobile' ? f.barcode ?? '' : null}, ${at()})`);
     return goPage(lang, config, email, checkout(o!, lang, config));
   }
 
-  async function refund(config: PayConfig, mine: Tx, me: string, lang: Lang, id: string, show: (status: number, problem: Problem) => Promise<Response>): Promise<Response> {
+  async function refund(config: PayConfig, mine: Tx, me: string, lang: Lang, id: string, show: Show): Promise<Response> {
     if (!UUID.test(id)) return show(404, 'not_found');
     // 已經用過、還沒寫進資料庫的扣場要先補寫，不然會退掉用過的
-    try { await env.quota(me).flush(); } catch (e) {
+    try {
+      if (await env.quota(me).flush() !== true) return show(503, 'unavailable');
+    } catch (e) {
       note('refund', '扣場補寫不進去', e);
       return show(503, 'unavailable');
     }
@@ -140,7 +161,7 @@ export function createPay(env: PayEnv): { handle(request: Request): Promise<Resp
     // 場次已經收回並提交。之後出什麼錯都停在處理中，由排程接著做
     let result = 'refunding';
     // tried_at 是空的：綠界要求暫停，這次不送
-    if (o!.tried_at || !o!.auth_no) try { result = await withPay(config, (w) => settleRefund(w, o!, true)); } catch (e) { note('refund', o!.trade_no, e); }
+    if (o!.tried_at) try { result = await withPay(config, (w) => settleRefund(w, o!, true)); } catch (e) { note('refund', o!.trade_no, e); }
     if (isProblem(result)) return show(409, result);
     return new Response(null, { status: 303, headers: { location: `/pay?lang=${lang}`, 'cache-control': 'no-store' } });
   }
@@ -181,8 +202,15 @@ export function createPay(env: PayEnv): { handle(request: Request): Promise<Resp
       }
     },
     async sweep() {
-      if (!c) return { done: !wrong, stuck: [] };
-      try { return await withPay(c, sweepAll); } catch (e) {
+      try {
+        if (c) {
+          const { done, stuck } = await withPay(c, sweepAll);
+          return { done: done && !badSales, stuck };
+        }
+        // 金鑰拿掉了，但還有沒做完的：不能說做完
+        const [r] = wrong ? [] : await withApp((as) => as('')((q) => q`select ow.pay_unfinished() as yes`));
+        return { done: !badSales && r?.yes === false, stuck: [] };
+      } catch (e) {
         note('sweep', '沒有跑完', e);
         return { done: false, stuck: [] };
       }

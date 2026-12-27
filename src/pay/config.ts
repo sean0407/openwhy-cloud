@@ -20,8 +20,10 @@ export type PayEnv = {
   ECPAY_SELLER_TAX_ID?: string;
   /** 登入模組的 auth.identify */
   identify(request: Request): Promise<Account | null>;
-  /** 帳號物件裡扣場那一半的遠端代理：退款前先叫它把還沒寫進資料庫的扣場補寫 */
-  quota(accountId: string): { flush(): Promise<void> };
+  /** 沒寫或 on 照賣；off 只停止下單 */
+  PAY_SALES?: string;
+  /** 帳號物件裡扣場那一半的遠端代理：退款前先叫它把還沒寫進資料庫的扣場補寫，回 true 才算都寫進去了 */
+  quota(accountId: string): { flush(): Promise<boolean> };
   /** 只有測試會給 */
   deps?: { now?: () => number; fetch?: typeof fetch };
 };

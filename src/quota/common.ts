@@ -32,7 +32,8 @@ export type SiteObject = {
 
 /** 帳號物件的遠端呼叫 */
 export type AccountObject = {
-  flush(): Promise<void>;
+  /** 補做待辦。true＝扣場都寫進資料庫了；false 時不能退款 */
+  flush(): Promise<boolean>;
   setState(state: State): Promise<void>;
   open(interview: string, kind: Kind): Promise<Reply<{ grant: Grant; charged: boolean }>>;
   grant(interview: string): Promise<Reply<Grant>>;

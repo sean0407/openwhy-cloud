@@ -1,6 +1,6 @@
 // 和綠界說話：檢查碼、加密、送要求。看不懂的回覆一律丟 Unclear，不當成功也不當失敗。
 // 文件（https://developers.ecpay.com.tw 底下）：檢查碼 /2902/、產生訂單 /2862/、付款結果通知 /2878/、額外欄位 /5675/、查詢訂單 /2890/、
-//   請退款 /2885/ 與流程 /2883/、信用卡明細 /2894/、開立發票 /7896/、作廢 /7906/、折讓 /7901/、查發票 /7923/、加密 /7958/
+//   請退款 /2885/ 與流程 /2883/、信用卡明細 /2894/、用訂單編號查明細 /9088/、手機條碼驗證 /7886/、開立發票 /7896/、作廢 /7906/、折讓 /7901/、查發票 /7923/、加密 /7958/
 import { createCipheriv, createDecipheriv, createHash, timingSafeEqual } from 'node:crypto';
 import type { PayConfig } from './config.ts';
 
@@ -11,7 +11,7 @@ export class Unclear extends Error {}
 
 export const PRICE = 129;
 export const ITEM = '面試場次 1 場';
-const hosts = (c: PayConfig) => { const stage = c.mode === 'live' ? '' : '-stage'; return { pay: `https://payment${stage}.ecpay.com.tw`, bill: `https://einvoice${stage}.ecpay.com.tw` }; };
+const hosts = (c: PayConfig) => { const stage = c.mode === 'live' ? '' : '-stage'; return { pay: `https://payment${stage}.ecpay.com.tw`, bill: `https://einvoice${stage}.ecpay.com.tw`, more: `https://ecpayment${stage}.ecpay.com.tw` }; };
 export const payHost = (c: PayConfig) => hosts(c).pay;
 
 /** 台灣時間 yyyy/MM/dd HH:mm:ss */
@@ -21,6 +21,8 @@ export function fromTaipei(v: unknown): Date {
   if (Number.isNaN(at.getTime())) throw new Unclear('bad_time');
   return at;
 }
+/** 授權單號：前面可能補零，去掉才比得起來。沒有或看不懂是 null */
+export const authNo = (v: unknown) => /^0*([1-9]\d{0,11})$/.exec(String(v ?? ''))?.[1] ?? null;
 
 export const sha = (s: string) => createHash('sha256').update(s).digest('base64url');
 export const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(sha(a)), Buffer.from(sha(b)));
@@ -72,22 +74,45 @@ export function makeEcpay(c: PayConfig, now: () => number, fetcher: typeof fetch
     if (status < 200 || status > 299) throw new Unclear(`http_${status}`);
     return text;
   }
+  /** 內容用 AES 加密的那幾支：傳輸成功而且解得開才有回覆，有沒有做成要看裡面 */
+  async function sealed(url: string, { merchant, key, iv }: PayConfig['bill'], data: Row): Promise<Row> {
+    const lock = createCipheriv('aes-128-cbc', key, iv);
+    const Data = Buffer.concat([lock.update(urlencode(JSON.stringify({ MerchantID: merchant, ...data })), 'utf8'), lock.final()]).toString('base64');
+    const text = await post(url, 'application/json', JSON.stringify({ MerchantID: merchant, RqHeader: { Timestamp: Math.floor(now() / 1000) }, Data }));
+    try {
+      const o = JSON.parse(text) as Row, open = createDecipheriv('aes-128-cbc', key, iv);
+      if (Number(o.TransCode) !== 1 || String(o.MerchantID) !== merchant) throw new Error();
+      const r: unknown = JSON.parse(decodeURIComponent(Buffer.concat([open.update(Buffer.from(o.Data, 'base64')), open.final()]).toString('utf8').replace(/\+/g, '%20')));
+      if (!r || typeof r !== 'object') throw new Error();
+      return r;
+    } catch { throw new Unclear('sealed_unreadable'); }
+  }
+  async function bill(path: string, data: Row): Promise<Row> {
+    const r = await sealed(hosts(c).bill + path, c.bill, data);
+    if (!/^\d+$/.test(String(r.RtnCode))) throw new Unclear('invoice_unreadable');
+    return r;
+  }
   return {
     /** 送過幾個要求 */
     sent: () => sent,
     ask: (path: string, f: Fields) => post(hosts(c).pay + path, 'application/x-www-form-urlencoded', new URLSearchParams(signed(f, c)).toString()),
-    /** 發票：傳輸成功而且解得開才有回覆；有沒有做成看 RtnCode */
-    async bill(path: string, data: Row): Promise<Row> {
-      const { merchant, key, iv } = c.bill, lock = createCipheriv('aes-128-cbc', key, iv);
-      const Data = Buffer.concat([lock.update(urlencode(JSON.stringify({ MerchantID: merchant, ...data })), 'utf8'), lock.final()]).toString('base64');
-      const text = await post(hosts(c).bill + path, 'application/json', JSON.stringify({ MerchantID: merchant, RqHeader: { Timestamp: Math.floor(now() / 1000) }, Data }));
+    bill,
+    /** 用訂單編號找授權單號；沒有就丟 Unclear */
+    async findAuth(o: Row): Promise<string> {
+      const { RtnMsg, RtnValue: v } = await sealed(`${hosts(c).more}/1.0.0/CreditDetail/QueryTrade`, c.shop, { MerchantTradeNo: o.trade_no });
+      const auth = authNo(v?.TradeID);
+      if (RtnMsg || !auth || Number(v.Amount) !== o.amount) throw new Unclear('auth_missing');
+      return auth;
+    },
+    /** 手機條碼在不在；問不到是 null */
+    async barcode(code: string): Promise<boolean | null> {
       try {
-        const o = JSON.parse(text) as Row, open = createDecipheriv('aes-128-cbc', key, iv);
-        if (Number(o.TransCode) !== 1 || String(o.MerchantID) !== merchant) throw new Error();
-        const r = JSON.parse(decodeURIComponent(Buffer.concat([open.update(Buffer.from(o.Data, 'base64')), open.final()]).toString('utf8').replace(/\+/g, '%20'))) as Row;
-        if (!/^\d+$/.test(String(r.RtnCode))) throw new Error();
-        return r;
-      } catch { throw new Unclear('invoice_unreadable'); }
+        const r = await bill('/B2CInvoice/CheckBarcode', { BarCode: code });
+        return Number(r.RtnCode) !== 1 ? null : r.IsExist === 'Y' ? true : r.IsExist === 'N' ? false : null;
+      } catch (e) {
+        if (e instanceof Unclear) return null;
+        throw e;
+      }
     },
   };
 }
