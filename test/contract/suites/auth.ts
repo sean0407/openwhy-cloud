@@ -1,8 +1,9 @@
 // 約定「HTTP」表的 /v1/auth/*，不變的規則 4，內部模組 Auth，audit 的登入類動作
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { AUTH_STATE_MS } from '../../../src/contract.ts';
-import { clock, isError, within, type AuthHarness, type MakeAuth } from '../harness.ts';
+import { randomUUID } from 'node:crypto';
+import { AUTH_STATE_MS, REFRESH_MS } from '../../../src/contract.ts';
+import { clock, isError, rejectsWith, within, type AuthHarness, type MakeAuth } from '../harness.ts';
 import { BASE, getCode, newUser, pkce, post, signIn, startUrl, tokens } from '../signin.ts';
 
 export function authContract(make: MakeAuth) {
@@ -21,7 +22,7 @@ export function authContract(make: MakeAuth) {
   run('HTTP start：302 到 Google，回呼只到 http://127.0.0.1:<port>/?code&state', async (h) => {
     for (const port of ['1024', '65535']) {
       const { challenge } = pkce();
-      const res = await h.handle(new Request(startUrl({ challenge, port, state: 's-1' }), { redirect: 'manual' }));
+      const res = await h.handle(new Request(startUrl({ challenge, port, state: 'app-state-0123456789' }), { redirect: 'manual' }));
       assert.equal(res.status, 302);
       const to = new URL(res.headers.get('location')!);
       assert.equal(to.protocol, 'https:');
@@ -33,13 +34,13 @@ export function authContract(make: MakeAuth) {
       assert.equal(back.username + back.password + back.hash, '');
       assert.equal(back.pathname, '/');
       assert.deepEqual([...back.searchParams.keys()].sort(), ['code', 'state']);
-      assert.equal(back.searchParams.get('state'), 's-1');
+      assert.equal(back.searchParams.get('state'), 'app-state-0123456789');
     }
   });
 
   run('HTTP start：port 超出 1024–65535、夾帶主機、缺參數都回 400', async (h) => {
     const { challenge } = pkce();
-    const ok = { challenge, port: '50000', state: 's' };
+    const ok = { challenge, port: '50000', state: 'app-state-0123456789' };
     const bad: Record<string, string>[] = [
       ...['0', '80', '1023', '65536', '-1', '5000.5', 'abc', '', '4000@evil.example', '4000.evil.example', '4000/x', '4000#'].map((port) => ({ ...ok, port })),
       { port: ok.port, state: ok.state }, { challenge, state: ok.state }, { challenge, port: ok.port },
@@ -49,7 +50,7 @@ export function authContract(make: MakeAuth) {
 
   run('HTTP start：呼叫端不能指定別的回呼位址', async (h) => {
     const { challenge } = pkce();
-    const res = await h.handle(new Request(startUrl({ challenge, port: '50000', state: 's', redirect_uri: 'https://evil.example/', host: 'evil.example' }), { redirect: 'manual' }));
+    const res = await h.handle(new Request(startUrl({ challenge, port: '50000', state: 'app-state-0123456789', redirect_uri: 'https://evil.example/', host: 'evil.example' }), { redirect: 'manual' }));
     if (res.status === 400) return;
     assert.equal(res.status, 302);
     assert.ok(!res.headers.get('location')!.includes('evil.example'));
@@ -92,7 +93,7 @@ export function authContract(make: MakeAuth) {
     await isError(await exchange(h, a.code, a.verifier), 'bad_request');
   });
 
-  const begin = async (h: AuthHarness, state = 'client-state', port = '50123') => {
+  const begin = async (h: AuthHarness, state = 'app-state-0123456789', port = '50123') => {
     const { verifier, challenge } = pkce();
     const res = await h.handle(new Request(startUrl({ challenge, port, state }), { redirect: 'manual' }));
     assert.equal(res.status, 302);
@@ -112,7 +113,7 @@ export function authContract(make: MakeAuth) {
     const back = new URL(res.headers.get('location')!);
     assert.equal(back.origin, 'http://127.0.0.1:50123');
     assert.deepEqual([...back.searchParams.keys()].sort(), ['code', 'state']);
-    assert.equal(back.searchParams.get('state'), 'client-state');
+    assert.equal(back.searchParams.get('state'), 'app-state-0123456789');
     const t = await tokens(await exchange(h, back.searchParams.get('code')!, s.verifier));
     assert.equal((await who(h, t.access))?.email, user.email);
   });
@@ -120,7 +121,7 @@ export function authContract(make: MakeAuth) {
   run('HTTP callback：state 不對、沒帶、缺 code 回 400 不轉址', async (h) => {
     const s = await begin(h), code = await h.googleCode(newUser());
     await refused(await callback(h, { code, state: 'made-up-state' }));
-    await refused(await callback(h, { code, state: 'client-state' }));
+    await refused(await callback(h, { code, state: 'app-state-0123456789' }));
     await refused(await callback(h, { code }));
     await refused(await callback(h, { state: s.google }));
   });
@@ -260,6 +261,67 @@ export function authContract(make: MakeAuth) {
     assert.deepEqual(await deletions(), [{ account: null, action: 'delete' }]);
     assert.deepEqual(await mine(), []);
     assert.ok(!JSON.stringify(await h.audit()).includes(user.email));
+  });
+
+  run('reload：資料庫改成停用後，reload 之前還認得，reload 之後所有裝置都失效', async (h) => {
+    const user = newUser(), one = await login(h, user), two = await login(h, user), bystander = await login(h);
+    const me = (await who(h, one.access))!;
+    await h.dbDisable(me.id);
+    assert.ok(await who(h, one.access), '只改資料庫不會動到記憶體');
+    await h.auth.reload(me.id);
+    assert.equal(await who(h, one.access), null);
+    assert.equal(await who(h, two.access), null);
+    await isError(await refresh(h, one.refresh), 'signed_out');
+    assert.ok(await who(h, bystander.access));
+  });
+
+  run('reload：資料庫作廢登入後，reload 之後裝置登出；帳號還能重新登入', async (h) => {
+    const user = newUser(), one = await login(h, user);
+    const me = (await who(h, one.access))!;
+    await h.dbSignOut(me.id);
+    assert.ok(await who(h, one.access), '只改資料庫不會動到記憶體');
+    await h.auth.reload(me.id);
+    assert.equal(await who(h, one.access), null);
+    await isError(await refresh(h, one.refresh), 'signed_out');
+    assert.equal((await who(h, (await login(h, user)).access))?.id, me.id);
+  });
+
+  run('reload：什麼都沒改時不影響登入、不寫紀錄，可重複呼叫；沒有這個帳號也不出錯', async (h) => {
+    const t = await login(h), me = (await who(h, t.access))!;
+    const before = await h.audit();
+    await h.auth.reload(me.id);
+    await h.auth.reload(me.id);
+    await h.auth.reload(randomUUID());
+    assert.equal((await who(h, t.access))?.id, me.id);
+    assert.deepEqual(await h.audit(), before);
+    await tokens(await refresh(h, t.refresh));
+  });
+
+  run('reload：資料庫連不上回 unavailable（管理指令要重試）', async (h) => {
+    const t = await login(h), me = (await who(h, t.access))!;
+    h.db.mode('error');
+    await rejectsWith(h.auth.reload(me.id), 'unavailable');
+  });
+
+  run('refresh 從發出起 90 天沒用就失效；每次換新重新起算', async (h, time) => {
+    let t = await login(h);
+    const idle = await login(h);
+    for (let i = 0; i < 2; i++) {
+      time.advance(REFRESH_MS - 60_000);
+      t = await tokens(await refresh(h, t.refresh));
+    }
+    await isError(await refresh(h, idle.refresh), 'signed_out');
+    time.advance(REFRESH_MS + 60_000);
+    await isError(await refresh(h, t.refresh), 'signed_out');
+  });
+
+  run('HTTP start：state 只收 16 到 128 個英數字、-、_', async (h) => {
+    const { challenge } = pkce();
+    const at = (state: string) => h.handle(new Request(startUrl({ challenge, port: '50000', state }), { redirect: 'manual' }));
+    for (const ok of ['a'.repeat(16), 'Z9_-'.repeat(32)]) assert.equal((await at(ok)).status, 302, ok);
+    for (const bad of ['', 'a'.repeat(15), 'a'.repeat(129), ...['.', ' ', '%', '/', '=', '+', '&', '\n', '中'].map((c) => 'a'.repeat(16) + c)]) {
+      await isError(await at(bad), 'bad_request');
+    }
   });
 
   run('identify 只查記憶體：不查資料庫，資料庫壞掉或卡住也認得、登出照樣認不得', async (h) => {

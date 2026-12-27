@@ -19,8 +19,8 @@ export function quotaContract(make: MakeQuota) {
   const use = async (h: QuotaHarness, a: Account, kind: Kind, n: number) => {
     for (let i = 0; i < n; i++) await h.quota.end(a, (await open(h, a, kind)).grant.interview);
   };
-  /** 放行一題，回傳它的編號（還沒 settle） */
-  const ask = async (h: QuotaHarness, g: Grant) => { const call = randomUUID(); await h.quota.allow(g, call); return call; };
+  /** 放行一題，回傳它的編號（還沒 settle）。預扣預設 1 micro，不干擾其他規則 */
+  const ask = async (h: QuotaHarness, g: Grant, reserve = 1) => { const call = randomUUID(); await h.quota.allow(g, call, reserve); return call; };
   const askMany = async (h: QuotaHarness, g: Grant, n: number) => { for (let i = 0; i < n; i++) await ask(h, g); };
   /** 問一題、花 micros */
   const charge = async (h: QuotaHarness, g: Grant, micros: number) => h.quota.settle(g, await ask(h, g), usage(micros));
@@ -387,7 +387,7 @@ export function quotaContract(make: MakeQuota) {
     const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
     for (let i = 0; i < 29; i++) await charge(h, g, 1);
     const running = await ask(h, g), refused = randomUUID();
-    await rejectsWith(h.quota.allow(g, refused), 'too_fast');
+    await rejectsWith(h.quota.allow(g, refused, 1), 'too_fast');
     await h.quota.settle(g, refused, usage(1));
     await h.quota.settle(g, refused, usage(1));
     await h.quota.end(a, g.interview);
@@ -567,6 +567,69 @@ export function quotaContract(make: MakeQuota) {
     time.set(Date.parse('2027-01-05T16:00:01Z'));
     await ask(h, (await open(h, c)).grant);
   }, { perAccountMicros: 1000, globalMicros: 1500 });
+
+  run('預扣：同一帳號同時很多題也不超過個人上限；settle 後換成實際金額', async (h) => {
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    const all = await Promise.allSettled(Array.from({ length: 10 }, () => ask(h, g, 300)));
+    const passed = all.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
+    assert.equal(passed.length, 3);
+    for (const r of all) if (r.status === 'rejected') assert.equal((r.reason as ApiError).code, 'spend_limit', String(r.reason));
+    await h.quota.settle(g, passed[0]!, usage(50)); // 已記 50，在途 600
+    await ask(h, g, 300); // 950
+    await rejectsWith(ask(h, g, 100), 'spend_limit');
+    await h.quota.settle(g, passed[1]!, null); // 預扣整個放掉
+    await ask(h, g, 300);
+  }, { perAccountMicros: 1000 });
+
+  run('預扣：這一題的預扣超過剩下的額度就拒絕，剛好用完可以', async (h) => {
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    await rejectsWith(ask(h, g, 1001), 'spend_limit');
+    await ask(h, g, 1000);
+  }, { perAccountMicros: 1000 });
+
+  run('預扣：很多帳號同時問也不超過全站上限', async (h) => {
+    const grants: Grant[] = [];
+    for (let i = 0; i < 10; i++) grants.push((await open(h, await h.account({ credits: 1 }))).grant);
+    const all = await Promise.allSettled(grants.map((g) => ask(h, g, 300)));
+    assert.equal(all.filter((r) => r.status === 'fulfilled').length, 3);
+    for (const r of all) if (r.status === 'rejected') assert.equal((r.reason as ApiError).code, 'spend_limit', String(r.reason));
+  }, { globalMicros: 1000 });
+
+  run('預扣：10 分鐘沒 settle 就連預扣一起放掉（個人與全站）', async (h, time) => {
+    const a = await h.account({ credits: 1 }), b = await h.account({ credits: 1 });
+    const ga = (await open(h, a)).grant, gb = (await open(h, b)).grant;
+    await ask(h, ga, 900);
+    await rejectsWith(ask(h, ga, 200), 'spend_limit'); // 個人
+    await rejectsWith(ask(h, gb, 700), 'spend_limit'); // 全站
+    time.advance(CALL_MS - 1000);
+    await rejectsWith(ask(h, ga, 200), 'spend_limit');
+    time.advance(2000);
+    await ask(h, ga, 900);
+    time.advance(CALL_MS + 1000);
+    await ask(h, gb, 900);
+  }, { perAccountMicros: 1000, globalMicros: 1500 });
+
+  run('全站那個物件連不上：allow 回 503、不放行；恢復後照常，被拒的那題不占額度', async (h) => {
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    h.siteDown(true);
+    const call = randomUUID();
+    await rejectsWith(h.quota.allow(g, call, 900), 'unavailable');
+    await h.quota.settle(g, call, null);
+    h.siteDown(false);
+    await ask(h, g, 900);
+  }, { perAccountMicros: 1000 });
+
+  run('全站那個物件重新啟動後，從資料庫重算（含已刪除帳號的費用）', async (h) => {
+    const a = await h.account({ credits: 1 }), b = await h.account({ credits: 1 }), c = await h.account({ credits: 1 });
+    await charge(h, (await open(h, a)).grant, 400);
+    await charge(h, (await open(h, b)).grant, 500);
+    await h.flush();
+    await h.remove(a.id);
+    await h.siteRestart();
+    const g = (await open(h, c)).grant;
+    await rejectsWith(ask(h, g, 200), 'spend_limit');
+    await ask(h, g, 100);
+  }, { globalMicros: 1000 });
 
   run('費用上限以台灣日期計：台北 00:00 歸零，UTC 00:00 不歸零', async (h, time) => {
     time.set(Date.parse('2027-01-05T15:59:00Z'));

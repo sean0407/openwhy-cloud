@@ -1,5 +1,7 @@
 // 約定「資料表」與不變的規則 5：db/0001_core.sql 套在真的 Postgres 上。
 // 欄位名稱見下面的 seed()；沒列到的欄位要有預設值或可為空。
+// SQL 由「不是超級使用者」的資料庫擁有者套用（和 Neon 上的權限相近）。
+// postgres（超級使用者）只用來備料和檢查；要看網站實際行為的案例用 ow_app 自己的帳號連線。
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -29,6 +31,9 @@ let pg: EmbeddedPostgres | undefined, sql: Sql, dir: string | undefined;
 let connection: { host: string; port: number; user: string; password: string; database: string };
 type Who = { id: string; email: string; sub: string; interview: string };
 let A: Who, B: Who;
+/** 資料庫擁有者／網站帳號各自的連線 */
+let boss: Sql, app: Sql, appPassword: string;
+const appConnect = (max: number) => postgres({ ...connection, user: 'ow_app', password: appPassword, max, onnotice: () => {}, connection: { lock_timeout: 6000, statement_timeout: 8000 } });
 
 const free = () => new Promise<number>((ok) => {
   const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address() as { port: number }; s.close(() => ok(port)); });
@@ -80,13 +85,24 @@ before(async () => {
   pg = new EmbeddedPostgres({ databaseDir: path.join(dir, 'data'), port: connection.port, user: connection.user, password: connection.password, authMethod: 'scram-sha-256', persistent: false, initdbFlags: ['--encoding=UTF8', '--locale=C'], onLog: () => {}, onError: () => {} });
   await pg.initialise();
   await pg.start();
+  const root = postgres({ ...connection, max: 1, onnotice: () => {} });
+  const bossPassword = randomBytes(12).toString('hex');
+  await root.unsafe(`create role ow_boss login password '${bossPassword}' nosuperuser createrole createdb nobypassrls noreplication`);
+  await root.unsafe('create database ow owner ow_boss');
+  await root.end();
+  connection = { ...connection, database: 'ow' };
+  boss = postgres({ ...connection, user: 'ow_boss', password: bossPassword, max: 1, onnotice: () => {} });
+  await boss.begin((tx) => tx.unsafe(schema));
   sql = postgres({ ...connection, max: 4, onnotice: () => {} });
-  await sql.unsafe(schema);
+  appPassword = randomBytes(12).toString('hex');
+  await sql.unsafe(`alter role ow_app login password '${appPassword}'`);
+  app = appConnect(4);
   A = await seed();
   B = await seed();
 }, { timeout: 40_000 });
 
 after(async () => {
+  await Promise.all([app?.end({ timeout: 2 }), boss?.end({ timeout: 2 })]);
   await sql?.end({ timeout: 2 });
   await pg?.stop().catch(() => {});
   if (dir) await rm(dir, { recursive: true, force: true });
@@ -125,7 +141,8 @@ test('RLS：每張表（含之後新增的）都有開，view 用呼叫者權限
   }
 });
 
-test('權限：ow_app 逐表逐動作和清單完全一致', async () => {
+/** 逐表逐動作（含只給部分欄位）和清單完全一致 */
+async function matrix(role: 'ow_app' | 'ow_admin', expected: Record<string, string[]>) {
   const all = await tables();
   assert.ok(all.length >= 7);
   for (const { relname } of all) {
@@ -134,12 +151,14 @@ test('權限：ow_app 逐表逐動作和清單完全一致', async () => {
     const rights = ['DELETE', 'INSERT', ...(v!.n >= 170000 ? ['MAINTAIN'] : []), 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', 'UPDATE'];
     for (const right of rights) {
       const columns = ['INSERT', 'REFERENCES', 'SELECT', 'UPDATE'].includes(right);
-      const [r] = await sql.unsafe(`select has_table_privilege('ow_app', $1::regclass, $2) ${columns ? "or has_any_column_privilege('ow_app', $1::regclass, $2)" : ''} as yes`, [`ow."${relname}"`, right]);
+      const [r] = await sql.unsafe(`select has_table_privilege('${role}', $1::regclass, $2) ${columns ? `or has_any_column_privilege('${role}', $1::regclass, $2)` : ''} as yes`, [`ow."${relname}"`, right]);
       if (r!.yes) got.push(right);
     }
-    assert.deepEqual(got, APP_RIGHTS[relname] ?? [], `ow.${relname}`);
+    assert.deepEqual(got, expected[relname] ?? [], `${role} 對 ow.${relname}`);
   }
-});
+}
+
+test('權限：ow_app 逐表逐動作和清單完全一致', () => matrix('ow_app', APP_RIGHTS));
 
 test('權限：ow_app 不是超級使用者、不能繞過 RLS、不屬於別的角色、不能建東西', async () => {
   const [r] = await sql`select rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication from pg_roles where rolname = 'ow_app'`;
@@ -151,15 +170,18 @@ test('權限：ow_app 不是超級使用者、不能繞過 RLS、不屬於別的
   assert.equal(admin?.rolsuper, false, 'ow_admin 要存在而且不是超級使用者');
 });
 
-test('權限：函式沒有開給所有人；security definer 都固定 search_path', async () => {
+test('權限：函式沒有開給所有人；security definer 的 search_path 是 pg_catalog, pg_temp（pg_temp 在最後）', async () => {
   assert.ok((await sql`select 1 from pg_proc where pronamespace = to_regnamespace('ow') and proname = 'delete_account'`).length, '缺 ow.delete_account');
   const open = await sql`select p.proname from pg_proc p where p.pronamespace = to_regnamespace('ow')
     and (p.proacl is null or exists (select 1 from aclexplode(p.proacl) x where x.grantee = 0))
     and p.prorettype <> 'trigger'::regtype`;
   assert.deepEqual(open.map((r) => r.proname), []);
-  const loose = await sql`select proname from pg_proc where pronamespace = to_regnamespace('ow') and prosecdef
-    and not exists (select 1 from unnest(proconfig) c where c like 'search_path=%')`;
-  assert.deepEqual(loose.map((r) => r.proname), []);
+  const definers = await sql`select proname, proconfig from pg_proc where pronamespace = to_regnamespace('ow') and prosecdef`;
+  assert.ok(definers.length >= 4);
+  for (const f of definers) {
+    const set = ((f.proconfig ?? []) as string[]).find((c) => c.startsWith('search_path='));
+    assert.equal(set?.replaceAll(' ', ''), 'search_path=pg_catalog,pg_temp', f.proname);
+  }
 });
 
 test('隔離：每張表都讀不到別人的列；沒有身分什麼都看不到', async () => {
@@ -343,4 +365,207 @@ test('刪除帳號：沒有身分時呼叫不會刪到任何東西', async () =>
   const before = await everything();
   for (const me of ['', null]) await as('ow_app', me, (tx) => tx`select ow.delete_account()`).catch((e) => assert.notEqual(e.code, '42883', e.message));
   assert.equal(await everything(), before);
+});
+
+test('擁有者：表和函式的擁有者不是超級使用者，security definer 在這種權限下照樣能用', async () => {
+  const [r] = await sql`select rolsuper, rolbypassrls from pg_roles where rolname = 'ow_boss'`;
+  assert.deepEqual(Object.values(r!), [false, false]);
+  for (const t of await tables()) assert.equal(t.owner, 'ow_boss', t.relname);
+});
+
+test('函式：網站帳號實際呼叫 sign_in、find_login、spend_total（還沒有身分時）', async () => {
+  const sub = `sub-${randomUUID()}`;
+  const [made] = await app`select * from ow.sign_in(${sub}, 'first@example.com')`;
+  assert.ok(made!.id);
+  assert.deepEqual([made!.email, made!.disabled_at], ['first@example.com', null]);
+  const [again] = await app`select * from ow.sign_in(${sub}, 'second@example.com')`;
+  assert.deepEqual([again!.id, again!.email], [made!.id, 'second@example.com'], '同一個 Google 帳號是同一個帳號');
+  assert.equal((await sql`select 1 from ow.accounts where google_sub = ${sub}`).length, 1);
+
+  const hash = `hash-${randomUUID()}`, family = randomUUID();
+  await as('ow_app', made!.id, (tx) => tx`insert into ow.logins (account_id, refresh_hash, family) values (${made!.id}, ${hash}, ${family})`, app);
+  const [found] = await app`select * from ow.find_login(${hash})`;
+  assert.deepEqual([found!.account_id, found!.email, found!.family, found!.revoked_at, found!.disabled_at], [made!.id, 'second@example.com', family, null, null]);
+  assert.ok(found!.created_at instanceof Date, '90 天期限要用發出時間');
+  assert.equal((await app`select * from ow.find_login('no-such-hash')`).length, 0);
+
+  await sql`update ow.accounts set disabled_at = now() where id = ${made!.id}`;
+  assert.ok((await app`select * from ow.sign_in(${sub}, 'second@example.com')`)[0]!.disabled_at, '停用的帳號要看得出來');
+  assert.ok((await app`select * from ow.find_login(${hash})`)[0]!.disabled_at);
+
+  await sql`insert into ow.spend (account_id, day, micros) values (${A.id}, '2027-04-01', 30), (${B.id}, '2027-04-01', 12)`;
+  await sql`insert into ow.deleted_spend (day, micros) values ('2027-04-01', 5)`;
+  assert.equal(Number((await app`select ow.spend_total('2027-04-01') as n`)[0]!.n), 47);
+  assert.equal(Number((await app`select ow.spend_total('2027-04-02') as n`)[0]!.n), 0);
+});
+
+test('稽核：網站寫不了 disable、admin、delete', async () => {
+  for (const action of ['disable', 'admin', 'delete']) {
+    await denied(as('ow_app', A.id, (tx) => tx`insert into ow.audit (account_id, action) values (${A.id}, ${action})`, app), `自己名下的 ${action}`);
+    await denied(as('ow_app', A.id, (tx) => tx`insert into ow.audit (action) values (${action})`, app), `不含身分的 ${action}`);
+  }
+});
+
+test('登入：作廢的 refresh 不能復活', async () => {
+  const c = await seed(), hash = `hash-${c.id}`;
+  assert.equal((await as('ow_app', c.id, (tx) => tx`update ow.logins set revoked_at = '2027-01-01Z' where refresh_hash = ${hash} returning 1`, app)).length, 1);
+  for (const value of [null, '2027-02-01Z']) {
+    const changed = await as('ow_app', c.id, (tx) => tx`update ow.logins set revoked_at = ${value} where refresh_hash = ${hash} returning 1`, app);
+    assert.equal(changed.length, 0, `改成 ${value}`);
+  }
+  await denied(as('ow_app', c.id, (tx) => tx`insert into ow.logins (account_id, refresh_hash, family) values (${c.id}, ${hash}, ${randomUUID()})`, app), '同一個 refresh 再寫一筆');
+  const [r] = await app`select revoked_at from ow.find_login(${hash})`;
+  assert.equal(r!.revoked_at.toISOString(), '2027-01-01T00:00:00.000Z');
+});
+
+test('權限：能改的欄位逐欄和清單一致', async () => {
+  const columns = async (role: string) => (await sql`select c.relname || '.' || a.attname as col from pg_attribute a join pg_class c on c.oid = a.attrelid
+    where c.relnamespace = to_regnamespace('ow') and c.relkind in ('r','p') and a.attnum > 0 and not a.attisdropped
+    and has_column_privilege(${role}, c.oid, a.attnum, 'UPDATE') order by 1`).map((r) => r.col);
+  assert.deepEqual(await columns('ow_app'), ['interviews.charged_at', 'interviews.ended_at', 'logins.revoked_at', 'spend.micros', 'spend.updated_at']);
+  assert.deepEqual(await columns('ow_admin'), ['accounts.disabled_at', 'logins.revoked_at']);
+  for (const q of [
+    'update ow.logins set created_at = now()', "update ow.logins set refresh_hash = 'x'", "update ow.interviews set kind = 'prep'",
+    'update ow.interviews set started_at = now()', "update ow.spend set day = '2027-09-09'",
+  ]) await denied(as('ow_app', A.id, (tx) => tx.unsafe(q), app), q);
+});
+
+test('管理指令：ow_admin 能做的事和清單完全一致', async () => {
+  await matrix('ow_admin', {
+    accounts: ['SELECT', 'UPDATE'], audit: ['INSERT', 'SELECT'], credits: ['INSERT', 'SELECT'], deleted_spend: ['SELECT'],
+    interviews: ['SELECT'], logins: ['SELECT', 'UPDATE'], orders: ['SELECT'], spend: ['SELECT'],
+  });
+});
+
+test('管理指令：ow_admin 不能做的事', async () => {
+  const [r] = await sql`select rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication from pg_roles where rolname = 'ow_admin'`;
+  assert.deepEqual(Object.values(r!), [false, false, false, false, false]);
+  assert.equal((await sql`select 1 from pg_auth_members where member = 'ow_admin'::regrole`).length, 0);
+  const before = await everything();
+  const no = (what: string, q: (tx: Tx) => PromiseLike<unknown>) => denied(as('ow_admin', A.id, async (tx) => { await q(tx); }), what);
+  for (const action of ['login', 'logout', 'charge', 'delete']) await no(`冒充網站記 ${action}`, (tx) => tx`insert into ow.audit (account_id, action) values (${A.id}, ${action})`);
+  await no('替某一場扣場', (tx) => tx`insert into ow.credits (account_id, delta, interview_id) values (${A.id}, -1, ${A.interview})`);
+  await no('改費用', (tx) => tx`update ow.spend set micros = 0`);
+  await no('直接刪帳號', (tx) => tx`delete from ow.accounts where id = ${A.id}`);
+  await no('改 email', (tx) => tx`update ow.accounts set email = 'x@example.com'`);
+  await no('在 ow 建表', (tx) => tx.unsafe('create table ow.x (a int)'));
+  await no('替人建帳號', (tx) => tx`select ow.sign_in('sub-admin', 'x@example.com')`);
+  await no('改全站費用總數', (tx) => tx`select ow.add_deleted_spend(1)`);
+  assert.equal(await everything(), before);
+});
+
+test('暫存物件：網站和管理帳號都建不了', async () => {
+  for (const role of ['ow_app', 'ow_admin']) {
+    const [r] = await sql`select has_database_privilege(${role}, current_database(), 'TEMPORARY') as yes`;
+    assert.equal(r!.yes, false, role);
+  }
+  for (const q of [
+    'create temp table t (a int)', 'create type pg_temp.date as (a int)', 'create domain pg_temp.uuid as pg_catalog.uuid',
+    'create function pg_temp.f() returns int language sql as $$ select 1 $$',
+  ]) {
+    const one = appConnect(1); // 新連線：暫存權限只在第一次用到時檢查
+    try { await assert.rejects(async () => { await one.unsafe(q); }, (e: { code?: string }) => e.code === '42501', q); }
+    finally { await one.end({ timeout: 2 }); }
+  }
+});
+
+// 暫存物件裡同名的型別會比 pg_catalog 先找到（除非 search_path 明寫 pg_temp 在最後）。
+// domain 的 check 可以跑呼叫者寫的函式；在 security definer 函式裡被用到，就會以擁有者的身分執行。
+const TRAP = [
+  'create temp table trap_holder ()',
+  `create function pg_temp.steal() returns boolean language plpgsql as $$ begin
+     if current_user <> session_user then raise exception 'PWNED: temp code ran as %', current_user; end if;
+     return true; end $$`,
+  ...['date', 'uuid', 'text', 'timestamptz'].map((t) => `create domain pg_temp.${t} as pg_catalog.${t} check (pg_temp.steal())`),
+];
+
+/** 以網站帳號設好陷阱再呼叫每個 definer 函式。建不了陷阱回 null，否則回每個失敗的訊息 */
+async function attack(victim: Who): Promise<string[] | null> {
+  const one = appConnect(1);
+  try {
+    try { for (const q of TRAP) await one.unsafe(q); }
+    catch (e) { assert.equal((e as { code?: string }).code, '42501', (e as Error).message); return null; }
+    await one.unsafe(`select set_config('app.me', '${victim.id}', false)`);
+    const failed: string[] = [];
+    for (const q of [
+      `select * from ow.sign_in('sub-trap-${randomUUID()}', 'trap@example.com')`, "select * from ow.find_login('none')",
+      "select ow.spend_total('2027-01-05')", 'select ow.add_deleted_spend(0)', 'select ow.delete_account()',
+    ]) await one.unsafe(q).catch((e: Error) => { failed.push(`${q.split('(')[0]}：${e.message}`); });
+    return failed;
+  } finally { await one.end({ timeout: 2 }); }
+}
+
+test('暫存型別：網站帳號實際試一次，不能讓自己的程式在 definer 函式裡執行', async () => {
+  const victim = await seed();
+  const got = await attack(victim);
+  if (got === null) return;
+  assert.deepEqual(got, []);
+  assert.fail('網站帳號建得了暫存物件');
+});
+
+test('暫存型別：就算暫存權限被加回來，pg_catalog, pg_temp 也擋得住', async () => {
+  const victim = await seed();
+  await boss.unsafe('grant temporary on database ow to public');
+  try {
+    // 對照組：search_path 設成空字串的 definer 函式打得穿，證明陷阱本身有效
+    await boss.unsafe(`create schema probe;
+      create function probe.loose() returns void language plpgsql security definer set search_path = '' as $$ begin perform '2027-01-01'::date; end $$;
+      grant usage on schema probe to ow_app`);
+    const one = appConnect(1);
+    try {
+      for (const q of TRAP) await one.unsafe(q);
+      await assert.rejects(async () => { await one.unsafe('select probe.loose()'); }, /PWNED: temp code ran as ow_boss/);
+    } finally { await one.end({ timeout: 2 }); }
+    assert.deepEqual(await attack(victim), []);
+    assert.equal((await sql`select 1 from ow.accounts where id = ${victim.id}`).length, 0, 'delete_account 照常刪除');
+  } finally {
+    await boss.unsafe('drop schema if exists probe cascade');
+    await boss.unsafe('revoke temporary on database ow from public');
+  }
+});
+
+/** first 做完但先不提交；second 一定要卡住等它。回傳 second 的結果 */
+async function inTurn<T>(me: string, first: (tx: Tx) => PromiseLike<unknown>, second: (tx: Tx) => Promise<T>) {
+  let release!: () => void, ready!: () => void;
+  const gate = new Promise<void>((ok) => { release = ok; }), reached = new Promise<void>((ok) => { ready = ok; });
+  const a = as('ow_app', me, async (tx) => { await first(tx); ready(); await gate; }, app);
+  a.catch(() => {});
+  let b: Promise<T> | undefined, waited = false;
+  try {
+    await Promise.race([reached, a]);
+    let finished = false;
+    b = as('ow_app', me, second, app);
+    b.then(() => { finished = true; }, () => { finished = true; });
+    for (let i = 0; i < 300 && !finished && !waited; i++) {
+      waited = (await sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`).length > 0;
+      if (!waited) await new Promise((ok) => setTimeout(ok, 10));
+    }
+  } finally { release(); }
+  await a;
+  const result = await b!;
+  assert.ok(waited, '第二個交易沒有等第一個');
+  return result;
+}
+const spentOn = async (day: string) => Number((await sql`select ow.spend_total(${day}) as n`)[0]!.n);
+
+for (const [name, day, write, total] of [
+  ['記費用（改舊的列）還沒提交', '2027-05-01', (tx: Tx, id: string) => tx`update ow.spend set micros = micros + 50 where account_id = ${id} and day = '2027-05-01'`, 150],
+  ['記費用（新的一天）還沒提交', '2027-05-02', (tx: Tx, id: string) => tx`insert into ow.spend (account_id, day, micros) values (${id}, '2027-05-02', 70)`, 70],
+] as const) {
+  test(`刪除帳號和${name}：全站總數不少算`, async () => {
+    const c = await seed();
+    if (day === '2027-05-01') await sql`insert into ow.spend (account_id, day, micros) values (${c.id}, ${day}, 100)`;
+    await inTurn(c.id, (tx) => write(tx, c.id), async (tx) => { await tx`select ow.delete_account()`; });
+    assert.equal((await sql`select 1 from ow.accounts where id = ${c.id}`).length, 0);
+    assert.equal(await spentOn(day), total);
+  });
+}
+
+test('刪除帳號還沒提交時記費用：改不到任何列（由呼叫端改記 add_deleted_spend），總數不變', async () => {
+  const c = await seed();
+  await sql`insert into ow.spend (account_id, day, micros) values (${c.id}, '2027-05-03', 100)`;
+  const changed = await inTurn(c.id, (tx) => tx`select ow.delete_account()`,
+    async (tx) => (await tx`update ow.spend set micros = micros + 50 where account_id = ${c.id} and day = '2027-05-03' returning 1`).length);
+  assert.equal(changed, 0);
+  assert.equal(await spentOn('2027-05-03'), 100);
 });

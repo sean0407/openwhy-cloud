@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { INTERVIEW_MS, MAX_TOKENS, MODELS } from '../../../src/contract.ts';
+import { INTERVIEW_MS, MAX_TEXT_BYTES, MAX_TOKENS, MODELS } from '../../../src/contract.ts';
 import { clock, isError, until, within, type AiFetch, type AppHarness, type AppOptions, type MakeApp } from '../harness.ts';
 import { BASE, getCode, newUser, post, signIn } from '../signin.ts';
 import { captureLogs, done, reading, start, textDelta } from '../sse.ts';
@@ -11,6 +11,9 @@ const KEY = 'test-key-not-real-9876543210';
 const QUESTION = 'QUESTION-NEVER-STORED';
 const ANSWER = 'ANSWER-NEVER-STORED';
 const SSE = start + textDelta(ANSWER) + done;
+const ADMIN = 'test-admin-key-not-real-1234567890';
+// 一題：預扣約 1,400 micros，上面的回答實際記 5,517。上限 5,000 放得下第一題，記帳後放不下第二題
+const ONE_QUESTION = 5_000;
 const message = (over: Record<string, unknown> = {}) => ({ model: MODELS[0], max_tokens: 128, stream: true, messages: [{ role: 'user', content: QUESTION }], ...over });
 
 type Ctx = { h: AppHarness; time: ReturnType<typeof clock>; sent: () => string[]; ai(next: AiFetch): void };
@@ -22,13 +25,13 @@ export function appContract(make: MakeApp) {
       let answer: AiFetch = async () => new Response(SSE, { headers: { 'content-type': 'text/event-stream' } });
       try {
         const h = await make({
-          now: time.now, apiKey: KEY, perAccountMicros: 1_000_000_000, globalMicros: 10_000_000_000,
+          now: time.now, apiKey: KEY, adminKey: ADMIN, perAccountMicros: 1_000_000_000, globalMicros: 10_000_000_000,
           fetch: async (r) => { sent.push(await r.clone().text()); return answer(r); }, ...o,
         });
         try { await fn({ h, time, sent: () => sent, ai: (next) => { answer = next; } }); }
         finally { h.db.mode('ok'); await h.flush(); await h.close?.(); }
       } finally { logs.restore(); }
-      for (const secret of [KEY, QUESTION, ANSWER]) assert.ok(!logs.text().includes(secret), `紀錄裡出現 ${secret}`);
+      for (const secret of [KEY, ADMIN, QUESTION, ANSWER]) assert.ok(!logs.text().includes(secret), `紀錄裡出現 ${secret}`);
     });
 
   const call = (h: AppHarness, method: string, path: string, access?: string, body?: unknown) => h.fetch(new Request(BASE + path, {
@@ -181,7 +184,7 @@ export function appContract(make: MakeApp) {
     await h.flush();
     assert.equal((await call(h, 'DELETE', '/v1/me', u.access, { confirm: u.email })).status, 204);
     await isError(await say(h, other.u.access, other.id), 'spend_limit');
-  }, { globalMicros: 1 });
+  }, { globalMicros: ONE_QUESTION });
 
   run('刪除帳號後才結束的回答，費用仍算進全站', async ({ h, ai }) => {
     const { u, id } = await opened(h), other = await opened(h);
@@ -201,7 +204,7 @@ export function appContract(make: MakeApp) {
     await h.flush();
     ai(async () => new Response(SSE, { headers: { 'content-type': 'text/event-stream' } }));
     await isError(await say(h, other.u.access, other.id), 'spend_limit');
-  }, { globalMicros: 1 });
+  }, { globalMicros: ONE_QUESTION });
 
   run('audit：管理加場次、登入、扣場、登出、刪除都有紀錄，內容不含題目', async ({ h }) => {
     const { u, id } = await opened(h);
@@ -247,18 +250,126 @@ export function appContract(make: MakeApp) {
     assert.equal(await left(h, u.access), 3);
   });
 
+  const image = (size: number) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(size) } });
+  const content = (...blocks: unknown[]) => message({ messages: [{ role: 'user', content: blocks }] });
+
   run('messages：內容超過 6 MB 回 413，接近上限可以', async ({ h, sent }) => {
     const { u, id } = await opened(h);
-    const sized = (bytes: number) => {
-      const b = message({ messages: [{ role: 'user', content: '' }] });
-      b.messages = [{ role: 'user', content: 'x'.repeat(bytes - JSON.stringify(b).length) }];
-      return JSON.stringify(b);
-    };
-    await isError(await say(h, u.access, id, sized(6_400_000)), 'too_large');
+    await isError(await say(h, u.access, id, content(image(6_400_000))), 'too_large');
     assert.equal(sent().length, 0);
-    const res = await say(h, u.access, id, sized(5_900_000));
+    const res = await say(h, u.access, id, content(image(5_900_000)));
     assert.equal(res.status, 200);
     await res.text();
+  });
+
+  run('messages：扣掉圖片的 base64 之後超過 400 KB 回 413（算位元組，system 也算）', async ({ h, sent }) => {
+    const { u, id } = await opened(h);
+    const bytes = (b: unknown) => Buffer.byteLength(JSON.stringify(b));
+    /** 除了圖片的 base64 之外剛好 size 位元組 */
+    const sized = (size: number, image_size = 0) => {
+      const text = { type: 'text', text: '' };
+      const b = content(...(image_size ? [image(image_size)] : []), text);
+      text.text = 'x'.repeat(size - (bytes(b) - image_size));
+      return b;
+    };
+    const over = MAX_TEXT_BYTES + 200;
+    for (const b of [
+      sized(over), sized(over, 1_000_000),
+      message({ system: 'x'.repeat(over) }),
+      message({ messages: [{ role: 'user', content: '字'.repeat(Math.ceil(over / 3)) }] }), // 字數只有三分之一
+    ]) await isError(await say(h, u.access, id, b), 'too_large');
+    assert.equal(sent().length, 0);
+    for (const b of [sized(MAX_TEXT_BYTES - 200), sized(MAX_TEXT_BYTES - 200, 1_000_000)]) {
+      const res = await say(h, u.access, id, b);
+      assert.equal(res.status, 200, await res.clone().text());
+      await res.text();
+    }
+  });
+
+  run('messages：只收文字與 base64 圖片、快取不可帶 ttl，巢狀也查', async ({ h, sent }) => {
+    const { u, id } = await opened(h);
+    const text = { type: 'text', text: 't' }, cached = { type: 'ephemeral' }, long = { type: 'ephemeral', ttl: '1h' };
+    const bad: unknown[] = [
+      content({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'AAAA' } }),
+      content({ type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } }),
+      content({ type: 'image', source: { type: 'file', file_id: 'file_1' } }),
+      content({ type: 'tool_use', id: 't', name: 'n', input: {} }),
+      content({ type: 'tool_result', tool_use_id: 't', content: [text] }),
+      content({ type: 'search_result', source: 'https://example.com', title: 't', content: [text] }),
+      content(text, { type: 'made_up' }),
+      content('not-a-block'),
+      message({ messages: [{ role: 'user', content: 7 }] }),
+      // 第二則訊息裡的也要查
+      message({ messages: [{ role: 'user', content: 'q' }, { role: 'assistant', content: 'a' }, { role: 'user', content: [{ type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'd' } }] }] }),
+      // 巢狀
+      content({ ...text, content: [{ type: 'document', source: { type: 'url', url: 'https://example.com/a.pdf' } }] }),
+      content({ ...text, cache_control: long }),
+      content({ ...text, cache_control: { type: 'ephemeral', ttl: '5m' } }),
+      content({ ...image(4), cache_control: long }),
+      message({ system: [{ ...text, cache_control: long }] }),
+      message({ system: [{ type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } }] }),
+      message({ system: [{ type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'd' } }] }),
+    ];
+    for (const b of bad) {
+      const res = await say(h, u.access, id, b);
+      assert.equal(res.status, 400, `${JSON.stringify(b).slice(0, 300)} → ${res.status}`);
+      await isError(res, 'bad_request');
+    }
+    assert.equal(sent().length, 0);
+    const good = message({
+      system: [{ ...text, cache_control: cached }],
+      messages: [{ role: 'user', content: [{ ...image(4), cache_control: cached }, { ...text, cache_control: cached }] }, { role: 'assistant', content: [text] }, { role: 'user', content: 'q' }],
+    });
+    const res = await say(h, u.access, id, good);
+    assert.equal(res.status, 200, await res.clone().text());
+    await res.text();
+    assert.deepEqual(JSON.parse(sent().at(-1)!), good);
+  });
+
+  const reload = (h: AppHarness, accountId: string, key: string | undefined = ADMIN, method = 'POST') =>
+    call(h, method, `/v1/admin/accounts/${accountId}/reload`, key);
+
+  run('管理 reload：只改資料庫時還能問，reload（204）之後就是 401', async ({ h, sent }) => {
+    const { u, id } = await opened(h), other = await user(h);
+    await h.dbDisable(u.id);
+    const before = await say(h, u.access, id);
+    assert.equal(before.status, 200, '每一題只查記憶體');
+    await before.text();
+    await h.flush();
+    assert.equal((await reload(h, u.id)).status, 204);
+    await isError(await say(h, u.access, id), 'signed_out');
+    await isError(await call(h, 'GET', '/v1/me', u.access), 'signed_out');
+    await isError(await h.fetch(post('/v1/auth/refresh', { refresh: u.refresh })), 'signed_out');
+    assert.equal(sent().length, 1);
+    assert.equal(await left(h, other.access), 0);
+  });
+
+  run('管理 reload：不改任何資料、可重複呼叫', async ({ h }) => {
+    const u = await user(h, 2);
+    const before = await h.dump();
+    for (let i = 0; i < 2; i++) assert.equal((await reload(h, u.id)).status, 204);
+    await h.flush();
+    assert.equal(await h.dump(), before);
+    assert.equal(await left(h, u.access), 2);
+  });
+
+  run('管理 reload：沒帶或不對的密鑰回 404，和沒有這條路徑一模一樣，也不生效', async ({ h }) => {
+    const u = await user(h);
+    await h.dbDisable(u.id);
+    const unknown = await isError(await call(h, 'POST', '/v1/nothing'), 'not_found');
+    for (const key of ['wrong', `${ADMIN}x`, ADMIN.slice(0, -1), ADMIN.toUpperCase(), u.access, u.refresh]) {
+      assert.deepEqual(await isError(await reload(h, u.id, key), 'not_found'), unknown, key);
+    }
+    // undefined 會套用預設值，沒帶 header 要另外寫
+    assert.deepEqual(await isError(await call(h, 'POST', `/v1/admin/accounts/${u.id}/reload`), 'not_found'), unknown);
+    assert.deepEqual(await isError(await reload(h, u.id, ADMIN, 'GET'), 'not_found'), unknown);
+    assert.equal((await call(h, 'GET', '/v1/me', u.access)).status, 200, '記憶體狀態沒被重讀');
+  });
+
+  run('管理 reload：資料庫連不上回 503，管理指令要重試', async ({ h }) => {
+    const u = await user(h);
+    h.db.mode('error');
+    await isError(await reload(h, u.id), 'unavailable');
   });
 
   run('別人的場次和不存在的場次：404 而且回應完全相同', async ({ h, sent }) => {
@@ -317,15 +428,25 @@ export function appContract(make: MakeApp) {
     assert.equal(await left(h, u.access), 2);
   });
 
-  run('429 spend_limit：AI 停止，其他功能照常', async ({ h }) => {
+  run('429 spend_limit：AI 停止，其他功能照常', async ({ h, sent }) => {
     const { u, id } = await opened(h);
     await (await say(h, u.access, id)).text();
     await until(async () => (await h.spent(u.id)) > 0, '費用');
     await h.flush();
     await isError(await say(h, u.access, id), 'spend_limit');
+    assert.equal(sent().length, 1, '被拒的那一題不送 AI');
     assert.equal(await left(h, u.access), 2);
     assert.equal((await json(await call(h, 'POST', path(id, '/end'), u.access))).state, 'ended');
-  }, { perAccountMicros: 1 });
+  }, { perAccountMicros: ONE_QUESTION });
+
+  run('429 spend_limit：第一題的預扣就超過上限時完全不送 AI', async ({ h, sent }) => {
+    const { u, id } = await opened(h);
+    await isError(await say(h, u.access, id), 'spend_limit');
+    assert.equal(sent().length, 0);
+    await h.flush();
+    assert.equal(await left(h, u.access), 3);
+    assert.equal(await h.spent(u.id), 0);
+  }, { perAccountMicros: 100 });
 
   run('502：AI 失敗不含原始內容與金鑰，不扣場', async ({ h, ai }) => {
     const { u, id } = await opened(h);

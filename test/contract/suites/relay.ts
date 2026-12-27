@@ -1,7 +1,7 @@
 // 約定不變的規則 1–3、內部模組 Relay、轉送中出錯
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { ApiError, costMicros, ERRORS, MODELS, STREAM_ERROR, type Checked, type ErrorCode, type Grant, type Quota, type Usage } from '../../../src/contract.ts';
+import { ApiError, costMicros, ERRORS, MODELS, SEND_MS, STREAM_ERROR,type Checked, type ErrorCode, type Grant, type Quota, type Usage } from '../../../src/contract.ts';
 import { clock, deferred, isError, sleep, until, within, type AiFetch, type MakeRelay } from '../harness.ts';
 import { captureLogs, done, ev, reading, start, startWith, textDelta, thinkingDelta, upstream } from '../sse.ts';
 
@@ -13,12 +13,18 @@ const body: Checked = { model: MODELS[0]!, max_tokens: 256, stream: true, system
 
 function spy(over: Partial<Quota>) {
   // settle 只收「用量不是 null」的；每一次 settle（含 null）另記在 settled
-  const calls = { allow: [] as string[], firstText: 0, settle: [] as Usage[], settled: [] as { call: string; usage: Usage | null }[] };
+  const calls = { allow: [] as string[], reserve: [] as number[], firstText: 0, settle: [] as Usage[], settled: [] as { call: string; usage: Usage | null }[] };
   const quota: Quota = {
     open: async () => assert.fail('relay 不該呼叫 open'),
     end: async () => assert.fail('relay 不該呼叫 end'),
     grant: async () => assert.fail('relay 不該呼叫 grant'),
-    allow: async (g, call) => { assert.deepEqual(g, grant); assert.ok(typeof call === 'string' && call.length >= 16, `call ${call}`); calls.allow.push(call); await over.allow?.(g, call); },
+    allow: async (g, call, reserve) => {
+      assert.deepEqual(g, grant);
+      assert.ok(typeof call === 'string' && call.length >= 16, `call ${call}`);
+      assert.ok(Number.isInteger(reserve) && reserve > 0, `reserve ${reserve}`);
+      calls.allow.push(call); calls.reserve.push(reserve);
+      await over.allow?.(g, call, reserve);
+    },
     firstText: async (g) => { assert.deepEqual(g, grant); calls.firstText++; await over.firstText?.(g); },
     settle: async (g, call, u) => { assert.deepEqual(g, grant); calls.settled.push({ call, usage: u }); if (u) calls.settle.push(u); },
   };
@@ -26,9 +32,9 @@ function spy(over: Partial<Quota>) {
 }
 
 export function relayContract(make: MakeRelay) {
-  const run = (name: string, fn: () => Promise<void>) => test(`relay｜${name}`, { timeout: 10_000 }, async () => {
+  const run = (name: string, fn: (t: TestContext) => Promise<void>) => test(`relay｜${name}`, { timeout: 10_000 }, async (t) => {
     const logs = captureLogs();
-    try { await fn(); } finally { logs.restore(); }
+    try { await fn(t); } finally { logs.restore(); }
     for (const secret of [KEY, QUESTION, ANSWER, 'UPSTREAM-SECRET']) assert.ok(!logs.text().includes(secret), `紀錄裡出現 ${secret}`);
   });
   const setup = async (fetch: AiFetch, over: Partial<Quota> = {}) => {
@@ -59,56 +65,106 @@ export function relayContract(make: MakeRelay) {
     assert.equal(s.calls.allow.length, 1);
   });
 
-  run('allow 和送往 AI 同時進行；查完才放第一個字', async () => {
+  run('allow 過了才送往 AI', async () => {
     const ai = upstream(), gate = deferred(), s = await setup(ai.fetch, { allow: () => gate.promise });
     const sending = send(s);
-    await within(ai.called, 'allow 還沒回來就要先送往 AI');
-    assert.equal(s.calls.allow.length, 1);
-    ai.push(start + textDelta('FIRST-WORD'));
-    let early = '';
-    const read = sending.then(async (res) => { const r = reading(res); await r.until('FIRST-WORD'); return r; });
-    void read.then((r) => { early = r.text(); }, () => {});
-    await sleep(150);
-    assert.equal(early, '', 'allow 查完之前不能讓任何文字出去');
+    sending.catch(() => {});
+    await until(() => s.calls.allow.length === 1, 'allow');
+    await sleep(100);
+    assert.equal(ai.state.requests.length, 0, 'allow 查完之前不能送');
     gate.resolve();
-    const r = await within(read, 'allow 通過後文字要出來');
-    ai.push(done); ai.close();
-    assert.equal(await r.all(), start + textDelta('FIRST-WORD') + done);
+    await within(ai.called, 'allow 通過後要送出');
+    ai.push(start + textDelta('a') + done); ai.close();
+    await reading(await within(sending, '回應')).all();
   });
 
-  for (const code of ['signed_out', 'conflict', 'spend_limit', 'too_fast'] satisfies ErrorCode[]) {
-    for (const silent of [false, true]) {
-      run(`allow 拒絕（${code}，AI ${silent ? '還沒回應' : '已經在回'}）：上游 signal 立刻 abort、沒有文字出去、不扣場`, async () => {
-        const ai = upstream({ silent }), gate = deferred(), s = await setup(ai.fetch, { allow: () => gate.promise });
-        const sending = send(s);
-        sending.catch(() => {});
-        const request = await within(ai.called, '送往 AI');
-        if (!silent) ai.push(start + textDelta('MUST-NOT-LEAK'));
-        assert.equal(request.signal.aborted, false);
-        gate.reject(new ApiError(code, undefined, code === 'too_fast' ? 17 : undefined));
-        const got = await within(sending.then((res) => res, (e: unknown) => e), 'send 要有結果');
-        // isError 會讀完整個回應，錯誤格式以外的任何文字都會失敗
-        if (got instanceof Response) {
-          if (code === 'too_fast') assert.equal(got.headers.get('retry-after'), '17');
-          assert.ok(!(await isError(got, code)).text.includes('MUST-NOT-LEAK'));
-        } else {
-          assert.ok(got instanceof ApiError, String(got));
-          assert.equal(got.code, code);
-          assert.equal(got.status, ERRORS[code].status);
-          if (code === 'too_fast') assert.equal(got.retryAfter, 17);
-        }
-        await until(() => request.signal.aborted, '上游的 signal 要被 abort');
-        assert.equal(s.calls.firstText, 0);
-        await until(() => s.calls.settle.length > 0, '被中止的那一次也要記費用');
-        await sleep(30);
-        assert.deepEqual(s.calls.settled.map((x) => x.call), s.calls.allow, '同一題的 settle 帶同一個 call');
-        const u = s.calls.settle[0]!;
-        // AI 還沒回報用量時，輸入至少是送出位元組數的一半
-        if (silent) assert.ok(u.input >= Math.floor(Buffer.byteLength(ai.state.bodies[0]!) / 2), `input ${u.input}`);
-        assert.ok(u.input > 0 && u.micros > 0);
-        assert.equal(u.micros, costMicros(u.model, u));
-      });
-    }
+  for (const code of ['signed_out', 'conflict', 'spend_limit', 'too_fast', 'unavailable'] satisfies ErrorCode[]) {
+    run(`allow 拒絕（${code}）：一次都不送往 AI、settle(null)、不扣場`, async () => {
+      const ai = upstream(), s = await setup(ai.fetch, { allow: async () => { throw new ApiError(code, undefined, code === 'too_fast' ? 17 : undefined); } });
+      const got = await within(send(s).then((res) => res, (e: unknown) => e), 'send 要有結果');
+      if (got instanceof Response) {
+        if (code === 'too_fast') assert.equal(got.headers.get('retry-after'), '17');
+        await isError(got, code);
+      } else {
+        assert.ok(got instanceof ApiError, String(got));
+        assert.equal(got.code, code);
+        assert.equal(got.status, ERRORS[code].status);
+        if (code === 'too_fast') assert.equal(got.retryAfter, 17);
+      }
+      await sleep(50);
+      assert.equal(ai.state.requests.length, 0);
+      assert.equal(s.calls.firstText, 0);
+      assert.deepEqual(s.calls.settled, [{ call: s.calls.allow[0], usage: null }]);
+    });
+  }
+
+  run('allow 還沒回來 App 就斷線：之後放行也不送、settle(null)', async () => {
+    const ai = upstream(), gate = deferred(), s = await setup(ai.fetch, { allow: () => gate.promise }), c = new AbortController();
+    const sending = send(s, c.signal).then(async (res) => { await res.body?.cancel(); }, () => {});
+    await until(() => s.calls.allow.length === 1, 'allow');
+    c.abort();
+    gate.resolve();
+    await within(sending, 'send');
+    await sleep(50);
+    assert.equal(ai.state.requests.length, 0);
+    assert.deepEqual(s.calls.settled, [{ call: s.calls.allow[0], usage: null }]);
+  });
+
+  const image = (size: number) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(size) } });
+  const pictured: Checked = { ...body, messages: [{ role: 'user', content: [image(300_000), image(200_000), { type: 'text', text: '請問這一題'.repeat(400) }] }] };
+
+  for (const [name, asked] of [['只有文字', body], ['含圖片', pictured], ['haiku', { ...body, model: 'claude-haiku-5-5' }], ['max_tokens 16000', { ...body, max_tokens: 16000 }]] as const) {
+    run(`預扣（${name}）：輸入估算加 max_tokens 全部用完`, async () => {
+      const ai = upstream(), s = await setup(ai.fetch);
+      const sending = s.relay.send(grant, structuredClone(asked), new AbortController().signal);
+      await within(ai.called, '送往 AI');
+      ai.push(start + done); ai.close();
+      await reading(await within(sending, '回應')).all();
+      const sent = ai.state.bodies[0]!, images = asked === pictured ? 2 : 0;
+      const input = Math.floor((Buffer.byteLength(sent) - (images ? 500_000 : 0)) / 2) + images * 1600;
+      const low = costMicros(asked.model, { input, output: asked.max_tokens, cacheRead: 0, cacheWrite: 0 });
+      // 上限：輸入全部當快取寫（最貴的輸入價）再多一點餘裕
+      const high = costMicros(asked.model, { input: 0, output: asked.max_tokens, cacheRead: 0, cacheWrite: input + 60 });
+      const got = s.calls.reserve[0]!;
+      assert.ok(got >= low && got <= high, `reserve ${got}，應在 ${low}～${high}`);
+    });
+  }
+
+  for (const [how, silent] of [['AI 一直不回', true], ['回到一半', false]] as const) {
+    run(`超過 SEND_MS（${how}）：中止 AI 請求、只 settle 一次`, async (t) => {
+      // 假時鐘：relay 要用 setTimeout 計時（AbortSignal.timeout 換不掉）
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const ai = upstream({ silent }), s = await setup(ai.fetch);
+      const sending = send(s);
+      const result = sending.then((res) => res, (e: unknown) => e);
+      const request = await within(ai.called, '送往 AI');
+      let r: ReturnType<typeof reading> | undefined;
+      if (!silent) {
+        ai.push(start + textDelta('partial'));
+        r = reading(await within(sending, '回應'));
+        await r.until('partial');
+      }
+      t.mock.timers.tick(SEND_MS - 1000);
+      await sleep(20);
+      assert.equal(request.signal.aborted, false, '還沒到時間');
+      assert.equal(s.calls.settled.length, 0);
+      t.mock.timers.tick(2000);
+      await until(() => request.signal.aborted, '到時間要中止');
+      // App 沒有來讀，也要自己 settle
+      await until(() => s.calls.settled.length === 1, 'settle');
+      if (r) assert.equal(await r.all(), start + textDelta('partial') + STREAM_ERROR);
+      else {
+        const got = await within(result, 'send');
+        if (got instanceof Response) await isError(got, 'ai_failed');
+        else { assert.ok(got instanceof ApiError, String(got)); assert.equal(got.code, 'ai_failed'); }
+      }
+      t.mock.timers.tick(SEND_MS);
+      await sleep(30);
+      assert.equal(s.calls.settled.length, 1);
+      const u = s.calls.settle[0]!;
+      assert.ok(u.input > 0 && u.micros > 0);
+      assert.equal(u.micros, costMicros(u.model, u));
+    });
   }
 
   run('逐段原樣轉送：AI 給一段就到一段，不等整個回應', async () => {
@@ -231,23 +287,20 @@ export function relayContract(make: MakeRelay) {
     });
   }
 
-  const image = (size: number) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(size) } });
-  const pictured: Checked = { ...body, messages: [{ role: 'user', content: [image(300_000), image(200_000), { type: 'text', text: '請問這一題'.repeat(400) }] }] };
   const estimated = (sent: string, input: number) => {
     const want = (Buffer.byteLength(sent) - 500_000) / 2 + 2 * 1600;
     assert.ok(Number.isInteger(input), `input ${input}`);
     assert.ok(input >= Math.floor(want) && input <= Math.ceil(want) + 50, `估算輸入應約 ${Math.ceil(want)}，實際 ${input}`);
   };
 
-  for (const [how, silent] of [['allow 沒過', true], ['AI 回應前 App 斷線', true], ['AI 回應後 App 斷線、沒給用量', false]] as const) {
+  for (const [how, silent] of [['AI 回應前 App 斷線', true], ['AI 回應後 App 斷線、沒給用量', false]] as const) {
     run(`估算輸入（${how}）：位元組除以 2，不含圖片 base64，圖片每張 1600`, async () => {
-      const ai = upstream({ silent }), gate = deferred(), c = new AbortController();
-      const s = await setup(ai.fetch, how === 'allow 沒過' ? { allow: () => gate.promise } : {});
+      const ai = upstream({ silent }), c = new AbortController();
+      const s = await setup(ai.fetch);
       const sending = s.relay.send(grant, structuredClone(pictured), c.signal);
       sending.catch(() => {});
       await within(ai.called, '送往 AI');
-      if (how === 'allow 沒過') gate.reject(new ApiError('spend_limit'));
-      else if (silent) c.abort();
+      if (silent) c.abort();
       else {
         ai.push(textDelta('partial'));
         await reading(await within(sending, '回應')).until('partial');
@@ -262,7 +315,7 @@ export function relayContract(make: MakeRelay) {
 
   run('沒給完整用量：輸出取已知用量和「收到的文字位元組數 ÷ 2」較大者', async () => {
     const ai = upstream(), s = await setup(ai.fetch), c = new AbortController();
-    const sending = send(s, c.signal);
+    const sending = s.relay.send(grant, { ...body, max_tokens: 4096 }, c.signal);
     await within(ai.called, '送往 AI');
     const long = '很長的回答'.repeat(100); // 1500 位元組
     ai.push(start + textDelta(long.slice(0, 250)) + textDelta(long.slice(250)));
@@ -276,9 +329,34 @@ export function relayContract(make: MakeRelay) {
     assert.equal(u.micros, costMicros(u.model, u));
   });
 
+  run('估算的輸出不超過 max_tokens，記帳不超過預扣', async () => {
+    const ai = upstream(), s = await setup(ai.fetch), c = new AbortController();
+    const sending = s.relay.send(grant, { ...body, max_tokens: 10 }, c.signal);
+    await within(ai.called, '送往 AI');
+    const long = 'x'.repeat(5000); // 沒有任何用量回報
+    ai.push(textDelta(long));
+    const r = reading(await within(sending, '回應'));
+    await r.until(long);
+    await r.reader.cancel();
+    await until(() => s.calls.settle.length > 0, 'settle');
+    const u = s.calls.settle[0]!;
+    assert.equal(u.output, 10);
+    assert.ok(u.micros <= s.calls.reserve[0]!, `記 ${u.micros}，預扣 ${s.calls.reserve[0]}`);
+  });
+
+  run('AI 回報的實際用量不封頂', async () => {
+    const ai = upstream(), s = await setup(ai.fetch);
+    const sending = s.relay.send(grant, { ...body, max_tokens: 10 }, new AbortController().signal);
+    await within(ai.called, '送往 AI');
+    ai.push(start + textDelta('a') + done); ai.close(); // done 回報 444
+    await reading(await within(sending, '回應')).all();
+    await until(() => s.calls.settle.length > 0, 'settle');
+    assert.equal(s.calls.settle[0]!.output, 444);
+  });
+
   run('沒給完整用量：思考與 JSON 片段也算進輸出', async () => {
     const ai = upstream(), s = await setup(ai.fetch), c = new AbortController();
-    const sending = send(s, c.signal);
+    const sending = s.relay.send(grant, { ...body, max_tokens: 4096 }, c.signal);
     await within(ai.called, '送往 AI');
     const thought = '想'.repeat(200), json = 'j'.repeat(600); // 各 600 位元組
     const events = start + thinkingDelta(thought) + ev('content_block_delta', { index: 1, delta: { type: 'input_json_delta', partial_json: json } });
