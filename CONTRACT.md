@@ -113,7 +113,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 | `GET /v1/pay` | App（Bearer） | | `{open, price: 129, interviews_left, orders: [{trade_no, status, created_at, paid_at}]}`；最近 20 筆，加上所有 `paid` 與 `refunding`，新的在前；時間是 epoch 毫秒。`open` 是能不能買：付款關閉或暫停購買時是 false，其他照樣回。暫停購買時付款連結仍可用（看紀錄、退款） |
 | `GET /pay?ticket=…` | 瀏覽器 | | 303 到 `/pay?lang=…` 並設 cookie；代碼不能用時 401 頁面。`HEAD` 與預先載入（`Sec-Purpose`）不能用掉代碼 |
 | `GET /pay` | 瀏覽器（cookie） | | 付款頁；沒有 cookie 或過期是 401 頁面，寫明付款結果不受影響、請回 App |
-| `POST /pay/buy` | 瀏覽器（cookie） | 表單 `form, lang, carrier, barcode` | 200 頁面，裡面是送往綠界的表單；填錯或手機條碼不存在回 400、排程停了或暫停購買 503、其他不能買 409，都回付款頁並保留填的內容 |
+| `POST /pay/buy` | 瀏覽器（cookie） | 表單 `form, lang, carrier, barcode` | 200 頁面，裡面是送往綠界的表單；填錯或手機條碼不存在回 400、手機條碼驗證太多次 429、排程停了或暫停購買 503、其他不能買 409，都回付款頁並保留填的內容 |
 | `POST /pay/refund` | 瀏覽器（cookie） | 表單 `form, lang, order`（訂單 id） | 收下回 303 到 `/pay`；不能退 409、不是自己的 404、扣場還補不進去 503 |
 | `POST /pay/notify` | 綠界 | 付款結果通知，最多 20,000 位元組 | 純文字 `1|OK`；不收一律 `0|Error`，不說原因 |
 
@@ -141,7 +141,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 ### 付款成立
 - 只有兩條路：綠界的通知，或排程查詢。兩條都先驗檢查碼與商店編號，再由 `ow.pay_paid` 核對訂單、金額、綠界編號；同一張只成立一次、只加一場。已付款但授權單號是空的，晚到而且驗證過的通知要補寫；補過就不能改。瀏覽器回來的內容一律不算。
 - `SimulatePaid=1` 回 `1|OK`，不加場次。`10300066` 是結果未定，不算失敗。文件寫明沒付成的（`10100248`、`251`、`252`、`254`、`255`、`256`）記 `failed`。
-- 待付款滿 10 分鐘開始查；下單一小時內每 10 分鐘、之後每小時；滿一天是 `expired`。每個帳號同時最多 5 張待付款。`failed` 與 `expired` 在下單 7 天內每 12 小時再查，後來付成照樣加場次。
+- 待付款滿 10 分鐘開始查；下單一小時內每 10 分鐘、之後每小時；滿一天是 `expired`。每個帳號最近 1 小時內下單的待付款最多 5 張，超過回 409，請人稍後再試；頁面沒有繼續付款的按鈕，不能叫人完成其中一張。更早的不算，刷卡取消幾次的人等一下就能再買。`failed` 與 `expired` 在下單 7 天內每 12 小時再查，後來付成照樣加場次。
 - 停用的帳號照加場次。帳號已刪除就沒有地方加，直接進退款處理中，由排程全額退回，不開發票。
 - 送綠界：`ChoosePayment=Credit`、`NeedExtraPaidInfo=Y`（通知要有授權單號，退款要用）、`UnionPay=2`（不收銀聯）、不用 `OrderResultURL`、不帶 Email 與帳號。
 - 連綠界一律設逾時、`redirect: 'manual'`，不是 2xx 就當作沒有結果；等的時候不能開著資料庫交易。
@@ -153,6 +153,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - 綠界明細是「已授權」送 `N`；「要關帳」送 `E` 再 `N`；「已關帳」送 `R`；「操作取消」送 `N`；其他狀態不送。
 - 時間限制（文件 /2885/）：20:15 到 20:30 不能呼叫，前後各留一分鐘；`E` 要在授權隔天 06:00 之後（都是台灣時間）。沒到時間就停在 `refunding`，由排程接手。當天送 `N` 文件沒寫限制，上線前核對。
 - 退刷送出後，明細多一筆負的或正的金額都當作已經退了（文件沒寫清楚是哪種）；認不出來就不再送，等人處理。明細的授權單號前面可能補零，要當作同一筆。
+- 不管授權單號是綠界給的還是人補的，查到的明細授權時間（`authtime`）和這張訂單的付款時間要差在 1 天以內；超過、沒有或看不懂，就是別張的，不看它的狀態、不送任何動作，停在 `refunding`，記錄寫原因。滿 24 小時列進 `sweep()` 的清單（`kind: "refund"`）通知人。綠界可能回重複的單號，付款照樣要記進去，所以 `auth_no` 不能加唯一索引。
 - 結果不明就停在 `refunding`，場次不還，由排程接著做。只有第一次就被明確拒絕、再看一次明細也沒變，才把場次加回來。排程接手後被拒，不能當作沒退。
 - 授權單號（`gwsr`）：查詢訂單會不會回，文件說法不一（/2890/ 沒列、/5675/ 說會），有回就存。沒有的話，退款時用訂單編號查 `/1.0.0/CreditDetail/QueryTrade`（文件 /9088/，網域 `ecpayment`，用付款那一組金鑰加密），取 `TradeID`。
 - 還是要不到：照樣收下退款、停在 `refunding`，沒送過任何動作，排程每 10 分鐘再要一次；滿 1 小時列進 `sweep()` 的清單（`kind: "auth"`）通知人。人補上授權單號，或到後台退好再結案（見「人工處理」）。
@@ -160,6 +161,8 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 ### 發票
 - 開給個人，只有兩種：綠界載具（預設，寄到帳號 Email）與手機條碼。**不做捐贈與統一編號**，付款前寫在頁面上。要報公司帳的人目前不適用。
 - 下單前用綠界的手機條碼驗證（文件 /7886/，`CheckBarcode`）：`RtnCode` 是 1 而且 `IsExist` 是 `N` 才擋（400）。連不上、財政部維護中、綠界要求暫停中，照格式收下。
+- 每個帳號任意 60 分鐘內最多驗證 10 次（真的要去問綠界的才算；格式不對、選綠界載具、暫停中的不算），超過回 429，說明稍後再試或改選綠界載具；選綠界載具仍可付款。被擋的不算次數。先用 `ow.pay_check_barcode` 記一次、提交，再問綠界。
+- 驗證條碼收到 403：只暫停條碼驗證 30 分鐘，當成問不到，退款與發票照送。開發票時的再驗證也一樣，暫停中不問。
 - 手機條碼的發票第 3 次以後還是被綠界明確拒絕，就再驗證一次條碼：確定存在代表是別的原因（例如字軌用完），不換、等人處理；不存在或問不到，改存綠界載具重開，頁面告知。只是連不上不算被拒。
 - 付款成立後由排程開，失敗不影響場次。自訂編號就是訂單編號，重試不變；重試前先查，不會開兩張。
 - 退款完成才作廢；過了作廢期限（單數月 13 日）改開全額折讓。沒送過的不開；送過但不確定的先查清楚。沒有 Email 時折讓不通知（`AllowanceNotify=N`）。
@@ -174,14 +177,15 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - Worker 的 `scheduled` 每 10 分鐘呼叫 `sweep()`：退款處理中的 → 發票 → 待付款的 → 失敗與逾時的。
 - 四類各有自己的份：約 12、12、10、4 個綠界要求（做到一半的那筆做完）或 45 秒就停，所以待付款再多也擋不到別類，一次合計不超過 50 個。剩下的下次再做，也算跑完。個別問不到、403、對不上也算；資料庫出錯不算，`done` 是 false。
 - **60 分鐘沒有跑完一次，就不能下單**；通知、看紀錄、退款照常。
-- 綠界回 403：全部停 30 分鐘。這時按退款會先收回場次，之後再送。
+- 綠界回 403：全部停 30 分鐘；只有驗證手機條碼收到的例外（見「發票」）。這時按退款會先收回場次，之後再送。
 - `sweep()` 回傳並記錄卡超過 24 小時的退款與發票，以及 1 小時還要不到授權單號的退款。
 
 ### 人工處理
 `ow_ops` 的人員先用 `select * from ow.pay_stuck(now())` 看清單，到綠界後台確認那一筆，再執行下面其中一個。一定要在後台看到結果才動手，不能只看有沒有卡住。5 分鐘內剛送出的不能動。
 | 情況 | 執行 |
 |---|---|
-| `auth`：後台查得到授權單號 | `select ow.pay_set_auth('<訂單編號>', '<授權單號>', '<理由>', now())`，排程接著退 |
+| `auth`：後台查得到授權單號 | `select ow.pay_set_auth('<訂單編號>', '<授權單號>', '<理由>', now())`，排程接著退。別張訂單已經有的單號不收（`auth_taken`，前面補零的算同一個） |
+| 人工補的授權單號填錯，還沒退成 | 再執行一次 `ow.pay_set_auth`，填對的單號與理由；每次填的單號都留紀錄。綠界自己給的單號不能改（`auth_state`），到後台退好再結案。記錄寫授權時間對不上時，先查是不是填錯 |
 | `auth`、`refund`：錢已經在後台退了，或確定一毛都沒退 | `select ow.pay_close_refund('<訂單編號>', <true 已退｜false 沒退>, '<理由>', now())`；帳號已刪除的只能結「已退」 |
 | `invoice`：手機條碼有問題 | `select ow.pay_invoice_ecpay('<訂單編號>', '<理由>', now())`，改存綠界載具，排程重開；先通知使用者 |
 | `invoice`：字軌用完 | 到後台補字軌，不用執行什麼，排程會再開 |
@@ -193,11 +197,11 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 ### 誰能做什麼
 | 身分 | 可以 |
 |---|---|
-| `ow_app`（網站） | 讀自己的訂單（讀不到 Email、手機條碼、結案紀錄，也讀不到發票表，發票狀態與號碼由 `pay_orders` 給）；`pay_orders`、`pay_unfinished`（只回有沒有還沒做完的）、`pay_link`、`pay_open`、`pay_who`、`pay_start`、`pay_refund_block`、`pay_refund`。加不了場次，寫不進付款、退款、發票結果 |
-| `ow_pay`（收款） | 沒有任何資料表權限；只能執行 `pay_paid`、`pay_unpaid`、`pay_next`、`pay_paused`、`pay_refunded`、`pay_refund_failed`、`pay_invoice_next`、`pay_invoice_done`、`pay_invoice_to_ecpay`、`pay_swept`、`pay_pause`、`pay_stuck` |
+| `ow_app`（網站） | 讀自己的訂單（讀不到 Email、手機條碼、結案紀錄，也讀不到發票表，發票狀態與號碼由 `pay_orders` 給）；`pay_orders`、`pay_unfinished`（只回有沒有還沒做完的）、`pay_link`、`pay_open`、`pay_who`、`pay_check_barcode`、`pay_start`、`pay_refund_block`、`pay_refund`。加不了場次，寫不進付款、退款、發票結果 |
+| `ow_pay`（收款） | 沒有任何資料表權限；只能執行 `pay_paid`、`pay_unpaid`、`pay_next`、`pay_paused`、`pay_refunded`、`pay_refund_failed`、`pay_invoice_next`、`pay_invoice_done`、`pay_invoice_to_ecpay`、`pay_swept`、`pay_pause`、`pay_pause_barcode`、`pay_stuck` |
 | `ow_ops`（營運，一人一個帳號） | 只有 `pay_stuck`、`pay_close_refund`、`pay_set_auth`、`pay_invoice_ecpay`、`pay_invoice_by_hand` |
 
-資料庫另外自己守住：一張訂單的場次合計只會是 0 或 1，狀態要相符，收回後餘額不能是負的；訂單與發票不能刪，下單內容與綠界編號不能改。上鎖順序是扣場的帳號鎖 → 帳號 → 場次帳 → 訂單 → 發票。
+資料庫另外自己守住：一張訂單的場次合計只會是 0 或 1，狀態要相符，收回後餘額不能是負的；訂單與發票不能刪，下單內容與綠界編號不能改（人工補的授權單號例外，要和紀錄一起改）。上鎖順序是扣場的帳號鎖 → 帳號 → 場次帳 → 訂單 → 發票。
 
 ### 記錄
 一律 `[pay]` 開頭，只有我方訂單編號與代碼。不能有 Email、手機條碼、卡號、金鑰、連結代碼、cookie、綠界的原文。通知裡的編號還沒核對過，不照抄，寫「沒有這張訂單，或資料對不上」。
@@ -219,7 +223,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 6. 用正式金鑰小額實付、實退一次，看到發票開立與作廢，再公開。
 
 ## 資料表（schema `ow`，一次建好）
-`accounts(id, email, google_sub, disabled_at)`、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id, trade_no, amount, status, …)`、`pay_invoices(order_id, status, number)`、`pay_links(hash, account_id, kind, expires_at)`、`pay_state`（見「付款」）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；`action` 是 `login`、`logout`、`disable`、`delete`、`charge`、`admin`；不含內容；資料庫限定只能是這些值）、`deleted_spend(day, micros)`。各表另有時間欄位。`credits.interview_id` 有值時一定是同一帳號真的場次（外鍵）；`open` 要先寫好場次。
+`accounts(id, email, google_sub, disabled_at)`、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id, trade_no, amount, status, …)`、`pay_invoices(order_id, status, number)`、`pay_links(hash, account_id, kind, expires_at)`、`pay_barcode_checks(account_id, at)`（只留一小時內的，不存條碼；刪除帳號時一起刪）、`pay_state`（見「付款」）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；`action` 是 `login`、`logout`、`disable`、`delete`、`charge`、`admin`；不含內容；資料庫限定只能是這些值）、`deleted_spend(day, micros)`。各表另有時間欄位。`credits.interview_id` 有值時一定是同一帳號真的場次（外鍵）；`open` 要先寫好場次。
 - 交易裡一律先寫 `credits` 再改 `interviews`，和刪除帳號的順序一致。同一帳號的開場與扣場由它的 Durable Object 排隊。
 - 「只加不改」是對網站帳號而言。刪除帳號由 `ow.delete_account()` 執行：場次帳、登入、場次、費用整列刪除，`orders` 留下依法要留的欄位並清空 `account_id`，`audit` 留一筆不含身分的刪除紀錄。
 - 建帳號、用 Google 識別碼或 refresh 找人、加總全站費用，都走 `security definer` 函式，`search_path` 固定為 `pg_catalog, pg_temp`（`pg_temp` 一定在最後），並收回所有人建立暫存物件的權限。刪除帳號時，費用從實際刪掉的列加總，不能先讀再刪。

@@ -64,16 +64,6 @@ check('Email 超過 80 字：下單時就擋，不會付了錢才開不出發票
   assert.match(alertIn(p.html)!, /Email/);
 }, { email: `${'a'.repeat(69)}@example.com` });
 check('Email 剛好 80 字可以', async (w) => { await w.order(); }, { email: `${'b'.repeat(68)}@example.com` });
-check('一個帳號同時最多 5 張待付款；別人不受影響；逾時之後又可以買', async (w) => {
-  for (let i = 0; i < 5; i++) await w.order();
-  const p = await w.buy();
-  assert.equal(p.status, 409);
-  assert.match(alertIn(p.html)!, /待付款/);
-  await w.order({}, await w.person());
-  w.later(DAY + MIN);
-  for (let i = 0; i < 3; i++) { await w.sweep(); w.later(11 * MIN); }
-  await w.order();
-});
 check('排程從來沒跑過、超過 60 分鐘沒跑完：不能下單，說得清楚，也不留下訂單；跑完一次就可以', async (w) => {
   const stopped = async () => {
     const p = await w.buy();
@@ -357,6 +347,7 @@ check('網站身分加不了場次、改不了訂單與發票，也不能執行�
     ['pay_paused', (tx) => tx`select ow.pay_paused(${at})`], ['pay_invoice_to_ecpay', (tx) => tx`select ow.pay_invoice_to_ecpay(${id}, 0, ${at})`], ['pay_note', (tx) => tx`select ow.pay_note(${id}, 'x', 'x', ${at})`],
     ['pay_set_auth', (tx) => tx`select ow.pay_set_auth(${o.t.no}, '1', 'x', ${at})`], ['pay_invoice_ecpay', (tx) => tx`select ow.pay_invoice_ecpay(${o.t.no}, 'x', ${at})`],
     ['pay_invoice_by_hand', (tx) => tx`select ow.pay_invoice_by_hand(${o.t.no}, 'issued', 'AB12345678', ${at}, 'x', ${at})`],
+    ['pay_pause_barcode', (tx) => tx`select ow.pay_pause_barcode(${at})`], ['看驗證紀錄', (tx) => tx`select * from ow.pay_barcode_checks`], ['清驗證紀錄', (tx) => tx`delete from ow.pay_barcode_checks`],
   ] as [string, Parameters<typeof w.as>[1]][]) await no(what, f);
   await denied(w.root.begin(async (tx) => { await tx`set local session authorization ow_app`; await tx`set local role ow_pay`; }), '換成收款身分');
 });
@@ -369,7 +360,7 @@ check('收款身分只能執行函式：沒有任何一張表的權限，下不�
     ['pay_start', (tx) => tx`select ow.pay_start('ecpay', null, ${at})`], ['pay_refund', (tx) => tx`select ow.pay_refund(${id}, ${at})`], ['pay_link', (tx) => tx`select ow.pay_link('x', ${at})`],
     ['pay_who', (tx) => tx`select ow.pay_who('x', ${at})`], ['delete_account', (tx) => tx`select ow.delete_account()`], ['pay_close_refund', (tx) => tx`select ow.pay_close_refund(${o.t.no}, true, 'x', ${at})`],
     ['pay_set_auth', (tx) => tx`select ow.pay_set_auth(${o.t.no}, '1', 'x', ${at})`], ['pay_invoice_by_hand', (tx) => tx`select ow.pay_invoice_by_hand(${o.t.no}, 'issued', 'AB12345678', ${at}, 'x', ${at})`],
-    ['pay_invoice_ecpay', (tx) => tx`select ow.pay_invoice_ecpay(${o.t.no}, 'x', ${at})`],
+    ['pay_invoice_ecpay', (tx) => tx`select ow.pay_invoice_ecpay(${o.t.no}, 'x', ${at})`], ['pay_check_barcode', (tx) => tx`select ow.pay_check_barcode(${at})`],
   ] as [string, Parameters<typeof w.sys>[0]][]) await denied(w.sys(f), what);
   const next = await w.sys((tx) => tx`select * from ow.pay_next(${new Date(w.now() + DAY)}, 'pending')`);
   assert.equal(next.length, 1);

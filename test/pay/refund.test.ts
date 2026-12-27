@@ -410,7 +410,6 @@ check('一直要不到：1 小時後列進清單通知人；人補上授權單�
   for (const bad of ['', 'abc', '1234567890123']) await raises(w.setAuth(o, bad), 'pay_mismatch');
   await raises(w.setAuth(o, String(o.t.auth), ' '), 'bad_reason');
   await w.setAuth(o, String(o.t.auth));
-  await raises(w.setAuth(o, '777'), 'auth_state');
   const { closings } = await w.row(o);
   assert.deepEqual([closings.length, closings[0].by, closings[0].result, closings[0].reason], [1, 'ow_test_ops', 'auth_no', '後台查到的']);
   w.later(11 * MIN);

@@ -1,0 +1,103 @@
+// 授權單號填錯：不能把別張的退款看成這一張的；填錯的可以更正。寫功能的人不能改 test/pay。
+import assert from 'node:assert/strict';
+import { PATH } from './ecpay.ts';
+import { DAY, MIN, overlap, raises, suite, value, type Order, type World } from './kit.ts';
+
+const check = suite();
+/** 靠查詢成立、綠界沒給授權單號 */
+async function noAuth(w: World) {
+  const o = await w.order();
+  w.ec.pay(o.t);
+  w.later(11 * MIN);
+  await w.sweep();
+  assert.deepEqual([(await w.row(o)).status, (await w.row(o)).auth_no], ['paid', null]);
+  return o;
+}
+/** 要不到授權單號，停在退款處理中 */
+async function waiting(w: World) {
+  const o = await noAuth(w);
+  w.ec.trouble(PATH.more, 'refuse', 99);
+  await w.refund(o);
+  assert.equal((await w.row(o)).status, 'refunding');
+  return o;
+}
+const notes = async (w: World, o: Order) => (await w.row(o)).closings.map((x: Record<string, string>) => [x.by, x.result, x.auth_no, x.reason]);
+/** 排程跑幾輪都停在處理中，沒送過任何動作 */
+async function stays(w: World, o: Order, acts = '') {
+  for (let i = 0; i < 2; i++) { w.later(11 * MIN); await w.sweep(); }
+  assert.equal(w.ec.acts(), acts);
+  await w.books(0, [[o, 'refunding']]);
+}
+
+check('填成別張訂單的單號（前面補零也一樣）：不收，不留紀錄；填對了照樣退完', async (w) => {
+  const other = await w.paid();
+  await w.refund(other);
+  const o = await waiting(w);
+  for (const no of [String(other.t.auth), `00${other.t.auth}`]) await raises(w.setAuth(o, no), 'auth_taken');
+  assert.deepEqual([(await w.row(o)).auth_no, await notes(w, o)], [null, []]);
+  await w.setAuth(o, String(o.t.auth));
+  w.later(11 * MIN);
+  await w.sweep();
+  await w.books(0, [[other, 'refunded'], [o, 'refunded']]);
+});
+check('兩個人同時把同一個單號填進兩張訂單：後到的不收', async (w) => {
+  const a = await noAuth(w), b = await noAuth(w), no = String(a.t.auth);
+  const [x, y] = await overlap(w.pg, 'orders', () => w.setAuth(a, no), () => w.setAuth(b, no));
+  value(x);
+  assert.ok(!y.ok && (y.error as Error).message === 'auth_taken', JSON.stringify(y));
+  assert.equal((await w.row(b)).auth_no, null);
+});
+check('填成同一商店幾天後另一筆、已經退掉的付款：不當成退完，24 小時後在清單上；用同一個函式更正就退完，兩次都留紀錄', async (w) => {
+  const o = await waiting(w);
+  w.later(3 * DAY);
+  const x = w.ec.stranger(o.t);
+  x.status = '已取消';
+  await w.setAuth(o, String(x.auth), '看錯一行');
+  await stays(w, o);
+  const { stuck } = await w.sweep();
+  assert.deepEqual(stuck.map((s) => [s.kind, s.trade_no]), [['refund', o.t.no]]);
+  await raises(w.setAuth(o, String(o.t.auth), ' '), 'bad_reason');
+  await w.setAuth(o, String(o.t.auth), '更正');
+  assert.deepEqual(await notes(w, o), [['ow_test_ops', 'auth_no', String(x.auth), '看錯一行'], ['ow_test_ops', 'auth_no', String(o.t.auth), '更正']]);
+  w.later(11 * MIN);
+  await w.sweep();
+  await w.books(0, [[o, 'refunded']]);
+  await raises(w.setAuth(o, '777'), 'auth_state');
+});
+check('綠界自己給的單號對到別的時間的付款：通知照收、加場次；退款停在處理中，不當成退完', async (w) => {
+  const o = await w.order(), x = w.ec.stranger(o.t);
+  w.ec.authTime(x, w.now() - 2 * DAY);
+  x.status = '已取消';
+  assert.equal(await w.notify(w.ec.notice(w.ec.pay(o.t), { gwsr: String(x.auth) })), '1|OK');
+  await w.books(1, [[o, 'paid']]);
+  await w.refund(o);
+  await stays(w, o);
+});
+check('綠界回的單號和別張重複：付款照樣記得進去，兩張都加場次', async (w) => {
+  const a = await w.paid(), b = await w.order();
+  assert.equal(await w.notify(w.ec.notice(w.ec.pay(b.t), { gwsr: String(a.t.auth) })), '1|OK');
+  await w.books(2, [[a, 'paid'], [b, 'paid']]);
+});
+check('明細的授權時間和付款時間差 1 天以內照退，超過就停手；早晚都一樣，沒有時間也停', async (w) => {
+  for (const off of [DAY - MIN, MIN - DAY]) {
+    const o = await w.paid();
+    w.ec.authTime(o.t, o.t.at + off);
+    await w.refund(o);
+    await w.books(0, [[o, 'refunded']]);
+  }
+  const sent = w.ec.acts();
+  for (const time of [DAY + MIN, -DAY - MIN, null]) {
+    const o = await w.paid();
+    w.ec.authTime(o.t, time === null ? '' : o.t.at + time);
+    await w.refund(o);
+    await stays(w, o, sent);
+  }
+});
+check('綠界給的單號人不能改；紀錄裡沒寫的更正，資料庫自己擋', async (w) => {
+  const a = await w.paid(), b = await noAuth(w);
+  await raises(w.setAuth(a, '777'), 'auth_state');
+  await w.setAuth(b, '777');
+  await assert.rejects(async () => { await w.root`update ow.orders set auth_no = '778' where trade_no = ${b.t.no}`; }, /append_only/);
+  await w.setAuth(b, '779', '更正');
+  assert.deepEqual([(await w.row(a)).auth_no, (await w.row(b)).auth_no], [String(a.t.auth), '779']);
+});

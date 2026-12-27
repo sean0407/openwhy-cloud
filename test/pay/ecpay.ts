@@ -116,6 +116,8 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
   /** 不存在的手機條碼；財政部維護中 */
   const unknown = new Set<string>();
   let treasury: 'ok' | 'down' = 'ok';
+  /** 明細的授權時間改成別的 */
+  const authTimes = new Map<Trade, string>();
   function query(f: Fields, refuse: boolean) {
     needs('查詢訂單', f, { MerchantID: mine, MerchantTradeNo: /./, TimeStamp: /^\d{10}$/ });
     checkMac('查詢訂單', f);
@@ -138,7 +140,7 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
     const none = !t?.paid || f.CreditAmount !== String(t.amount);
     if (none) bad('信用卡明細：授權單號或金額不對');
     if (none || refuse) return text(JSON.stringify({ RtnMsg: refuse ? 'error' : 'error_nopay', RtnValue: '' }), 'application/json');
-    return text(JSON.stringify({ RtnMsg: '', RtnValue: { TradeID: `${zeros ? '00' : ''}${t.auth}`, amount: String(t.amount), clsamt: t.status === '已關帳' ? String(t.amount) : '0', authtime: taipei(t.at), status: t.status, close_data: t.close } }), 'application/json');
+    return text(JSON.stringify({ RtnMsg: '', RtnValue: { TradeID: `${zeros ? '00' : ''}${t.auth}`, amount: String(t.amount), clsamt: t.status === '已關帳' ? String(t.amount) : '0', authtime: authTimes.get(t) ?? taipei(t.at), status: t.status, close_data: t.close } }), 'application/json');
   }
   /** 用訂單編號查明細（/9088/）：加密的 JSON，用付款那一組金鑰；狀態是英文，沒有 RtnCode */
   function find(body: string, refuse: boolean) {
@@ -273,6 +275,10 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
     plus: () => { positive = true; },
     /** 明細的授權單號前面補零，和文件的範例一樣 */
     zeros: () => { zeros = true; },
+    /** 明細的授權時間 */
+    authTime: (t: Trade, v: number | string) => { authTimes.set(t, typeof v === 'number' ? taipei(v) : v); },
+    /** 同一個商店的另一筆付款，不是我們的訂單 */
+    stranger: (like: Trade) => pay(checkout(`${hosts.pay}/Cashier/AioCheckOut/V5`, signed({ ...like.fields, MerchantTradeNo: `SHOP${++serial}`, MerchantTradeDate: taipei(now()) }))),
     /** 這個手機條碼不存在 */
     noBarcode: (code: string) => { unknown.add(code); },
     treasury: (how: 'ok' | 'down') => { treasury = how; },

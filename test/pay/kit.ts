@@ -17,7 +17,8 @@ export type Pay = { handle(request: Request): Promise<Response>; sweep(): Promis
 type Deps = { identify(r: Request): Promise<Account | null>; quota(id: string): { flush(): Promise<boolean> }; deps: { now: () => number; fetch: typeof fetch } };
 export type PayModule = { payConfig(env: Env): Config | null; createPay(env: object): Pay };
 // 路徑放變數：檔案還沒有時是各條檢查失敗，不是整個檔案載入失敗
-const MODULE: string = new URL('../../src/pay/index.ts', import.meta.url).href;
+// PAY_MODULE、PAY_SQL：換成故意改壞的副本，看檢查抓不抓得到
+const MODULE: string = process.env.PAY_MODULE ?? new URL('../../src/pay/index.ts', import.meta.url).href;
 export const load = async () => (await import(MODULE)) as unknown as PayModule;
 
 export const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR, PRICE = 129;
@@ -91,8 +92,10 @@ export type Browser = ReturnType<typeof browser>;
 
 // ── 資料庫 ──
 /** 停在提交前用的鎖，每張表一把 */
-const GATES = { credits: 9001, orders: 9002, accounts: 9003, interviews: 9004 } as const;
+const GATES = { credits: 9001, orders: 9002, accounts: 9003, interviews: 9004, pay_barcode_checks: 9005 } as const;
 const moved = new URL('../../db/0002_pay.sql', import.meta.url), proposal = new URL('./0002_pay.sql', import.meta.url);
+/** test/pay 裡有提案就先用提案；總控搬進 db/ 之後把提案拿掉 */
+const schema = process.env.PAY_SQL ?? (existsSync(proposal) ? proposal : moved);
 /** 帳號 ow_test_ops 是一位營運人員的登入帳號 */
 export const OPS = 'ow_test_ops';
 
@@ -102,7 +105,7 @@ export async function openPay() {
   const cluster = await openPostgres();
   try {
     const bench: Bench = await cluster.make({ now }), root = bench.root;
-    const text = await readFile(existsSync(moved) ? moved : proposal, 'utf8');
+    const text = await readFile(schema, 'utf8');
     await root.begin(async (tx) => { await tx`set local role ow_boss`; await tx.unsafe(text); });
     const { port, pass: secret } = root.options as unknown as { port: number[]; pass: unknown };
     const pass = String(typeof secret === 'function' ? await secret() : secret);
@@ -111,6 +114,7 @@ export async function openPay() {
       create constraint trigger zz_gate after insert on ow.credits deferrable initially deferred for each row execute function public.test_gate(${GATES.credits});
       create constraint trigger zz_gate after insert or update on ow.orders deferrable initially deferred for each row execute function public.test_gate(${GATES.orders});
       create constraint trigger zz_gate after insert on ow.interviews deferrable initially deferred for each row execute function public.test_gate(${GATES.interviews});
+      create constraint trigger zz_gate after insert on ow.pay_barcode_checks deferrable initially deferred for each row execute function public.test_gate(${GATES.pay_barcode_checks});
       create constraint trigger zz_gate after delete on ow.accounts deferrable initially deferred for each row execute function public.test_gate(${GATES.accounts})`);
     const url = (user: string) => `postgres://${user}:${pass}@127.0.0.1:${port[0]}/ow`;
     return { bench, root, clock, url, close: async () => { await bench.close?.(); await cluster.close(); } };
@@ -307,7 +311,7 @@ async function quiet({ root }: Pg) {
   await root`update ow.pay_invoices set status = 'none' where status = 'todo'`;
   await root`update ow.pay_invoices i set status = 'void' from ow.orders o where o.id = i.order_id and i.status = 'issued' and o.status = 'refunded'`;
   await root`update ow.orders set status = 'paid', ecpay_no = coalesce(ecpay_no, 'Q' || left(md5(id::text), 19)), paid_at = coalesce(paid_at, created_at) where status not in ('paid', 'refunded')`;
-  await root`update ow.pay_state set swept_at = null, paused_until = null`;
+  await root`update ow.pay_state set swept_at = null, paused_until = null, barcode_paused_until = null`;
 }
 /** 一個檔案一台資料庫。回傳的 check：開一個帳號與一個綠界替身，做完再核對一次 */
 export function suite() {
