@@ -176,23 +176,27 @@ export async function openPostgres() {
     // ── 資料庫：模組的每個交易都經過這裡 ──
     let mode: 'ok' | 'error' | 'hang' = 'ok', calls = 0, active = 0;
     let gate = Promise.resolve(), openGate = () => {}, turn: Promise<void> = Promise.resolve();
-    let holding: { hit(): void; commit: Promise<boolean> } | undefined, crowd: (() => Promise<void>) | undefined;
+    let holding: { hit(): void; commit: Promise<boolean | 'silent'> } | undefined, crowd: (() => Promise<void>) | undefined;
 
     async function inPostgres(life: Life, options: string, body: (tx: postgres.TransactionSql) => unknown): Promise<unknown> {
       if (mode === 'error') throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), { code: 'ECONNREFUSED' });
       if (life.dead) return never();
       active++;
       try {
-        return await pool.begin(options, async (tx) => {
+        let silent = false;
+        const result: unknown = await pool.begin(options, async (tx) => {
           await tx.unsafe(`set local test.now = '${new Date(now()).toISOString()}'`);
           const got = await body(tx), value: unknown = Array.isArray(got) ? await Promise.all(got) : got;
           const wrote = holding && (await tx`select pg_current_xact_id_if_assigned() is not null as yes`)[0]!.yes;
           const held = wrote ? holding : undefined;
-          let commit = !life.dead;
+          let commit: boolean | 'silent' = !life.dead;
           if (held) { holding = undefined; held.hit(); commit = await held.commit; }
           if (!commit) throw Object.assign(new Error('write CONNECTION_CLOSED'), { code: 'CONNECTION_CLOSED' });
+          silent = commit === 'silent';
           return value;
         });
+        if (silent) throw Object.assign(new Error('write CONNECTION_CLOSED'), { code: 'CONNECTION_CLOSED' });
+        return result;
       } finally { active--; }
     }
     async function transact(life: Life, options: string, body: (tx: postgres.TransactionSql) => unknown): Promise<unknown> {
@@ -234,11 +238,13 @@ export async function openPostgres() {
     /** 下一個有寫東西的交易停在提交前，由測試決定要不要提交 */
     function hold() {
       assert.equal(holding, undefined, '前一個還沒攔到');
-      const hit = Promise.withResolvers<void>(), verdict = Promise.withResolvers<boolean>();
+      const hit = Promise.withResolvers<void>(), verdict = Promise.withResolvers<boolean | 'silent'>();
       holding = { hit: hit.resolve, commit: verdict.promise };
       return {
         reached: () => within(hit.promise, '交易寫好、準備提交', 3000),
         commit: () => verdict.resolve(true),
+        /** 提交了，但對方收到的是斷線 */
+        commitSilently: () => verdict.resolve('silent'),
         /** 沒提交就斷線；還沒攔到的話就不攔了 */
         abort: () => { holding = undefined; verdict.resolve(false); },
       };
@@ -256,13 +262,14 @@ export async function openPostgres() {
     }
 
     // ── 物件 ──
-    let siteDown = false, siteLoses = false, siteCrowd: (() => Promise<void>) | undefined, siteData = blank();
+    let siteDown = false, siteLoses = false, siteCalls = 0, siteCrowd: (() => Promise<void>) | undefined, siteData = blank();
     const bootSite = (): Running<SiteObject> => {
       const life = newLife();
       return { life, target: makeSite({ store: storeOn(siteData, life), sql: sqlFor(life), now: clock, ...(globalMicros === undefined ? {} : { globalMicros }) }) };
     };
     let site = bootSite();
     const siteStub = remote(() => site, async (_, call) => {
+      siteCalls++;
       if (siteDown) throw new Error('Network connection lost.');
       await siteCrowd?.();
       const value = await call();
@@ -271,10 +278,12 @@ export async function openPostgres() {
     });
 
     const datas = new Map<string, Data>(), objects = new Map<string, Running<AccountObject>>(), spare: Running<AccountObject>[] = [];
+    /** 這幾個帳號物件的時鐘比別人快多少 */
+    const ahead = new Map<string, number>();
     function bootAccount(id: string): Running<AccountObject> {
       const data = datas.get(id) ?? blank(), life = newLife();
       datas.set(id, data);
-      return { life, target: makeAccount({ id, store: storeOn(data, life), sql: sqlFor(life), now: clock, site: siteStub, ...(perAccountMicros === undefined ? {} : { perAccountMicros }) }) };
+      return { life, target: makeAccount({ id, store: storeOn(data, life), sql: sqlFor(life), now: () => seen + (ahead.get(id) ?? 0), site: siteStub, ...(perAccountMicros === undefined ? {} : { perAccountMicros }) }) };
     }
     const running = (id: string) => objects.get(id) ?? objects.set(id, bootAccount(id)).get(id)!;
     const at = (id: string) => remote(() => { tick(); return running(id); });
@@ -338,6 +347,14 @@ export async function openPostgres() {
       },
       /** 帳號物件、全站物件儲存裡的所有東西 */
       stored: (a: Account) => JSON.stringify([[...datas.get(a.id)?.map ?? []], [...siteData.map]]),
+      /** 兩個儲存各有幾個鍵 */
+      storedKeys: (a: Account) => [datas.get(a.id)?.map.size ?? 0, siteData.map.size],
+      siteCalls: () => siteCalls,
+      clockAhead: (a: Account, ms: number) => { ahead.set(a.id, ms); },
+      /** 鬧鐘響：平台先清掉鬧鐘，再叫物件補做 */
+      async ring(a: Account) { tick(); datas.get(a.id)!.alarm = null; await running(a.id).target.flush(); },
+      /** 共用同一個物件的登入模組：設鬧鐘、存自己的東西 */
+      neighbour: (a: Account): Store => storeOn(datas.get(a.id)!, newLife()),
       alarm: (a: Account) => datas.get(a.id)?.alarm ?? null,
       /** 期間對全站物件的呼叫都做完了，但回覆遺失 */
       async losingSiteReplies<T>(work: () => Promise<T>): Promise<Outcome<T>> {
