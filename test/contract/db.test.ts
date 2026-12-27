@@ -233,15 +233,6 @@ test('場次帳：網站不能自己加場次，一次只能扣 1', async () => 
   }
 });
 
-test('場次帳：同一場只扣一次', async () => {
-  const c = await seed();
-  const charge = () => as('ow_app', c.id, (tx) => tx`insert into ow.credits (account_id, delta, interview_id) values (${c.id}, -1, ${c.interview})`);
-  await charge();
-  await denied(charge(), '第二次扣');
-  const [r] = await sql`select sum(delta)::int as n from ow.credits where account_id = ${c.id}`;
-  assert.equal(r!.n, 4);
-});
-
 test('場次帳：兩個帳號用同一個 id，各扣各的', async () => {
   const one = await seed(), two = await seed(), id = randomUUID();
   for (const w of [one, two]) await sql`insert into ow.interviews (id, account_id, kind) values (${id}, ${w.id}, 'interview')`;
@@ -250,7 +241,7 @@ test('場次帳：兩個帳號用同一個 id，各扣各的', async () => {
   assert.deepEqual(rows.map((r) => r.n), [4, 4]);
 });
 
-test('場次帳：30 個並行扣場只成功一次', async () => {
+test('場次帳：同一場只扣一次，30 個並行扣場只成功一次', async () => {
   const c = await seed();
   const many = postgres({ ...connection, max: 30, onnotice: () => {} });
   try {
@@ -289,7 +280,7 @@ test('管理指令：ow_admin 看得到所有帳號、能加場次與退款、�
     assert.equal((await tx`select id from ow.accounts where id in (${A.id}, ${B.id})`).length, 2);
     await tx`insert into ow.credits (account_id, delta) values (${B.id}, 10)`;
     assert.equal((await tx`update ow.accounts set disabled_at = now() where id = ${B.id} returning 1`).length, 1);
-    await tx`insert into ow.audit (account_id, action) values (${B.id}, 'admin')`;
+    await tx`insert into ow.audit (account_id, action) values (${B.id}, 'disable')`;
   });
   await sql`update ow.accounts set disabled_at = null where id = ${B.id}`;
 });
@@ -334,6 +325,18 @@ test('刪除帳號：全站每天的費用總數不變，deleted_spend 只留日
   const who = await sql`select a.attname from pg_attribute a where a.attrelid = 'ow.deleted_spend'::regclass and a.attnum > 0 and not a.attisdropped
     and (a.atttypid = 'uuid'::regtype or a.attname in ('account_id', 'email', 'google_sub'))`;
   assert.deepEqual(who.map((r) => r.attname), []);
+});
+
+test('刪除後才到的費用：ow.add_deleted_spend 加進台灣當天，只能往上加', async () => {
+  const total = async () => (await sql`select coalesce(sum(micros), 0)::int as n from ow.deleted_spend
+    where day = (now() at time zone 'Asia/Taipei')::date`)[0]!.n as number;
+  const add = (n: number) => as('ow_app', randomUUID(), (tx) => tx`select ow.add_deleted_spend(${n})`);
+  const before = await total();
+  await add(30);
+  await add(12);
+  assert.equal(await total(), before + 42);
+  await denied(add(-42), '負數會讓全站總數少算');
+  assert.equal(await total(), before + 42);
 });
 
 test('刪除帳號：沒有身分時呼叫不會刪到任何東西', async () => {

@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AUTH_STATE_MS } from '../../../src/contract.ts';
-import { clock, isError,within, type AuthHarness, type MakeAuth } from '../harness.ts';
+import { clock, isError, within, type AuthHarness, type MakeAuth } from '../harness.ts';
 import { BASE, getCode, newUser, pkce, post, signIn, startUrl, tokens } from '../signin.ts';
 
 export function authContract(make: MakeAuth) {
@@ -79,9 +79,7 @@ export function authContract(make: MakeAuth) {
     }
   });
 
-  run('HTTP token：verifier 不對拿不到', async (h) => {
-    const a = await getCode(send(h), h.approveGoogle, newUser());
-    await isError(await exchange(h, a.code, pkce().verifier), 'bad_request');
+  run('HTTP token：別人的 verifier 或沒帶 verifier 拿不到', async (h) => {
     const b = await getCode(send(h), h.approveGoogle, newUser());
     const c = await getCode(send(h), h.approveGoogle, newUser());
     await isError(await exchange(h, b.code, c.verifier), 'bad_request');

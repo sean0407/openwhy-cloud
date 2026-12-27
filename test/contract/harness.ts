@@ -41,7 +41,11 @@ export type QuotaHarness = {
   left(a: Account): Promise<number>;
   /** 已記下的費用（百萬分之一美元） */
   spent(a: Account): Promise<number>;
+  /** 資料庫裡全站「今天（台灣，照 now）」的費用：spend＋deleted_spend */
+  siteSpent(): Promise<number>;
   disable(accountId: string): Promise<void>;
+  /** 刪除帳號（DELETE /v1/me 走到的那條路） */
+  remove(accountId: string): Promise<void>;
   audit(): Promise<AuditEntry[]>;
   /** 把等著補做的事做完 */
   flush(): Promise<void>;

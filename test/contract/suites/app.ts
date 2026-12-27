@@ -183,6 +183,26 @@ export function appContract(make: MakeApp) {
     await isError(await say(h, other.u.access, other.id), 'spend_limit');
   }, { globalMicros: 1 });
 
+  run('刪除帳號後才結束的回答，費用仍算進全站', async ({ h, ai }) => {
+    const { u, id } = await opened(h), other = await opened(h);
+    let finish!: () => void;
+    ai(async () => new Response(new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(start + textDelta('partial')));
+        finish = () => { c.enqueue(new TextEncoder().encode(done)); c.close(); };
+      },
+    }), { headers: { 'content-type': 'text/event-stream' } }));
+    const r = reading(await say(h, u.access, id));
+    await r.until('partial');
+    await h.flush();
+    assert.equal((await call(h, 'DELETE', '/v1/me', u.access, { confirm: u.email })).status, 204);
+    finish();
+    await r.all();
+    await h.flush();
+    ai(async () => new Response(SSE, { headers: { 'content-type': 'text/event-stream' } }));
+    await isError(await say(h, other.u.access, other.id), 'spend_limit');
+  }, { globalMicros: 1 });
+
   run('audit：管理加場次、登入、扣場、登出、刪除都有紀錄，內容不含題目', async ({ h }) => {
     const { u, id } = await opened(h);
     await (await say(h, u.access, id)).text();

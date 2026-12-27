@@ -12,14 +12,15 @@ const grant: Grant = { interview: '11111111-1111-4111-8111-111111111111', accoun
 const body: Checked = { model: MODELS[0]!, max_tokens: 256, stream: true, system: 'sys', messages: [{ role: 'user', content: QUESTION }] };
 
 function spy(over: Partial<Quota>) {
-  const calls = { allow: 0, firstText: 0, settle: [] as Usage[] };
+  // settle 只收「用量不是 null」的；每一次 settle（含 null）另記在 settled
+  const calls = { allow: [] as string[], firstText: 0, settle: [] as Usage[], settled: [] as { call: string; usage: Usage | null }[] };
   const quota: Quota = {
     open: async () => assert.fail('relay 不該呼叫 open'),
     end: async () => assert.fail('relay 不該呼叫 end'),
     grant: async () => assert.fail('relay 不該呼叫 grant'),
-    allow: async (g) => { assert.deepEqual(g, grant); calls.allow++; await over.allow?.(g); },
+    allow: async (g, call) => { assert.deepEqual(g, grant); assert.ok(typeof call === 'string' && call.length >= 16, `call ${call}`); calls.allow.push(call); await over.allow?.(g, call); },
     firstText: async (g) => { assert.deepEqual(g, grant); calls.firstText++; await over.firstText?.(g); },
-    settle: async (g, u) => { assert.deepEqual(g, grant); calls.settle.push(u); },
+    settle: async (g, call, u) => { assert.deepEqual(g, grant); calls.settled.push({ call, usage: u }); if (u) calls.settle.push(u); },
   };
   return { quota, calls };
 }
@@ -55,14 +56,14 @@ export function relayContract(make: MakeRelay) {
     assert.ok(sent.headers.get('anthropic-version'));
     assert.deepEqual(JSON.parse(ai.state.bodies[0]!), body);
     assert.ok(!ai.state.bodies[0]!.includes(KEY));
-    assert.equal(s.calls.allow, 1);
+    assert.equal(s.calls.allow.length, 1);
   });
 
   run('allow 和送往 AI 同時進行；查完才放第一個字', async () => {
     const ai = upstream(), gate = deferred(), s = await setup(ai.fetch, { allow: () => gate.promise });
     const sending = send(s);
     await within(ai.called, 'allow 還沒回來就要先送往 AI');
-    assert.equal(s.calls.allow, 1);
+    assert.equal(s.calls.allow.length, 1);
     ai.push(start + textDelta('FIRST-WORD'));
     let early = '';
     const read = sending.then(async (res) => { const r = reading(res); await r.until('FIRST-WORD'); return r; });
@@ -100,7 +101,7 @@ export function relayContract(make: MakeRelay) {
         assert.equal(s.calls.firstText, 0);
         await until(() => s.calls.settle.length > 0, '被中止的那一次也要記費用');
         await sleep(30);
-        assert.equal(s.calls.settle.length, 1);
+        assert.deepEqual(s.calls.settled.map((x) => x.call), s.calls.allow, '同一題的 settle 帶同一個 call');
         const u = s.calls.settle[0]!;
         // AI 還沒回報用量時，輸入至少是送出位元組數的一半
         if (silent) assert.ok(u.input >= Math.floor(Buffer.byteLength(ai.state.bodies[0]!) / 2), `input ${u.input}`);
@@ -182,12 +183,39 @@ export function relayContract(make: MakeRelay) {
     await until(() => s.calls.settle.length > 0, 'settle');
     await sleep(30);
     assert.equal(s.calls.settle.length, 1);
-    assert.deepEqual(s.calls.settle[0], { model: MODELS[0], input: 111, output: 444, cacheRead: 222, cacheWrite: 333, micros: 5517 });
+    assert.deepEqual(s.calls.settled, [{ call: s.calls.allow[0], usage: { model: MODELS[0], input: 111, output: 444, cacheRead: 222, cacheWrite: 333, micros: 5517 } }]);
+  });
+
+  run('每一題的 call 都不同，各自 settle', async () => {
+    const answers = [upstream(), upstream()];
+    let n = 0;
+    const s = await setup((r) => answers[n++]!.fetch(r));
+    for (const ai of answers) {
+      const sending = send(s);
+      await within(ai.called, '送往 AI');
+      ai.push(start + done); ai.close();
+      await reading(await within(sending, '回應')).all();
+    }
+    await until(() => s.calls.settled.length === 2, 'settle');
+    assert.equal(new Set(s.calls.allow).size, 2);
+    assert.deepEqual(s.calls.settled.map((x) => x.call).sort(), [...s.calls.allow].sort());
+  });
+
+  run('送往 AI 之前 App 就斷線：不送、不記費用', async () => {
+    let fetched = 0;
+    const s = await setup(async () => { fetched++; return new Response(start + done); });
+    const c = new AbortController();
+    c.abort();
+    await within(send(s, c.signal).then(async (res) => { await res.body?.cancel(); }, () => {}), 'send');
+    await sleep(30);
+    assert.equal(fetched, 0);
+    assert.equal(s.calls.settle.length, 0);
+    // 有 allow 就一定要 settle（null）
+    assert.deepEqual(s.calls.settled.map((x) => x.call), s.calls.allow);
   });
 
   // 金額是照單價手算的；haiku 在輸入＋快取讀＋快取寫到 100000 時換價
   for (const [name, model, [input, cacheRead, cacheWrite], micros] of [
-    ['sonnet', 'claude-sonnet-5-6', [111, 222, 333], 5517],
     ['haiku', 'claude-haiku-5-5', [111, 222, 333], 277],
     ['haiku 99999', 'claude-haiku-5-5', [98_999, 500, 500], 10_190],
     ['haiku 100000', 'claude-haiku-5-5', [99_000, 500, 500], 50_948],
@@ -245,6 +273,22 @@ export function relayContract(make: MakeRelay) {
     const u = s.calls.settle[0]!;
     assert.equal(u.input, 111);
     assert.ok(u.output >= 750 && u.output <= 800, `output ${u.output}`);
+    assert.equal(u.micros, costMicros(u.model, u));
+  });
+
+  run('沒給完整用量：思考與 JSON 片段也算進輸出', async () => {
+    const ai = upstream(), s = await setup(ai.fetch), c = new AbortController();
+    const sending = send(s, c.signal);
+    await within(ai.called, '送往 AI');
+    const thought = '想'.repeat(200), json = 'j'.repeat(600); // 各 600 位元組
+    const events = start + thinkingDelta(thought) + ev('content_block_delta', { index: 1, delta: { type: 'input_json_delta', partial_json: json } });
+    ai.push(events);
+    const r = reading(await within(sending, '回應'));
+    await r.until(events);
+    await r.reader.cancel();
+    await until(() => s.calls.settle.length > 0, 'settle');
+    const u = s.calls.settle[0]!;
+    assert.ok(u.output >= 600 && u.output <= 650, `output ${u.output}`);
     assert.equal(u.micros, costMicros(u.model, u));
   });
 
@@ -318,14 +362,11 @@ export function relayContract(make: MakeRelay) {
       for (const secret of [KEY, QUESTION, 'UPSTREAM-SECRET']) assert.ok(!seen.includes(secret), seen);
       assert.equal(s.calls.firstText, 0);
       await sleep(30);
-      if (name.startsWith('AI 回')) {
-        // AI 明確拒絕：不記
-        assert.equal(s.calls.settle.reduce((n, u) => n + costMicros(u.model, u), 0), 0);
-      } else {
-        // 連不上不算明確拒絕：可能已經送到了，往高估
-        assert.equal(s.calls.settle.length, 1);
-        assert.ok(s.calls.settle[0]!.input > 0);
-      }
+      assert.deepEqual(s.calls.settled.map((x) => x.call), s.calls.allow);
+      assert.equal(s.calls.settled.length, 1);
+      // AI 明確拒絕：settle(null)。連不上可能已經送到了：往高估
+      if (name.startsWith('AI 回')) assert.equal(s.calls.settled[0]!.usage, null);
+      else assert.ok(s.calls.settled[0]!.usage!.input > 0 && s.calls.settled[0]!.usage!.micros > 0);
     });
   }
 }

@@ -30,12 +30,12 @@ export interface Quota {
   open(a: Account, id: string, kind: Kind): Promise<{ grant: Grant; charged: boolean }>;
   /** 用 id 找開著的場次；不查資料庫；沒有或不是自己的丟 404，已結束或到期丟 409 */
   grant(a: Account, id: string): Promise<Grant>;
-  /** 每題呼叫；不查資料庫；不行就丟 ApiError */
-  allow(g: Grant): Promise<void>;
+  /** 每題呼叫，call 是這一題自己的隨機編號；不查資料庫；不行就丟 ApiError */
+  allow(g: Grant, call: string): Promise<void>;
   /** 扣場；可重複呼叫，只算一次；失敗要能補做，不擋住文字 */
   firstText(g: Grant): Promise<void>;
-  /** 記費用；在回應結束後做 */
-  settle(g: Grant, usage: Usage): Promise<void>;
+  /** 每次 allow（包括被拒的）剛好一次；null＝不記費用；同一個 call 重送不重複算 */
+  settle(g: Grant, call: string, usage: Usage | null): Promise<void>;
   end(a: Account, id: string): Promise<{ charged: boolean }>;
 }
 
@@ -125,4 +125,6 @@ export type AuditEntry = { account: string | null; action: AuditAction };
 /** 「每天」以台灣時間計 */
 export const DAY_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
 export const INTERVIEW_MS = 4 * 60 * 60 * 1000;
+/** allow 後這麼久還沒 settle，就當作 Worker 中斷，不再占用場次 */
+export const CALL_MS = 10 * 60 * 1000;
 export const CODE_MS = 60 * 1000;
