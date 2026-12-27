@@ -48,13 +48,27 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
     return i;
   }
 
-  /** 扣場，只算一次。第一個 await 之前就在記憶體裡扣好，呼叫端不必等。 */
+  /** 還能再用幾場。在 query 裡呼叫。 */
+  function free(account: string) {
+    // 結束後仍占著的有兩種：扣了但還沒寫進場次帳、還有請求在途（可能會扣）
+    const paid = new Set(db.tables.credits.filter((c) => c.account === account).map((c) => c.interview));
+    const held = [...db.memory.get(account)!.interviews].filter(([key, i]) => i.kind === 'interview' && !paid.has(key) && (i.charged || isOpen(i) || isUnderway(i))).length;
+    return db.left(account) - held;
+  }
+
+  /** 扣場，只算一次。還占著的在第一個 await 之前就在記憶體裡扣好，呼叫端不必等。 */
   async function charge(g: Grant) {
     const i = db.memory.get(g.account)?.interviews.get(g.interview);
     // 不看是否已結束：文字已經出去了，不然問完馬上結束就不用扣
     if (!i || i.kind !== 'interview' || i.charged) return;
-    i.charged = true;
+    // 占用已經釋放的，那一場的額度可能已經給了別場：要在同一個交易裡看還夠不夠，不夠就不扣
+    const late = !isOpen(i) && !isUnderway(i);
+    if (!late) i.charged = true;
     await db.write(g.account, () => {
+      if (late) {
+        if (i.charged || free(g.account) < 1) return;
+        i.charged = true;
+      }
       db.tables.credits.push({ account: g.account, delta: -1, interview: g.interview });
       db.tables.interviews.find((r) => r.account === g.account && r.id === g.interview)!.chargedAt = now();
       db.tables.audit.push({ account: g.account, action: 'charge' });
@@ -76,10 +90,7 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
         const prep = open.filter((i) => i.kind === 'prep').length;
         if (kind === 'prep' ? prep >= MAX_OPEN_PREP : open.length - prep >= MAX_OPEN_INTERVIEWS) throw new ApiError('conflict');
         if (kind === 'interview') {
-          // 結束後仍占著的有兩種：扣了但還沒寫進場次帳、還有請求在途（可能會扣）
-          const paid = new Set(db.tables.credits.filter((c) => c.account === a.id).map((c) => c.interview));
-          const held = [...interviews].filter(([key, i]) => i.kind === 'interview' && !paid.has(key) && (i.charged || isOpen(i) || isUnderway(i))).length;
-          if (db.left(a.id) - held < 1) throw new ApiError('no_interviews_left');
+          if (free(a.id) < 1) throw new ApiError('no_interviews_left');
         } else {
           const used = all.filter((i) => i.kind === kind && dayOf(i.startedAt) === dayOf(now())).length;
           if (used >= (kind === 'prep' ? PREP_PER_DAY : PRACTICE_PER_DAY)) throw new ApiError('no_interviews_left');
