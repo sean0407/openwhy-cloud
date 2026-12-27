@@ -1,9 +1,10 @@
 // 替身共用的狀態：假的資料庫（tables）和每個帳號的記憶體狀態（memory，對應 Durable Object）。
 import { randomUUID } from 'node:crypto';
-import { DAY_UTC_OFFSET_MS, type AuditEntry, type Kind } from '../contract.ts';
+import { ApiError, DAY_UTC_OFFSET_MS, type AuditEntry, type Kind } from '../contract.ts';
 import type { DbControl, Now } from '../../test/contract/harness.ts';
 
-export type Interview = { kind: Kind; startedAt: number; ended: boolean; charged: boolean };
+/** 還沒 settle 的請求數：underway＝allow 過，denied＝被 allow 拒絕 */
+export type Interview = { kind: Kind; startedAt: number; ended: boolean; charged: boolean; underway: number; denied: number };
 
 export type Memory = {
   email: string;
@@ -30,6 +31,7 @@ export function makeDb(now: Now) {
     credits: [] as { account: string; delta: number; interview: string | null }[],
     spend: [] as { account: string; day: string; micros: number }[],
     audit: [] as AuditEntry[],
+    deletedSpend: new Map<string, number>(),
   };
   const memory = new Map<string, Memory>();
 
@@ -41,7 +43,7 @@ export function makeDb(now: Now) {
   async function query<T>(work: () => T): Promise<T> {
     calls++;
     do await gate; while (mode === 'hang');
-    if (mode === 'error') throw new Error('假的資料庫：連不上');
+    if (mode === 'error') throw new ApiError('unavailable');
     return work();
   }
 
@@ -96,6 +98,7 @@ export function makeDb(now: Now) {
   const remove = (id: string) => query(() => {
     if (!tables.accounts.delete(id)) return;
     memory.delete(id);
+    for (const s of tables.spend) if (s.account === id) tables.deletedSpend.set(s.day, (tables.deletedSpend.get(s.day) ?? 0) + s.micros);
     for (const name of ['logins', 'interviews', 'credits', 'spend', 'audit'] as const) {
       const rows: { account: string | null }[] = tables[name];
       rows.splice(0, rows.length, ...rows.filter((r) => r.account !== id));

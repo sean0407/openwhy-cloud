@@ -18,7 +18,7 @@ function check(body: Record<string, unknown>, kind: Kind): Checked {
 }
 
 export const makeApp: MakeApp = async (o) => {
-  const db = makeDb(o.now), login = authOn(db, o.now), { quota, find, site } = quotaOn(db, o);
+  const db = makeDb(o.now), login = authOn(db, o.now), { quota, site } = quotaOn(db, o);
   const relay = await makeRelay({ now: o.now, quota, fetch: o.fetch, apiKey: o.apiKey });
 
   async function route(request: Request): Promise<Response> {
@@ -44,7 +44,7 @@ export const makeApp: MakeApp = async (o) => {
       return Response.json({ id, kind, state: 'open', charged });
     }
     if (tail === '/end') return Response.json({ id, state: 'ended', ...await quota.end(me, id) });
-    const grant = find(me.id, id);
+    const grant = await quota.grant(me, id);
     return relay.send(grant, check(await readObject(request), grant.kind), request.signal);
   }
 
@@ -54,6 +54,7 @@ export const makeApp: MakeApp = async (o) => {
     addCredits: (account, delta) => db.query(() => {
       if (!db.tables.accounts.has(account)) throw new Error('沒有這個帳號');
       db.tables.credits.push({ account, delta, interview: null });
+      db.tables.audit.push({ account, action: 'admin' });
     }),
     disable: db.disable,
     spent: async (account) => db.spent(account),

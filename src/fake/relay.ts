@@ -1,11 +1,9 @@
-import { ApiError, STREAM_ERROR, type Usage } from '../contract.ts';
+import { ApiError, costMicros, ESTIMATE_BYTES_PER_TOKEN, ESTIMATE_IMAGE_TOKENS, STREAM_ERROR, type Checked, type Usage } from '../contract.ts';
 import type { MakeRelay } from '../../test/contract/harness.ts';
 
-/** 每個 token 幾 micros。只給替身用的假價格，正式價格由 src/relay/ 決定。 */
-const PRICE = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 };
-
 type AiUsage = { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
-type AiEvent = { type?: string; message?: { usage?: AiUsage }; usage?: AiUsage; delta?: { type?: string; text?: string } };
+type AiEvent = { type?: string; message?: { usage?: AiUsage }; usage?: AiUsage; delta?: { type?: string; text?: string; thinking?: string; partial_json?: string } };
+type Block = { type?: string; source?: { type?: string; data?: unknown }; content?: unknown } | null;
 
 function parse(event: string): AiEvent {
   if (/^event: ?error\r?$/m.test(event)) return { type: 'error' };
@@ -13,25 +11,53 @@ function parse(event: string): AiEvent {
   try { return (JSON.parse(data) as AiEvent | null) ?? {}; } catch { return {}; }
 }
 
+const bytes = (s: string) => new TextEncoder().encode(s).length;
+
+/** 只認真的會被當成圖片的位置，別處長得像圖片的內容照文字算 */
+const images = (content: unknown): Block[] => (Array.isArray(content) ? (content as Block[]) : [])
+  .flatMap((b) => (b?.type === 'image' ? [b] : b?.type === 'tool_result' ? images(b.content) : []));
+
+function estimateInput(body: Checked, sent: string): number {
+  const all = (body.messages as Block[]).flatMap((m) => images(m?.content));
+  const base64 = all.reduce((n, b) => n + (b?.source?.type === 'base64' && typeof b.source.data === 'string' ? bytes(b.source.data) : 0), 0);
+  return Math.ceil((bytes(sent) - base64) / ESTIMATE_BYTES_PER_TOKEN) + all.length * ESTIMATE_IMAGE_TOKENS;
+}
+
 export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
   async send(g, body, signal) {
     const stop = new AbortController(), abort = () => stop.abort();
-    if (signal.aborted) abort(); else signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) throw new ApiError('ai_failed'); // 還沒送出，不用記費用
+    signal.addEventListener('abort', abort, { once: true });
+
+    const sent = JSON.stringify(body);
+    const usage: Usage = { model: body.model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, micros: 0 };
+    let inputKnown = false, outputKnown = false, complete = false, received = 0, settled = false;
+    /** 每次送出都剛好 settle 一次；refused＝AI 明確拒絕，用量是 0，但仍要告訴 quota 這一題結束了 */
+    const settle = (refused = false) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', abort);
+      if (!refused) {
+        if (!inputKnown) usage.input = estimateInput(body, sent);
+        if (!complete || !outputKnown) usage.output = Math.max(usage.output, Math.ceil(received / ESTIMATE_BYTES_PER_TOKEN));
+      }
+      usage.micros = costMicros(usage.model, usage);
+      quota.settle(g, { ...usage }).catch(() => {});
+    };
 
     const ask = async () => fetch(new Request('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify(body),
+      body: sent,
       signal: stop.signal,
     }));
     const asked = ask().catch(() => null); // 原始錯誤可能帶金鑰或題目，不往外傳
-    try { await quota.allow(g); } catch (e) { abort(); throw e; }
+    try { await quota.allow(g); } catch (e) { abort(); settle(); throw e; }
     const answer = await asked;
-    if (!answer?.ok || !answer.body) { abort(); throw new ApiError('ai_failed'); }
+    if (!answer?.ok || !answer.body) { abort(); settle(answer?.ok === false); throw new ApiError('ai_failed'); }
 
     const reader = answer.body.getReader(), decoder = new TextDecoder('utf-8', { ignoreBOM: true }), encoder = new TextEncoder();
-    const usage: Usage = { model: body.model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, micros: 0 };
-    let rest = '', complete = false, texted = false, settled = false;
+    let rest = '', texted = false;
 
     const learn = (u: AiUsage = {}) => {
       usage.input = u.input_tokens ?? usage.input;
@@ -41,13 +67,10 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
     };
     /** 正常結束、出錯、斷線都走這裡，只算一次 */
     const finish = () => {
-      if (settled) return;
-      settled = true;
       abort();
       reader.cancel().catch(() => {});
-      for (const f of [abort, finish]) signal.removeEventListener('abort', f);
-      usage.micros = Math.ceil(usage.input * PRICE.input + usage.output * PRICE.output + usage.cacheRead * PRICE.cacheRead + usage.cacheWrite * PRICE.cacheWrite);
-      quota.settle(g, usage).catch(() => {});
+      signal.removeEventListener('abort', finish);
+      settle();
     };
     if (signal.aborted) finish(); else signal.addEventListener('abort', finish, { once: true });
 
@@ -58,17 +81,20 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
           finish();
           controller.close();
         };
-        for (let sent = false; !sent;) {
+        for (let passed = false; !passed;) {
           const chunk = await reader.read().catch(() => null);
           if (!chunk || chunk.done) return close();
           rest += decoder.decode(chunk.value, { stream: true });
           // 收齊整個事件才轉送，AI 自己的 error 事件才不會漏出半段
-          for (let end; (end = /\r?\n\r?\n/.exec(rest)); sent = true) {
+          for (let end; (end = /\r?\n\r?\n/.exec(rest)); passed = true) {
             const cut = end.index + end[0].length, event = rest.slice(0, cut), data = parse(event);
             rest = rest.slice(cut);
             if (data.type === 'error') return close();
             learn(data.message?.usage);
             learn(data.usage);
+            inputKnown ||= data.message?.usage?.input_tokens != null;
+            outputKnown ||= data.usage?.output_tokens != null;
+            received += bytes(data.delta?.text ?? data.delta?.thinking ?? data.delta?.partial_json ?? '');
             if (data.type === 'message_stop') complete = true;
             if (!texted && data.type === 'content_block_delta' && data.delta?.type === 'text_delta' && data.delta.text) {
               texted = true;

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  ApiError, INTERVIEW_MS, MAX_OPEN_INTERVIEWS, MAX_OPEN_PREP, PRACTICE_PER_DAY, PREP_PER_DAY, QUESTION_WINDOW_MS, QUESTIONS_PER_WINDOW,
+  ApiError, costMicros, INTERVIEW_MS, MAX_OPEN_INTERVIEWS, MAX_OPEN_PREP, PRACTICE_PER_DAY, PREP_PER_DAY, QUESTION_WINDOW_MS, QUESTIONS_PER_WINDOW,
   SPEND_GLOBAL_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS, type Account, type Grant, type Quota,
 } from '../contract.ts';
 import type { MakeQuota, QuotaOptions } from '../../test/contract/harness.ts';
@@ -20,12 +20,22 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
     return m;
   }
 
-  /** 開著的場次的核准，只查記憶體；不是自己的、不存在回 404，已結束回 409 */
-  function find(account: string, id: string): Grant {
+  function opened(account: string, id: string): Interview {
     const i = active(account).interviews.get(id);
     if (!i) throw new ApiError('not_found');
     if (!isOpen(i)) throw new ApiError('conflict');
-    return grantOf(account, id, i);
+    return i;
+  }
+
+  function admit(g: Grant) {
+    const m = active(g.account);
+    if (opened(g.account, g.interview).kind !== g.kind) throw new ApiError('conflict');
+    if (today(m.spend) >= perAccountMicros || today(site) >= globalMicros) throw new ApiError('spend_limit');
+    m.asked = m.asked.filter((t) => t > now() - QUESTION_WINDOW_MS);
+    if (m.asked.length >= QUESTIONS_PER_WINDOW) {
+      throw new ApiError('too_fast', undefined, Math.ceil((m.asked[0]! + QUESTION_WINDOW_MS - now()) / 1000));
+    }
+    m.asked.push(now());
   }
 
   const quota: Quota = {
@@ -41,30 +51,29 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
         const prep = open.filter((i) => i.kind === 'prep').length;
         if (kind === 'prep' ? prep >= MAX_OPEN_PREP : open.length - prep >= MAX_OPEN_INTERVIEWS) throw new ApiError('conflict');
         if (kind === 'interview') {
-          // 已經扣了但還沒寫進場次帳的，結束後也要繼續占著
+          // 結束後仍占著的有兩種：扣了但還沒寫進場次帳、還有請求在途（可能會扣）
           const paid = new Set(db.tables.credits.filter((c) => c.account === a.id).map((c) => c.interview));
-          const held = [...interviews].filter(([key, i]) => i.kind === 'interview' && !paid.has(key) && (i.charged || isOpen(i))).length;
+          const held = [...interviews].filter(([key, i]) => i.kind === 'interview' && !paid.has(key) && (i.charged || isOpen(i) || i.underway > 0)).length;
           if (db.left(a.id) - held < 1) throw new ApiError('no_interviews_left');
         } else {
           const used = all.filter((i) => i.kind === kind && dayOf(i.startedAt) === dayOf(now())).length;
           if (used >= (kind === 'prep' ? PREP_PER_DAY : PRACTICE_PER_DAY)) throw new ApiError('no_interviews_left');
         }
-        const made: Interview = { kind, startedAt: now(), ended: false, charged: false };
+        const made: Interview = { kind, startedAt: now(), ended: false, charged: false, underway: 0, denied: 0 };
         interviews.set(id, made);
         db.tables.interviews.push({ account: a.id, id, kind, startedAt: made.startedAt, endedAt: null, chargedAt: null });
         return { grant: grantOf(a.id, id, made), charged: false };
       });
     },
 
+    async grant(a, id) {
+      return grantOf(a.id, id, opened(a.id, id));
+    },
+
     async allow(g) {
-      const m = active(g.account);
-      if (find(g.account, g.interview).kind !== g.kind) throw new ApiError('conflict');
-      if (today(m.spend) >= perAccountMicros || today(site) >= globalMicros) throw new ApiError('spend_limit');
-      m.asked = m.asked.filter((t) => t > now() - QUESTION_WINDOW_MS);
-      if (m.asked.length >= QUESTIONS_PER_WINDOW) {
-        throw new ApiError('too_fast', undefined, Math.ceil((m.asked[0]! + QUESTION_WINDOW_MS - now()) / 1000));
-      }
-      m.asked.push(now());
+      const i = db.memory.get(g.account)?.interviews.get(g.interview);
+      try { admit(g); } catch (e) { if (i) i.denied++; throw e; }
+      i!.underway++;
     },
 
     async firstText(g) {
@@ -79,8 +88,12 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
       });
     },
 
-    async settle(g, { micros }) {
-      const day = dayOf(now()), m = db.memory.get(g.account);
+    async settle(g, usage) {
+      const micros = costMicros(usage.model, usage), day = dayOf(now()), m = db.memory.get(g.account);
+      const i = m?.interviews.get(g.interview);
+      // 被拒的請求也會來 settle，但分不出是哪一個；先當成被拒的，才不會提早放掉還在途的
+      if (i?.denied) i.denied--; else if (i?.underway) i.underway--;
+      if (!micros) return;
       add(site, micros);
       if (!m) return;
       add(m.spend, micros);
@@ -101,7 +114,7 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
     },
   };
 
-  return { quota, find, site };
+  return { quota, site };
 }
 
 export const makeQuota: MakeQuota = async (o) => {

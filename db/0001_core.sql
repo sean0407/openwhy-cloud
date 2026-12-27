@@ -1,9 +1,13 @@
 -- 帳號、登入、場次、費用、付款關聯、稽核。約定見 CONTRACT.md「資料表」。
--- 用資料庫擁有者執行一次：psql --single-transaction -v ON_ERROR_STOP=1 -f db/0001_core.sql
--- （檔內不寫 begin/commit，測試用的驅動程式不允許。）
+--
+-- 套用方式：用資料庫擁有者執行一次，整份一個交易，任何一句失敗就全部退回：
+--   psql --single-transaction -v ON_ERROR_STOP=1 -f db/0001_core.sql
+-- 檔內不寫 begin/commit，因為測試用的驅動程式不允許；所以上面兩個參數不能省。
+--
+-- 角色一定要用這裡的 SQL 建，不要從 Neon 後台或 API 建：那樣建的角色屬於 neon_superuser，會繞過 RLS。
+-- 角色已存在時會失敗，這是故意的，不能沿用來路不明的角色。
+-- 建好後另外用 SQL 開放連線：alter role ow_app login password '…'（ow_admin 同）。密碼不進這個檔案。
 
--- 角色已存在時要失敗，不能沿用：從 Neon 後台建的角色屬於 neon_superuser，會繞過 RLS。
--- 之後另外用 `alter role … login password …` 開放連線，密碼不進這個檔案。
 create role ow_app nologin;
 create role ow_admin nologin;
 
@@ -48,6 +52,8 @@ create table ow.credits (
   interview_id uuid,
   created_at timestamptz not null default now(),
   unique (account_id, interview_id),
+  -- 同一交易裡要先寫這張再改 interviews：和刪除帳號一樣先鎖帳號，才不會互相卡死
+  foreign key (account_id, interview_id) references ow.interviews (account_id, id),
   check (interview_id is null or delta = -1)
 );
 
@@ -76,7 +82,7 @@ create index on ow.orders (account_id);
 create table ow.audit (
   id bigint generated always as identity primary key,
   account_id uuid references ow.accounts (id),
-  action text not null,
+  action text not null check (action in ('login', 'logout', 'disable', 'delete', 'charge', 'admin')),
   created_at timestamptz not null default now()
 );
 create index on ow.audit (account_id);

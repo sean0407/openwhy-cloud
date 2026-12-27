@@ -1,11 +1,10 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { ApiError, CODE_MS, type Account } from '../contract.ts';
+import { ApiError, AUTH_STATE_MS, CODE_MS, type Account } from '../contract.ts';
 import type { GoogleUser, MakeAuth, Now } from '../../test/contract/harness.ts';
 import { makeDb, type Db, type Memory } from './db.ts';
 import { errorResponse, readObject } from './http.ts';
 
 const ACCESS_MS = 15 * 60 * 1000;
-const START_MS = 10 * 60 * 1000;
 
 const secret = () => randomBytes(32).toString('base64url');
 const hash = (s: string) => createHash('sha256').update(s).digest('base64url');
@@ -16,6 +15,8 @@ function dropExpired(map: Map<string, { expiresAt: number }>, now: number) {
 
 export function authOn(db: Db, now: Now) {
   const starts = new Map<string, { challenge: string; port: number; state: string; expiresAt: number }>();
+  /** 假的 Google 發出、還沒拿來用的授權碼；不是後端保存的東西 */
+  const googleCodes = new Map<string, GoogleUser>();
   const codes = new Map<string, { user: GoogleUser; challenge: string; expiresAt: number }>();
 
   function start(url: URL): Response {
@@ -23,16 +24,33 @@ export function authOn(db: Db, now: Now) {
     if (!/^[\w-]{43}$/.test(challenge) || !/^[1-9]\d{3,4}$/.test(port) || Number(port) < 1024 || Number(port) > 65535 || !state) throw new ApiError('bad_request');
     dropExpired(starts, now());
     const id = secret();
-    starts.set(id, { challenge, port: Number(port), state, expiresAt: now() + START_MS });
+    starts.set(id, { challenge, port: Number(port), state, expiresAt: now() + AUTH_STATE_MS });
     const google = new URL('https://accounts.google.com/o/oauth2/v2/auth');
-    google.search = new URLSearchParams({ client_id: 'fake', response_type: 'code', scope: 'openid email', state: id }).toString();
+    google.search = new URLSearchParams({ client_id: 'fake', redirect_uri: `${url.origin}/v1/auth/callback`, response_type: 'code', scope: 'openid email', state: id }).toString();
     return new Response(null, { status: 302, headers: { location: google.href } });
   }
 
+  async function googleCode(user: GoogleUser): Promise<string> {
+    const code = secret();
+    googleCodes.set(code, user);
+    return code;
+  }
+
   async function approveGoogle(location: string, user: GoogleUser): Promise<Response> {
-    const id = new URL(location).searchParams.get('state') ?? '', from = starts.get(id);
+    const q = new URL(location).searchParams, back = new URL(q.get('redirect_uri')!);
+    back.search = new URLSearchParams({ code: await googleCode(user), state: q.get('state')! }).toString();
+    return handle(new Request(back, { redirect: 'manual' }));
+  }
+
+  function callback(url: URL): Response {
+    const given = url.searchParams.get('code'), id = url.searchParams.get('state');
+    if (!given || !id) throw new ApiError('bad_request');
+    const from = starts.get(id);
     starts.delete(id);
-    if (!from || from.expiresAt <= now()) return errorResponse(new ApiError('bad_request'));
+    if (!from || from.expiresAt <= now()) throw new ApiError('bad_request');
+    const user = googleCodes.get(given);
+    googleCodes.delete(given);
+    if (!user) throw new ApiError('bad_request');
     dropExpired(codes, now());
     const code = secret();
     codes.set(hash(code), { user, challenge: from.challenge, expiresAt: now() + CODE_MS });
@@ -110,6 +128,7 @@ export function authOn(db: Db, now: Now) {
     const url = new URL(request.url);
     switch (`${request.method} ${url.pathname}`) {
       case 'GET /v1/auth/start': return start(url);
+      case 'GET /v1/auth/callback': return callback(url);
       case 'POST /v1/auth/token': return token(request);
       case 'POST /v1/auth/refresh': return refresh(request);
       case 'POST /v1/auth/logout': {
@@ -122,6 +141,8 @@ export function authOn(db: Db, now: Now) {
     }
   }
 
+  const handle = (request: Request) => route(request).catch(errorResponse);
+
   return {
     auth: {
       async identify(request: Request): Promise<Account | null> {
@@ -129,14 +150,13 @@ export function authOn(db: Db, now: Now) {
         return s && { id: s.id, email: s.memory.email };
       },
     },
-    handle: (request: Request) => route(request).catch(errorResponse),
-    approveGoogle,
+    handle, approveGoogle, googleCode,
     /** 給 dump 用 */
     held: { starts, codes },
   };
 }
 
 export const makeAuth: MakeAuth = async ({ now }) => {
-  const db = makeDb(now), { auth, handle, approveGoogle } = authOn(db, now);
-  return { auth, handle, approveGoogle, disable: db.disable, remove: db.remove, audit: db.audit, db: db.control };
+  const db = makeDb(now), { auth, handle, approveGoogle, googleCode } = authOn(db, now);
+  return { auth, handle, approveGoogle, googleCode, disable: db.disable, remove: db.remove, audit: db.audit, db: db.control };
 };
