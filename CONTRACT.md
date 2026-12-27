@@ -103,8 +103,103 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 ```
 每個介面都有假的替身（`src/fake/`），和真的程式通過同一套 `test/contract/*.ts`。中途斷線也要 `settle`，用已知的用量。
 
+## 付款
+應徵者用信用卡一次付清買 1 場 `interview`，NT$129（含稅）。綠界收款並開電子發票。程式在 `src/pay/`，資料庫部分在 `db/0002_pay.sql`（還在 `test/pay/0002_pay.sql` 時是提案，未生效），檢查在 `test/pay/`。
+
+### HTTP
+| 方法與路徑 | 誰 | 送 | 回 |
+|---|---|---|---|
+| `POST /v1/pay/link` | App（Bearer） | `{lang?: "zh"｜"en"}`，多的欄位回 400 | `{url, expires_at}`；`url` 是 `<PUBLIC_BASE_URL>/pay?ticket=<43 字>&lang=…`；付款關閉時回 503 `unavailable`，訊息「付款還沒開放。」 |
+| `GET /v1/pay` | App（Bearer） | | `{open, price: 129, interviews_left, orders: [{trade_no, status, created_at, paid_at}]}`；最多 20 筆，新的在前；時間是 epoch 毫秒；關閉時照樣回，`open` 是 false |
+| `GET /pay?ticket=…` | 瀏覽器 | | 303 到 `/pay?lang=…` 並設 cookie；代碼不能用時 401 頁面。`HEAD` 與預先載入（`Sec-Purpose`）不能用掉代碼 |
+| `GET /pay` | 瀏覽器（cookie） | | 付款頁；沒有 cookie 或過期是 401 頁面，寫明付款結果不受影響、請回 App |
+| `POST /pay/buy` | 瀏覽器（cookie） | 表單 `form, lang, carrier, barcode` | 200 頁面，裡面是送往綠界的表單；填錯回 400、排程停了 503、其他不能買 409，都回付款頁並保留填的內容 |
+| `POST /pay/refund` | 瀏覽器（cookie） | 表單 `form, lang, order`（訂單 id） | 收下回 303 到 `/pay`；不能退 409、不是自己的 404、扣場還補不進去 503 |
+| `POST /pay/notify` | 綠界 | 付款結果通知，最多 20,000 位元組 | 純文字 `1|OK`；不收一律 `0|Error`，不說原因 |
+
+其他路徑與方法回 404 `not_found`（JSON）。表單最多 10,000 位元組，超過 413。
+
+### 付款頁怎麼知道是誰
+1. App 要一個連結，馬上用系統瀏覽器打開。網址裡只有一次性代碼，2 分鐘有效，沒有登入憑證、帳號編號與 Email。App 不記錄、不顯示這個網址。
+2. 第一次打開就用掉代碼，換成 cookie `__Host-ow_pay`（`HttpOnly; Secure; SameSite=Lax; Path=/`，30 分鐘），網址上的代碼同時拿掉。這個 cookie 只能看、買、退自己的付款，不能叫 `/v1/*`。
+3. 代碼與 cookie 在資料庫只存 SHA-256。一個帳號最多留 5 個，多的作廢最早到期的。停用、刪除帳號立即失效。登出 App 不會切斷已經打開的付款頁（最多 30 分鐘）：這是已知決定。
+4. 頁面最上面、付款按鈕旁、前往綠界那一頁都寫出完整的帳號 Email。場次一定加到按下付款的帳號，和刷誰的卡無關。
+5. 每個表單帶一個綁住這個 cookie 的 `form` 值，不對就 409。所以別的網站送不進來；同一個瀏覽器換了帳號，舊分頁按付款也不會買到別人的帳號。
+
+### App 怎麼知道付好了
+打開付款頁之後每 5 秒查一次 `GET /v1/pay`（最多 10 分鐘），視窗回到前景時也查一次。看到新的 `paid` 就更新剩餘場數。不用自訂網址協定，也不相信瀏覽器帶回來的結果。
+
+### 頁面
+- 繁中與英文（`lang=en` 是英文，其他是中文），錯誤與前往綠界那一頁也是；英文時送綠界 `Language=ENG`。320、375、1366 寬度可用；不靠腳本也能付款與退款。
+- 訂單是 `<li data-order="<trade_no>">`，錯誤是 `role="alert"`。狀態的字：待付款／已付款／付款失敗／已逾時／退款處理中／已退款；Waiting for payment／Paid／Payment failed／Expired／Refund in progress／Refunded。
+- 退款處理中要寫「已收到你的退款申請」，不能出現「已收到退款」這類會以為錢退好了的字。
+- 手機條碼欄位一定在第一次送來的網頁裡，用 CSS 依選項顯示，不加 `required`，不等腳本。
+- 測試環境要標明；正式環境要寫收款單位的名稱與統一編號（英文頁可以只寫統一編號）。
+- 標頭：`content-security-policy` 要有 `default-src 'none'`、`form-action 'self' <這個環境的綠界>`、`frame-ancestors 'none'`，腳本與樣式用 nonce；`cache-control: no-store`、`referrer-policy: no-referrer`、`x-content-type-options: nosniff`。Email 與使用者填的字都要跳脫。
+
+### 付款成立
+- 只有兩條路：綠界的通知，或排程查詢。兩條都先驗檢查碼與商店編號，再由 `ow.pay_paid` 核對訂單、金額、綠界編號；同一張只成立一次、只加一場。瀏覽器回來的內容一律不算。
+- `SimulatePaid=1` 回 `1|OK`，不加場次。`10300066` 是結果未定，不算失敗。文件寫明沒付成的（`10100248`、`251`、`252`、`254`、`255`、`256`）記 `failed`。
+- 待付款滿 10 分鐘開始查，每次至少隔 10 分鐘；滿一天是 `expired`。`failed` 與 `expired` 在下單 7 天內每 12 小時再查，後來付成照樣加場次。
+- 停用的帳號照加場次。帳號已刪除就沒有地方加，直接進退款處理中，由排程全額退回，不開發票。
+- 送綠界：`ChoosePayment=Credit`、`NeedExtraPaidInfo=Y`（退款要用授權單號）、`UnionPay=2`（不收銀聯）、不用 `OrderResultURL`、不帶 Email 與帳號。
+- 連綠界一律設逾時、`redirect: 'manual'`，不是 2xx 就當作沒有結果；等的時候不能開著資料庫交易。
+
+### 退款
+- 綠界的付款時間起 7 天（168 小時）內，而且那一場完全沒用過，才能全額退。用掉的先算贈送的，再照付款先後算買的。
+- 進行中，或結束、到期未滿 10 分鐘的 `interview` 會占到那一筆時先不能退（`refund_open`）：可能還有題在途會扣場。
+- 順序：先叫帳號物件 `flush()` 補寫扣場，失敗就 503、什麼都不動 → `ow.pay_refund` 拿和扣場同一把鎖，檢查並收回場次，提交 → 才去問綠界。
+- 綠界明細是「已授權」送 `N`；「要關帳」送 `E` 再 `N`；「已關帳」送 `R`；其他狀態不送。台灣時間 20:14 到 20:31 不送，留給排程。
+- 結果不明就停在 `refunding`，場次不還，由排程接著做。只有第一次就被明確拒絕、再看一次明細也沒變，才把場次加回來。排程接手後被拒，不能當作沒退。
+- 通知裡沒有授權單號就不能自動退，場次不變，請對方聯絡我們。
+
+### 發票
+- 開給個人，只有兩種：綠界載具（預設，寄到帳號 Email）與手機條碼。**不做捐贈與統一編號**，付款前寫在頁面上。要報公司帳的人目前不適用。
+- 付款成立後由排程開，失敗不影響場次。自訂編號就是訂單編號，重試不變；重試前先查，不會開兩張。
+- 退款完成才作廢；過了作廢期限（單數月 13 日）改開全額折讓。沒送過的不開；送過但不確定的先查清楚。沒有 Email 時折讓不通知（`AllowanceNotify=N`）。
+
+### 刪除帳號
+訂單留下編號、金額、狀態、時間、綠界編號、發票種類與號碼、結案紀錄，和帳號的關聯清空。Email 與手機條碼只在發票還沒開好時留著，開好或退款完成就清掉。處理中的付款、退款、發票照樣由排程做完。刪除時還沒退款的已付款場次跟著作廢，App 要在確認刪除前說明。
+
+### 排程
+- Worker 的 `scheduled` 每 10 分鐘呼叫 `sweep()`：退款處理中的 → 待付款的 → 失敗與逾時的 → 發票。
+- 訂單與發票各做到約 20 個綠界要求（做到一半的那筆做完）或 45 秒就停，剩下的下次再做，也算跑完。個別問不到、403、對不上也算；資料庫出錯不算，`done` 是 false。
+- **60 分鐘沒有跑完一次，就不能下單**；通知、看紀錄、退款照常。
+- 綠界回 403：全部停 30 分鐘。這時按退款會先收回場次，之後再送。
+- `sweep()` 回傳並記錄卡超過 24 小時的退款與發票。
+
+### 人工結案
+`ow_ops` 的人員先到綠界後台確認那一筆，再執行 `select ow.pay_close_refund('<訂單編號>', <true 已退｜false 一毛都沒退>, '<理由>', now())`。5 分鐘內剛送出的不能結；帳號已刪除的只能結「已退」。誰、何時、結果、理由寫進 `closings`，只加不改。`select * from ow.pay_stuck(now())` 看清單。一定要看到綠界後台的退款或未退款狀態才結，不能只看有沒有卡住。
+
+### 誰能做什麼
+| 身分 | 可以 |
+|---|---|
+| `ow_app`（網站） | 讀自己的訂單（讀不到 Email、手機條碼、結案紀錄，也讀不到發票表，發票狀態與號碼由 `pay_orders` 給）；`pay_orders`、`pay_link`、`pay_open`、`pay_who`、`pay_start`、`pay_refund_block`、`pay_refund`。加不了場次，寫不進付款、退款、發票結果 |
+| `ow_pay`（收款） | 沒有任何資料表權限；只能執行 `pay_paid`、`pay_unpaid`、`pay_next`、`pay_refunded`、`pay_refund_failed`、`pay_invoice_next`、`pay_invoice_done`、`pay_swept`、`pay_pause`、`pay_stuck` |
+| `ow_ops`（營運，一人一個帳號） | 只有 `pay_stuck` 與 `pay_close_refund` |
+
+資料庫另外自己守住：一張訂單的場次合計只會是 0 或 1，狀態要相符，收回後餘額不能是負的；訂單與發票不能刪，下單內容與綠界編號不能改。上鎖順序是扣場的帳號鎖 → 帳號 → 場次帳 → 訂單 → 發票。
+
+### 記錄
+一律 `[pay]` 開頭，只有我方訂單編號與代碼。不能有 Email、手機條碼、卡號、金鑰、連結代碼、cookie、綠界的原文。通知裡的編號還沒核對過，不照抄，寫「沒有這張訂單，或資料對不上」。
+
+### 設定
+`PUBLIC_BASE_URL`（https，沒有路徑）、`PAY_DATABASE_URL`、`ECPAY_MODE`、`ECPAY_MERCHANT_ID`、`ECPAY_HASH_KEY`、`ECPAY_HASH_IV`、`ECPAY_CREDIT_CHECK`、`ECPAY_INVOICE_MERCHANT_ID`、`ECPAY_INVOICE_HASH_KEY`、`ECPAY_INVOICE_HASH_IV`、`ECPAY_SELLER_NAME`、`ECPAY_SELLER_TAX_ID`（後兩個只有正式必填）。
+- 沒有任何 `ECPAY_*`：付款關閉，其他功能照常。
+- 缺一部分、寫錯或混用：付款關閉，記下變數名稱，`sweep()` 回 `done: false`；不會讓整個後端停掉。
+- `live` 只能配 `ENVIRONMENT=production`，`test` 只能配其他環境；`ENVIRONMENT` 沒寫就不開。
+- `PAY_DATABASE_URL` 的使用者不能和 `DATABASE_URL` 一樣。正式與測試一定用不同的資料庫。
+
+### 上線要做
+1. 執行 `db/0002_pay.sql`，用 SQL 開放 `ow_pay` 連線；每位營運人員一個只屬於 `ow_ops` 的帳號。
+2. `src/index.ts` 把 `/v1/pay*`、`/pay*` 接到 `handle`，`scheduled` 接到 `sweep()`，設定每 10 分鐘的 Cron。放上金鑰（secret）。
+3. 確認排程跑完一次，再開放購買；設定 `done: false` 與 `stuck` 的通知。
+4. 實測 Workers 方案夠不夠：免費方案一次 50 個對外要求、Cron CPU 10 毫秒，資料庫連線也要算。
+5. 在綠界測試環境核對文件沒寫清楚的：退刷在明細裡是不是負的金額；`10200047` 是不是還沒到過付款頁；查無發票、自訂編號重複、超過可折讓金額各回什麼；查詢與退款的回覆有沒有編碼；個人發票的 `CustomerIdentifier` 與 `CustomerName` 可不可以空白；`Language=ENG`；折讓通知 `N`；手機條碼不存在時回什麼；付款頁的 `form-action` 會不會擋到綠界的轉頁。
+6. 用正式金鑰小額實付、實退一次，看到發票開立與作廢，再公開。
+
 ## 資料表（schema `ow`，一次建好）
-`accounts(id, email, google_sub, disabled_at)`、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id)`（其他欄位留給付款）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；`action` 是 `login`、`logout`、`disable`、`delete`、`charge`、`admin`；不含內容；資料庫限定只能是這些值）、`deleted_spend(day, micros)`。各表另有時間欄位。`credits.interview_id` 有值時一定是同一帳號真的場次（外鍵）；`open` 要先寫好場次。
+`accounts(id, email, google_sub, disabled_at)`、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id, trade_no, amount, status, …)`、`pay_invoices(order_id, status, number)`、`pay_links(hash, account_id, kind, expires_at)`、`pay_state`（見「付款」）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；`action` 是 `login`、`logout`、`disable`、`delete`、`charge`、`admin`；不含內容；資料庫限定只能是這些值）、`deleted_spend(day, micros)`。各表另有時間欄位。`credits.interview_id` 有值時一定是同一帳號真的場次（外鍵）；`open` 要先寫好場次。
 - 交易裡一律先寫 `credits` 再改 `interviews`，和刪除帳號的順序一致。同一帳號的開場與扣場由它的 Durable Object 排隊。
 - 「只加不改」是對網站帳號而言。刪除帳號由 `ow.delete_account()` 執行：場次帳、登入、場次、費用整列刪除，`orders` 留下依法要留的欄位並清空 `account_id`，`audit` 留一筆不含身分的刪除紀錄。
 - 建帳號、用 Google 識別碼或 refresh 找人、加總全站費用，都走 `security definer` 函式，`search_path` 固定為 `pg_catalog, pg_temp`（`pg_temp` 一定在最後），並收回所有人建立暫存物件的權限。刪除帳號時，費用從實際刪掉的列加總，不能先讀再刪。
