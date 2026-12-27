@@ -32,6 +32,9 @@ type State = {
 type Row = { disabled_at: Date | null; google_sub: string; families: string[] };
 export type Tokens = { access: string; access_expires_at: number; refresh: string };
 
+/** 刪除的提交可能還在路上：刪除和補查都先拿這把鎖，等它有結果才讀。拿著時不去拿扣場的 quota: 鎖 */
+const settled = (tx: Tx, id: string) => tx`select pg_advisory_xact_lock(hashtextextended(${`auth:${id}`}, 0))`;
+
 export class AccountHalf {
   #ctx: Ctx;
   #env: AuthEnv;
@@ -138,6 +141,7 @@ export class AccountHalf {
       const stop = by - RECHECK_MS;
       let over = false;
       await this.#db.run(id, stop, async (tx) => {
+        await settled(tx, id);
         const [row] = await tx`select google_sub from ow.accounts where id = ${id}`;
         if (!row) return;
         await signins(this.#env, stop, (s) => s.cut(row.google_sub)); // 在刪除之前，之後才建得出來的帳號都會被它擋下
@@ -236,10 +240,13 @@ export class AccountHalf {
 
   async #read(by: number): Promise<Row | undefined> {
     const { id } = this.#s;
-    const [row] = await this.#db.run(id, by, (tx) => tx<Row[]>`
-      select disabled_at, google_sub, array(select distinct family::text from ow.logins where account_id = a.id and revoked_at is null) as families
-      from ow.accounts a where id = ${id}`);
-    return row;
+    return this.#db.run(id, by, async (tx) => {
+      await settled(tx, id);
+      const [row] = await tx<Row[]>`
+        select disabled_at, google_sub, array(select distinct family::text from ow.logins where account_id = a.id and revoked_at is null) as families
+        from ow.accounts a where id = ${id}`;
+      return row;
+    });
   }
 
   /** 讓記憶體和扣場跟上資料庫；沒有 row＝帳號已刪除。只在排隊中呼叫 */

@@ -23,6 +23,7 @@ export function seal(env: AuthEnv, from: Start): string {
 export function unseal(env: AuthEnv, sealed: string): Start {
   try {
     const raw = Buffer.from(sealed, 'base64url');
+    if (raw.length < IV + TAG) throw new Error(); // workerd 不檢查驗證碼有沒有被截短
     if (raw.toString('base64url') !== sealed) throw new Error(); // 同一份內容只收一種寫法
     const open = createDecipheriv('aes-256-gcm', keyFor(env, 'state'), raw.subarray(0, IV), { authTagLength: TAG }).setAuthTag(raw.subarray(-TAG));
     const from = JSON.parse(Buffer.concat([open.update(raw.subarray(IV, -TAG)), open.final()]).toString()) as Start;
