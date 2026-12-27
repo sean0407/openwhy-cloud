@@ -3,10 +3,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { ApiError, CALL_MS, ERRORS, INTERVIEW_MS, type Account, type Grant, type Kind, type Usage } from '../../../src/contract.ts';
-import { clock, HOUR, rejectsWith, sleep, within,type MakeQuota, type QuotaHarness, type QuotaOptions } from '../harness.ts';
+import { clock, HOUR, rejectsWith, sleep, within, type MakeQuota, type QuotaHarness, type QuotaOptions } from '../harness.ts';
 
 // 剛好值 micros 的用量（sonnet 快取讀每 10 個 token 是 1 micro）。micros 欄位故意給 0：金額要由 quota 自己算
 const usage = (micros: number): Usage => ({ model: 'claude-sonnet-5-6', input: 0, output: 0, cacheRead: micros * 10, cacheWrite: 0, micros: 0 });
+const TAIPEI_MIDNIGHT = Date.parse('2027-01-05T16:00:00Z');
 
 export function quotaContract(make: MakeQuota) {
   const run = (name: string, body: (h: QuotaHarness, time: ReturnType<typeof clock>) => Promise<void>, o: Partial<QuotaOptions> = {}) =>
@@ -23,7 +24,7 @@ export function quotaContract(make: MakeQuota) {
   const ask = async (h: QuotaHarness, g: Grant, reserve = 1) => { const call = randomUUID(); await h.quota.allow(g, call, reserve); return call; };
   const askMany = async (h: QuotaHarness, g: Grant, n: number) => { for (let i = 0; i < n; i++) await ask(h, g); };
   /** 問一題、花 micros */
-  const charge = async (h: QuotaHarness, g: Grant, micros: number) => h.quota.settle(g, await ask(h, g), usage(micros));
+  const charge = async (h: QuotaHarness, g: Grant, micros: number) => h.quota.settle(g, await ask(h, g), usage(micros), false);
 
   run('open：回核准，4 小時到期，不先扣', async (h, time) => {
     const a = await h.account({ credits: 2 }), id = randomUUID();
@@ -374,10 +375,10 @@ export function quotaContract(make: MakeQuota) {
       if (how === '結束') await h.quota.end(a, g.interview);
       else time.advance(2000);
       await rejectsWith(open(h, a), 'no_interviews_left');
-      await h.quota.settle(g, one, usage(1));
-      await h.quota.settle(g, one, usage(1)); // 重送同一題，不能算成另一題結束
+      await h.quota.settle(g, one, usage(1), false);
+      await h.quota.settle(g, one, usage(1), false); // 重送同一題，不能算成另一題結束
       await rejectsWith(open(h, a), 'no_interviews_left');
-      await h.quota.settle(g, two, null);
+      await h.quota.settle(g, two, null, false);
       await open(h, a);
       assert.equal(await h.left(a), 1);
     });
@@ -388,11 +389,11 @@ export function quotaContract(make: MakeQuota) {
     for (let i = 0; i < 29; i++) await charge(h, g, 1);
     const running = await ask(h, g), refused = randomUUID();
     await rejectsWith(h.quota.allow(g, refused, 1), 'too_fast');
-    await h.quota.settle(g, refused, usage(1));
-    await h.quota.settle(g, refused, usage(1));
+    await h.quota.settle(g, refused, usage(1), false);
+    await h.quota.settle(g, refused, usage(1), false);
     await h.quota.end(a, g.interview);
     await rejectsWith(open(h, a), 'no_interviews_left');
-    await h.quota.settle(g, running, usage(1));
+    await h.quota.settle(g, running, usage(1), false);
     await open(h, a);
     await h.flush();
     assert.equal(await h.spent(a), 31);
@@ -407,11 +408,11 @@ export function quotaContract(make: MakeQuota) {
     time.advance(2000);
     const next = (await open(h, a)).grant, running = await ask(h, next);
     await h.quota.end(a, next.interview);
-    await h.quota.settle(g, lost, usage(70));
+    await h.quota.settle(g, lost, usage(70), false);
     await h.flush();
     assert.equal(await h.spent(a), 70);
     await rejectsWith(open(h, a), 'no_interviews_left');
-    await h.quota.settle(next, running, null);
+    await h.quota.settle(next, running, null, false);
     await open(h, a);
   });
 
@@ -427,10 +428,11 @@ export function quotaContract(make: MakeQuota) {
     await open(h, a);
   });
 
-  // firstText 一定在同一個回應的 settle 之前（文字出現在回應途中，settle 在回應結束後）
+  // settle(T)＝這一題送出過文字（texted）。firstText 可能沒到、晚到，所以 settle(T) 自己就要扣
   for (const order of [
-    ['end', 'firstText', 'settle'], ['firstText', 'end', 'settle'], ['firstText', 'settle', 'end'],
+    ['end', 'firstText', 'settle(T)'], ['firstText', 'end', 'settle(T)'], ['firstText', 'settle(T)', 'end'],
     ['end', 'settle'], ['settle', 'end'],
+    ['end', 'settle(T)'], ['settle(T)', 'end'], ['end', 'settle(T)', 'firstText'], ['settle(T)', 'firstText', 'end'], ['settle(T)', 'end', 'firstText'],
   ] as const) {
     run(`剩 1 場，順序 ${order.join(' → ')}，中途一直想再開一場：餘額不會是負數`, async (h) => {
       const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
@@ -443,16 +445,94 @@ export function quotaContract(make: MakeQuota) {
       for (const step of order) {
         if (step === 'end') await h.quota.end(a, g.interview);
         else if (step === 'firstText') await h.quota.firstText(g);
-        else await h.quota.settle(g, call, usage(1));
+        else await h.quota.settle(g, call, usage(1), step === 'settle(T)');
         await tryOpen();
       }
       for (const x of extra) await h.quota.firstText(x);
       await h.flush();
       assert.equal(await h.left(a), 0);
       // 第一場沒出現文字的話，放回的那一場要開得出來
-      assert.equal(extra.length, order.includes('firstText' as never) ? 0 : 1);
+      assert.equal(extra.length, order.includes('settle' as never) ? 1 : 0);
     });
   }
+
+  const charges = async (h: QuotaHarness, a: Account) => (await h.audit()).filter((e) => e.account === a.id && e.action === 'charge').length;
+
+  run('扣場：firstText 和帶 texted 的 settle 同時、重複到，也只扣一次', async (h) => {
+    const a = await h.account({ credits: 2 }), g = (await open(h, a)).grant;
+    const call = await ask(h, g), next = await ask(h, g);
+    await Promise.all([
+      h.quota.firstText(g), h.quota.settle(g, call, usage(1), true), h.quota.settle(g, call, usage(1), true),
+      h.quota.firstText(g), h.quota.settle(g, next, usage(1), true),
+    ]);
+    await h.flush();
+    assert.equal(await h.left(a), 1);
+    assert.equal(await charges(h, a), 1);
+    assert.equal((await open(h, a, 'interview', g.interview)).charged, true);
+  });
+
+  run('扣場：settle 帶 texted 但沒有用量也要扣；沒帶 texted 有用量不扣', async (h) => {
+    const a = await h.account({ credits: 2 }), one = (await open(h, a)).grant, two = (await open(h, a)).grant;
+    await h.quota.settle(one, await ask(h, one), null, true);
+    await h.quota.settle(two, await ask(h, two), usage(5), false);
+    await h.flush();
+    assert.equal(await h.left(a), 1);
+    assert.equal(await charges(h, a), 1);
+  });
+
+  run('扣場：practice、prep 帶 texted 也不扣', async (h) => {
+    const a = await h.account({ credits: 1 });
+    for (const kind of ['practice', 'prep'] as const) {
+      const g = (await open(h, a, kind)).grant;
+      await h.quota.settle(g, await ask(h, g), usage(1), true);
+    }
+    await h.flush();
+    assert.equal(await h.left(a), 1);
+    assert.equal(await charges(h, a), 0);
+  });
+
+  run('扣場：到期後才到的 settle(texted) 照扣；資料庫暫時壞掉之後補上', async (h, time) => {
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    time.advance(INTERVIEW_MS - 1000);
+    const call = await ask(h, g);
+    time.advance(2000);
+    h.db.mode('error');
+    await h.quota.settle(g, call, usage(1), true);
+    h.db.mode('ok');
+    await h.flush();
+    assert.equal(await h.left(a), 0);
+    await rejectsWith(open(h, a), 'no_interviews_left');
+  });
+
+  run('跨午夜才寫進資料庫、帳號已刪除：費用記在 settle 那一天', async (h, time) => {
+    time.set(TAIPEI_MIDNIGHT - 60_000);
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    const call = await ask(h, g);
+    h.db.mode('hang');
+    const removed = h.remove(a.id), settled = h.quota.settle(g, call, usage(400), false);
+    time.set(TAIPEI_MIDNIGHT + 60_000);
+    h.db.mode('ok');
+    await Promise.all([removed, settled]);
+    await h.flush();
+    assert.equal(await h.siteSpent(), 0, '隔天不算');
+    time.set(TAIPEI_MIDNIGHT - 60_000);
+    assert.equal(await h.siteSpent(), 400, '算在 settle 那天');
+  });
+
+  run('已刪除帳號的費用晚了兩天才能寫：資料庫不收（只收今天與昨天），不卡住', async (h, time) => {
+    const start = time.now();
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    const call = await ask(h, g);
+    h.db.mode('hang');
+    const removed = h.remove(a.id), settled = h.quota.settle(g, call, usage(400), false);
+    time.advance(48 * HOUR);
+    h.db.mode('ok');
+    await within(Promise.all([removed, settled]), 'settle');
+    await within(h.flush(), 'flush');
+    assert.equal(await h.siteSpent(), 0);
+    time.set(start);
+    assert.equal(await h.siteSpent(), 0);
+  });
 
   run('503：開場時資料庫連不上回 unavailable，不占名額也不算次數', async (h) => {
     const a = await h.account({ credits: 1 }), id = randomUUID();
@@ -474,12 +554,12 @@ export function quotaContract(make: MakeQuota) {
     const tokens = { input: 111, output: 444, cacheRead: 222, cacheWrite: 333 };
     const sonnet = await ask(h, g);
     const bill: Usage = { model: 'claude-sonnet-5-6', ...tokens, micros: 999_999_999 };
-    await Promise.all([h.quota.settle(g, sonnet, bill), h.quota.settle(g, sonnet, bill)]);
-    await h.quota.settle(g, sonnet, bill);
+    await Promise.all([h.quota.settle(g, sonnet, bill, false), h.quota.settle(g, sonnet, bill, false)]);
+    await h.quota.settle(g, sonnet, bill, false);
     await h.flush();
     assert.equal(await h.spent(a), 5517);
-    await h.quota.settle(g, await ask(h, g), { model: 'claude-haiku-5-5', ...tokens, micros: 0 });
-    await h.quota.settle(g, await ask(h, g), null);
+    await h.quota.settle(g, await ask(h, g), { model: 'claude-haiku-5-5', ...tokens, micros: 0 }, false);
+    await h.quota.settle(g, await ask(h, g), null, false);
     await h.flush();
     assert.equal(await h.spent(a), 5517 + 277);
     assert.equal(await h.siteSpent(), 5517 + 277);
@@ -489,9 +569,9 @@ export function quotaContract(make: MakeQuota) {
     const a = await h.account({ credits: 2 }), one = (await open(h, a)).grant, two = (await open(h, a)).grant;
     const first = await ask(h, one), second = await ask(h, two);
     await h.quota.end(a, one.interview);
-    await h.quota.settle(one, first, usage(100));
+    await h.quota.settle(one, first, usage(100), false);
     await h.disable(a.id);
-    await h.quota.settle(two, second, usage(200));
+    await h.quota.settle(two, second, usage(200), false);
     await h.flush();
     assert.equal(await h.spent(a), 300);
   });
@@ -504,8 +584,8 @@ export function quotaContract(make: MakeQuota) {
     await h.flush();
     await h.remove(a.id);
     assert.equal(await h.siteSpent(), 400, '刪除帳號不會讓全站總數變少');
-    await h.quota.settle(g, late, usage(700));
-    await h.quota.settle(g, late, usage(700));
+    await h.quota.settle(g, late, usage(700), false);
+    await h.quota.settle(g, late, usage(700), false);
     await h.flush();
     assert.equal(await h.siteSpent(), 1100);
     await rejectsWith(ask(h, (await open(h, b)).grant), 'spend_limit');
@@ -574,10 +654,10 @@ export function quotaContract(make: MakeQuota) {
     const passed = all.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
     assert.equal(passed.length, 3);
     for (const r of all) if (r.status === 'rejected') assert.equal((r.reason as ApiError).code, 'spend_limit', String(r.reason));
-    await h.quota.settle(g, passed[0]!, usage(50)); // 已記 50，在途 600
+    await h.quota.settle(g, passed[0]!, usage(50), false); // 已記 50，在途 600
     await ask(h, g, 300); // 950
     await rejectsWith(ask(h, g, 100), 'spend_limit');
-    await h.quota.settle(g, passed[1]!, null); // 預扣整個放掉
+    await h.quota.settle(g, passed[1]!, null, false); // 預扣整個放掉
     await ask(h, g, 300);
   }, { perAccountMicros: 1000 });
 
@@ -623,7 +703,7 @@ export function quotaContract(make: MakeQuota) {
     const ga = (await open(h, a)).grant, gb = (await open(h, b)).grant;
     const first = await ask(h, ga, 600);
     await rejectsWith(ask(h, gb, 600), 'spend_limit'); // 全站
-    await h.quota.settle(ga, first, null);
+    await h.quota.settle(ga, first, null, false);
     await ask(h, gb, 900);
   }, { perAccountMicros: 1000, globalMicros: 1000 });
 
@@ -648,7 +728,7 @@ export function quotaContract(make: MakeQuota) {
     await rejectsWith(ask(h, b, 201), 'spend_limit');
     await ask(h, b, 200); // 300 ＋ 500 ＋ 200
     h.db.mode('ok');
-    await h.quota.settle(a, inFlight, usage(100)); // 重啟前的預扣照樣換成實際金額
+    await h.quota.settle(a, inFlight, usage(100), false); // 重啟前的預扣照樣換成實際金額
     await rejectsWith(ask(h, b, 401), 'spend_limit');
     await ask(h, b, 400);
   }, { globalMicros: 1000 });
@@ -688,7 +768,7 @@ export function quotaContract(make: MakeQuota) {
     h.db.mode('hang');
     await h.siteReset();
     await rejectsWith(within(h.quota.allow(b, randomUUID(), 1), '算好前要回 503'), 'unavailable');
-    const settling = h.quota.settle(a, inFlight, usage(400)); // 寫資料庫的那一半可能要等
+    const settling = h.quota.settle(a, inFlight, usage(400), false); // 寫資料庫的那一半可能要等
     await sleep(30);
     h.db.mode('ok');
     await within(settling, 'settle');
@@ -702,12 +782,12 @@ export function quotaContract(make: MakeQuota) {
       const a = await opened(h), b = await opened(h);
       const call = await ask(h, a, 900);
       h.siteDown(true);
-      await within(h.quota.settle(a, call, usage(400)), '連不上時 settle 也要返回');
-      await within(h.quota.settle(a, call, usage(400)), '重送');
+      await within(h.quota.settle(a, call, usage(400), false), '連不上時 settle 也要返回');
+      await within(h.quota.settle(a, call, usage(400), false), '重送');
       if (restart) await h.siteRestart();
       h.siteDown(false);
       await h.flush();
-      await h.quota.settle(a, call, usage(400)); // 恢復後再重送一次也不能多算
+      await h.quota.settle(a, call, usage(400), false); // 恢復後再重送一次也不能多算
       await h.flush();
       await rejectsWith(ask(h, b, 601), 'spend_limit'); // 沒補上或預扣沒放掉都會讓下面兩行其中一行失敗
       await ask(h, b, 600); // 重複算的話這裡會被拒

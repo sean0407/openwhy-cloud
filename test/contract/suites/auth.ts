@@ -93,6 +93,14 @@ export function authContract(make: MakeAuth) {
     await isError(await exchange(h, a.code, a.verifier), 'bad_request');
   });
 
+  for (const [name, verifier] of [['沒帶', undefined], ['null', null], ['數字', 5], ['布林', true], ['物件', {}], ['陣列', []], ['空字串', '']] as const) {
+    run(`HTTP token：verifier ${name}回 400，那個 code 同時作廢`, async (h) => {
+      const c = await getCode(send(h), h.approveGoogle, newUser());
+      await isError(await h.handle(post('/v1/auth/token', { code: c.code, verifier })), 'bad_request');
+      await isError(await exchange(h, c.code, c.verifier), 'bad_request');
+    });
+  }
+
   const begin = async (h: AuthHarness, state = 'app-state-0123456789', port = '50123') => {
     const { verifier, challenge } = pkce();
     const res = await h.handle(new Request(startUrl({ challenge, port, state }), { redirect: 'manual' }));

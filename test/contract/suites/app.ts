@@ -2,8 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { INTERVIEW_MS, MAX_IMAGES, MAX_TEXT_BYTES,MAX_TOKENS, MODELS } from '../../../src/contract.ts';
-import { clock, isError, until, within, type AiFetch, type AppHarness, type AppOptions, type MakeApp } from '../harness.ts';
+import { CODE_MS, INTERVIEW_MS, MAX_IMAGES, MAX_TEXT_BYTES, MAX_TOKENS, MODELS } from '../../../src/contract.ts';
+import { clock, isError, until, within, type AiFetch, type AppHarness, type AppOptions, type GoogleUser, type MakeApp } from '../harness.ts';
 import { BASE, getCode, newUser, post, signIn } from '../signin.ts';
 import { captureLogs, done, reading, start, textDelta } from '../sse.ts';
 
@@ -349,7 +349,104 @@ export function appContract(make: MakeApp) {
     }
   });
 
-  const reload = (h: AppHarness,accountId: string, key: string | undefined = ADMIN, method = 'POST') =>
+  run('messages：thinking 只收 adaptive／disabled＋display，output_config 只收 effort、format', async ({ h, sent }) => {
+    const { u, id } = await opened(h);
+    const long = { type: 'ephemeral', ttl: '1h' };
+    for (const over of [
+      ...[
+        { type: 'disabled', cache_control: long }, { type: 'adaptive', budget_tokens: 1000 }, { type: 'enabled', budget_tokens: 1000 }, { type: 'enabled' },
+        { type: 'adaptive', display: { cache_control: long } }, { display: 'summarized' }, {}, 'adaptive', [], 1,
+      ].map((thinking) => ({ thinking })),
+      ...[{ effort: 'low', cache_control: long }, { effort: 'low', task_budget: { total: 1 } }, 'low', [], 1].map((output_config) => ({ output_config })),
+    ]) {
+      const res = await say(h, u.access, id, message(over));
+      assert.equal(res.status, 400, `${JSON.stringify(over)} → ${res.status}`);
+      await isError(res, 'bad_request');
+    }
+    assert.equal(sent().length, 0);
+    // App 實際會送的
+    for (const over of [
+      { thinking: { type: 'disabled' }, output_config: { effort: 'low' } }, { thinking: { type: 'disabled' }, output_config: { effort: 'medium' } },
+      { thinking: { type: 'adaptive' } }, { thinking: { type: 'adaptive', display: 'summarized' } },
+      { output_config: { format: { type: 'json_schema', schema: { type: 'object' } } } },
+    ]) {
+      const b = message({ ...over, messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'AAAA' } }] }] });
+      const res = await say(h, u.access, id, b);
+      assert.equal(res.status, 200, await res.clone().text());
+      await res.text();
+      assert.deepEqual(JSON.parse(sent().at(-1)!), b);
+    }
+  });
+
+  run('messages：圖片只收 jpeg、png、webp、gif，而且要是合法的 base64', async ({ h, sent }) => {
+    const { u, id } = await opened(h);
+    const picture = (data: string, media_type = 'image/png') => content({ type: 'image', source: { type: 'base64', media_type, data } });
+    for (const b of [
+      ...['image/svg+xml', 'image/bmp', 'image/jpg', 'IMAGE/PNG', 'application/pdf', 'text/plain', ''].map((t) => picture('AAAA', t)),
+      ...['', '!!!!', 'AAA', 'AA=A', 'A===', '====', 'AAAA====', 'AAAA\n', ' AAA', 'AA-_', 'data:image/png;base64,AAAA', '圖圖圖圖'].map((d) => picture(d)),
+    ]) {
+      const res = await say(h, u.access, id, b);
+      assert.equal(res.status, 400, `${JSON.stringify(b.messages).slice(0, 200)} → ${res.status}`);
+      await isError(res, 'bad_request');
+    }
+    // 不合法的 base64 不能從 400 KB 裡扣掉
+    await isError(await say(h, u.access, id, picture('!'.repeat(420_000))), 'bad_request', 'too_large');
+    await isError(await say(h, u.access, id, picture(`${'A'.repeat(420_000)}!`)), 'bad_request', 'too_large');
+    assert.equal(sent().length, 0);
+    for (const b of [...['image/jpeg', 'image/png', 'image/webp', 'image/gif'].map((t) => picture('AAAA', t)), picture('AA=='), picture('AAA='), picture('+/+/')]) {
+      const res = await say(h, u.access, id, b);
+      assert.equal(res.status, 200, await res.clone().text());
+      await res.text();
+    }
+  });
+
+  /** 走完 Google，拿到還沒交換的登入碼 */
+  const pending = (h: AppHarness, google: GoogleUser) => getCode((r) => h.fetch(r), h.approveGoogle, google);
+  const exchange = (h: AppHarness, c: { code: string; verifier: string }) => h.fetch(post('/v1/auth/token', { code: c.code, verifier: c.verifier }));
+  const times = (all: string, what: string) => all.split(what).length - 1;
+
+  run('刪除帳號：還沒交換的登入碼一起作廢，什麼都查不到；重新登入是新帳號', async ({ h }) => {
+    const u = await user(h), other = newUser();
+    const codes = [await pending(h, u.google), await pending(h, u.google)], theirs = await pending(h, other);
+    assert.equal((await call(h, 'DELETE', '/v1/me', u.access, { confirm: u.email })).status, 204);
+    await h.flush();
+    const all = await h.dump();
+    for (const gone of [u.email, u.google.sub]) assert.ok(!all.includes(gone), `刪除後還查得到 ${gone}`);
+    for (const c of codes) await isError(await exchange(h, c), 'bad_request');
+    assert.equal((await exchange(h, theirs)).status, 200, '別人的碼不受影響');
+    const again = await signIn((r) => h.fetch(r), h.approveGoogle, u.google);
+    assert.notEqual((await json(await call(h, 'GET', '/v1/me', again.access))).id, u.id);
+  });
+
+  for (const [how, disable] of [
+    ['停用', (h: AppHarness, id: string) => h.disable(id)],
+    ['管理指令停用＋reload', async (h: AppHarness, id: string) => { await h.dbDisable(id); assert.equal((await reload(h, id)).status, 204); }],
+  ] as const) {
+    run(`${how}：還沒交換的登入碼作廢、碼裡的個資清掉`, async ({ h }) => {
+      const u = await user(h), other = newUser();
+      await h.flush();
+      const before = times(await h.dump(), u.email);
+      const mine = await pending(h, u.google), theirs = await pending(h, other);
+      assert.ok(times(await h.dump(), u.email) > before, 'dump 要包含還沒交換的登入碼');
+      await disable(h, u.id);
+      await h.flush();
+      assert.ok(times(await h.dump(), u.email) <= before, '登入碼裡的 email 沒清掉');
+      await isError(await exchange(h, mine), 'bad_request');
+      assert.equal((await exchange(h, theirs)).status, 200);
+    });
+  }
+
+  run('過期的登入碼自己清掉，不必等下一次登入', async ({ h, time }) => {
+    const google = newUser(), c = await pending(h, google);
+    assert.ok((await h.dump()).includes(google.email), 'dump 要包含還沒交換的登入碼');
+    time.advance(CODE_MS + 1000);
+    await h.flush();
+    const all = await h.dump();
+    for (const gone of [google.email, google.sub]) assert.ok(!all.includes(gone), `過期後還查得到 ${gone}`);
+    await isError(await exchange(h, c), 'bad_request');
+  });
+
+  const reload = (h: AppHarness, accountId: string, key: string | undefined = ADMIN, method = 'POST') =>
     call(h, method, `/v1/admin/accounts/${accountId}/reload`, key);
 
   run('管理 reload：只改資料庫時還能問，reload（204）之後就是 401', async ({ h, sent }) => {

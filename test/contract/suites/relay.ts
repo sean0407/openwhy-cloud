@@ -13,7 +13,7 @@ const body: Checked = { model: MODELS[0]!, max_tokens: 256, stream: true, system
 
 function spy(over: Partial<Quota>) {
   // settle 只收「用量不是 null」的；每一次 settle（含 null）另記在 settled
-  const calls = { allow: [] as string[], reserve: [] as number[], firstText: 0, settle: [] as Usage[], settled: [] as { call: string; usage: Usage | null }[] };
+  const calls = { allow: [] as string[], reserve: [] as number[], firstText: 0, settle: [] as Usage[], settled: [] as { call: string; usage: Usage | null }[], texted: [] as boolean[] };
   const quota: Quota = {
     open: async () => assert.fail('relay 不該呼叫 open'),
     end: async () => assert.fail('relay 不該呼叫 end'),
@@ -26,7 +26,13 @@ function spy(over: Partial<Quota>) {
       await over.allow?.(g, call, reserve);
     },
     firstText: async (g) => { assert.deepEqual(g, grant); calls.firstText++; await over.firstText?.(g); },
-    settle: async (g, call, u) => { assert.deepEqual(g, grant); calls.settled.push({ call, usage: u }); if (u) calls.settle.push(u); },
+    settle: async (g, call, u, texted) => {
+      assert.deepEqual(g, grant);
+      assert.equal(typeof texted, 'boolean', 'settle 要帶 texted');
+      calls.texted.push(texted);
+      calls.settled.push({ call, usage: u });
+      if (u) calls.settle.push(u);
+    },
   };
   return { quota, calls };
 }
@@ -309,11 +315,53 @@ export function relayContract(make: MakeRelay) {
     assert.deepEqual(s.calls.settled.map((x) => x.call), s.calls.allow);
   });
 
-  // 金額是照單價手算的；haiku 在輸入＋快取讀＋快取寫到 100000 時換價
+  // texted：這一題送出過文字沒有（扣場的第二條路）
+  const before = start + thinkingDelta('hmm');
+  for (const [name, events, leave, texted] of [
+    ['正常回答', [start, textDelta('a'), done], 'close', true],
+    ['只有思考和 JSON', [before, ev('content_block_delta', { index: 1, delta: { type: 'input_json_delta', partial_json: '{}' } }), done], 'close', false],
+    ['空字串的 text_delta', [start, textDelta(''), done], 'close', false],
+    ['出字後 AI 斷掉', [start, textDelta('a')], 'close', true],
+    ['出字前 AI 斷掉', [before], 'close', false],
+    ['出字後 App 取消', [start, textDelta('a')], 'cancel', true],
+    ['出字前 App 取消', [before], 'cancel', false],
+  ] as const) {
+    run(`settle 的 texted（${name}）＝${texted}，firstText 失敗也一樣`, async () => {
+      const ai = upstream(), s = await setup(ai.fetch, { firstText: () => Promise.reject(new Error('db down')) });
+      const sending = send(s);
+      await within(ai.called, '送往 AI');
+      for (const e of events) ai.push(e);
+      if (leave === 'close') ai.close();
+      const r = reading(await within(sending, '回應'));
+      if (leave === 'close') await r.all();
+      else {
+        await r.until(events.join(''));
+        await r.reader.cancel();
+      }
+      await until(() => s.calls.settled.length === 1, 'settle');
+      assert.deepEqual(s.calls.texted, [texted]);
+    });
+  }
+
+  run('沒送出的題 texted＝false：allow 被拒、AI 回 4xx、連不上', async () => {
+    for (const [fetch, over] of [
+      [async () => new Response(start + done), { allow: async () => { throw new ApiError('spend_limit'); } }],
+      [async () => new Response('no', { status: 400 }), {}],
+      [async () => { throw new Error('connect'); }, {}],
+    ] as [AiFetch, Partial<Quota>][]) {
+      const s = await setup(fetch, over);
+      await within(send(s).then(async (res) => { await res.body?.cancel(); }, () => {}), 'send');
+      await until(() => s.calls.settled.length === 1, 'settle');
+      assert.deepEqual(s.calls.texted, [false]);
+    }
+  });
+
+  // 金額是照單價手算的；haiku 結算時輸入＋快取讀＋快取寫「超過」100000 才換價
   for (const [name, model, [input, cacheRead, cacheWrite], micros] of [
     ['haiku', 'claude-haiku-5-5', [111, 222, 333], 277],
     ['haiku 99999', 'claude-haiku-5-5', [98_999, 500, 500], 10_190],
-    ['haiku 100000', 'claude-haiku-5-5', [99_000, 500, 500], 50_948],
+    ['haiku 100000', 'claude-haiku-5-5', [99_000, 500, 500], 10_190],
+    ['haiku 100001', 'claude-haiku-5-5', [99_001, 500, 500], 50_948],
   ] as const) {
     run(`計價（${name}）：照 PRICES，無條件進位`, async () => {
       const ai = upstream(), s = await setup(ai.fetch);

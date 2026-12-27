@@ -349,16 +349,28 @@ test('刪除帳號：全站每天的費用總數不變，deleted_spend 只留日
   assert.deepEqual(who.map((r) => r.attname), []);
 });
 
-test('刪除後才到的費用：ow.add_deleted_spend 加進台灣當天，只能往上加', async () => {
-  const total = async () => (await sql`select coalesce(sum(micros), 0)::int as n from ow.deleted_spend
-    where day = (now() at time zone 'Asia/Taipei')::date`)[0]!.n as number;
-  const add = (n: number) => as('ow_app', randomUUID(), (tx) => tx`select ow.add_deleted_spend(${n})`);
-  const before = await total();
-  await add(30);
-  await add(12);
-  assert.equal(await total(), before + 42);
-  await denied(add(-42), '負數會讓全站總數少算');
-  assert.equal(await total(), before + 42);
+test('刪除後才到的費用：ow.add_deleted_spend(day, micros) 只收台灣的今天與昨天，只能往上加', async () => {
+  /** 相對台灣今天差幾天的日期 */
+  const day = async (offset: number) => (await sql`select ((now() at time zone 'Asia/Taipei')::date + ${offset}::int)::text as d`)[0]!.d as string;
+  const total = async (d: string) => (await sql`select coalesce(sum(micros), 0)::int as n from ow.deleted_spend where day = ${d}`)[0]!.n as number;
+  const add = (d: string | null, n: number | null) => as('ow_app', randomUUID(), (tx) => tx`select ow.add_deleted_spend(${d}::date, ${n}::bigint)`);
+  for (const offset of [0, -1]) {
+    const d = await day(offset), before = await total(d);
+    await add(d, 30);
+    await add(d, 12);
+    assert.equal(await total(d), before + 42, `差 ${offset} 天要記在那一天`);
+    await denied(add(d, -42), '負數會讓全站總數少算');
+    await denied(add(d, null), 'null 金額');
+    assert.equal(await total(d), before + 42);
+  }
+  const rows = () => sql`select day::text as day, micros::int as micros from ow.deleted_spend order by day`;
+  const before = await rows();
+  for (const offset of [-2, -30, 1, 30]) await denied(add(await day(offset), 1), `差 ${offset} 天`);
+  await denied(add(null, 1), 'null 日期');
+  assert.deepEqual(await rows(), before);
+  // 舊的只帶金額的版本不能留著
+  const signatures = await sql`select pronargs from pg_proc where pronamespace = to_regnamespace('ow') and proname = 'add_deleted_spend'`;
+  assert.deepEqual(signatures.map((r) => r.pronargs), [2]);
 });
 
 test('刪除帳號：沒有身分時呼叫不會刪到任何東西', async () => {
@@ -450,7 +462,7 @@ test('管理指令：ow_admin 不能做的事', async () => {
   await no('改 email', (tx) => tx`update ow.accounts set email = 'x@example.com'`);
   await no('在 ow 建表', (tx) => tx.unsafe('create table ow.x (a int)'));
   await no('替人建帳號', (tx) => tx`select ow.sign_in('sub-admin', 'x@example.com')`);
-  await no('改全站費用總數', (tx) => tx`select ow.add_deleted_spend(1)`);
+  await no('改全站費用總數', (tx) => tx`select ow.add_deleted_spend((now() at time zone 'Asia/Taipei')::date, 1)`);
   assert.equal(await everything(), before);
 });
 
@@ -481,6 +493,7 @@ const TRAP = [
 
 /** 以網站帳號設好陷阱再呼叫每個 definer 函式。建不了陷阱回 null，否則回每個失敗的訊息 */
 async function attack(victim: Who): Promise<string[] | null> {
+  const today = (await sql`select ((now() at time zone 'Asia/Taipei')::date)::text as d`)[0]!.d as string;
   const one = appConnect(1);
   try {
     try { for (const q of TRAP) await one.unsafe(q); }
@@ -489,7 +502,7 @@ async function attack(victim: Who): Promise<string[] | null> {
     const failed: string[] = [];
     for (const q of [
       `select * from ow.sign_in('sub-trap-${randomUUID()}', 'trap@example.com')`, "select * from ow.find_login('none')",
-      "select ow.spend_total('2027-01-05')", 'select ow.add_deleted_spend(0)', 'select ow.delete_account()',
+      "select ow.spend_total('2027-01-05')", `select ow.add_deleted_spend('${today}', 0)`, 'select ow.delete_account()',
     ]) await one.unsafe(q).catch((e: Error) => { failed.push(`${q.split('(')[0]}：${e.message}`); });
     return failed;
   } finally { await one.end({ timeout: 2 }); }
