@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { INTERVIEW_MS, MAX_TOKENS, MODELS } from '../../../src/contract.ts';
 import { clock, isError, until, within, type AiFetch, type AppHarness, type AppOptions, type MakeApp } from '../harness.ts';
-import { BASE, newUser, post, signIn } from '../signin.ts';
+import { BASE, getCode, newUser, post, signIn } from '../signin.ts';
 import { captureLogs, done, reading, start, textDelta } from '../sse.ts';
 
 const KEY = 'test-key-not-real-9876543210';
@@ -153,14 +153,44 @@ export function appContract(make: MakeApp) {
     await again.text();
   });
 
-  run('audit：登入、扣場、登出、刪除都有紀錄，內容不含題目', async ({ h }) => {
+  run('503：資料庫連不上時 /v1/me、開場、登入回 unavailable；問答照常', async ({ h }) => {
+    const { u, id } = await opened(h);
+    const a = await getCode((r) => h.fetch(r), h.approveGoogle, newUser());
+    h.db.mode('error');
+    await isError(await call(h, 'GET', '/v1/me', u.access), 'unavailable');
+    await isError(await put(h, u.access, randomUUID()), 'unavailable');
+    await isError(await h.fetch(post('/v1/auth/token', { code: a.code, verifier: a.verifier })), 'unavailable');
+    const res = await say(h, u.access, id);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), SSE);
+    h.db.mode('ok');
+    await h.flush();
+    assert.equal(await left(h, u.access), 2);
+  });
+
+  run('callback 走整個後端：state 不對回 400、不轉址', async ({ h }) => {
+    const res = await h.fetch(new Request(`${BASE}/v1/auth/callback?code=x&state=made-up`, { redirect: 'manual' }));
+    assert.equal(res.headers.get('location'), null);
+    await isError(res, 'bad_request');
+  });
+
+  run('刪除帳號後，全站當天的費用還在', async ({ h }) => {
+    const { u, id } = await opened(h), other = await opened(h);
+    await (await say(h, u.access, id)).text();
+    await until(async () => (await h.spent(u.id)) > 0, '費用');
+    await h.flush();
+    assert.equal((await call(h, 'DELETE', '/v1/me', u.access, { confirm: u.email })).status, 204);
+    await isError(await say(h, other.u.access, other.id), 'spend_limit');
+  }, { globalMicros: 1 });
+
+  run('audit：管理加場次、登入、扣場、登出、刪除都有紀錄，內容不含題目', async ({ h }) => {
     const { u, id } = await opened(h);
     await (await say(h, u.access, id)).text();
     await h.flush();
     const mine = async () => (await h.audit()).filter((e) => e.account === u.id).map((e) => e.action).sort();
-    assert.deepEqual(await mine(), ['charge', 'login']);
+    assert.deepEqual(await mine(), ['admin', 'charge', 'login']);
     assert.equal((await call(h, 'POST', '/v1/auth/logout', u.access)).status, 204);
-    assert.deepEqual(await mine(), ['charge', 'login', 'logout']);
+    assert.deepEqual(await mine(), ['admin', 'charge', 'login', 'logout']);
     assert.ok(!JSON.stringify(await h.audit()).includes(QUESTION));
     const again = await signIn((r) => h.fetch(r), h.approveGoogle, u.google);
     assert.equal((await call(h, 'DELETE', '/v1/me', again.access, { confirm: u.email })).status, 204);

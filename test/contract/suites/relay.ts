@@ -1,9 +1,9 @@
 // 約定不變的規則 1–3、內部模組 Relay、轉送中出錯
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ApiError, ERRORS, MODELS, STREAM_ERROR, type Checked, type ErrorCode, type Grant, type Quota, type Usage } from '../../../src/contract.ts';
+import { ApiError, costMicros, ERRORS, MODELS, STREAM_ERROR, type Checked, type ErrorCode, type Grant, type Quota, type Usage } from '../../../src/contract.ts';
 import { clock, deferred, isError, sleep, until, within, type AiFetch, type MakeRelay } from '../harness.ts';
-import { captureLogs, done, ev, reading, start, textDelta, thinkingDelta, upstream } from '../sse.ts';
+import { captureLogs, done, ev, reading, start, startWith, textDelta, thinkingDelta, upstream } from '../sse.ts';
 
 const KEY = 'test-key-not-real-0123456789';
 const QUESTION = 'QUESTION-ONLY-PASSING-THROUGH';
@@ -16,6 +16,7 @@ function spy(over: Partial<Quota>) {
   const quota: Quota = {
     open: async () => assert.fail('relay 不該呼叫 open'),
     end: async () => assert.fail('relay 不該呼叫 end'),
+    grant: async () => assert.fail('relay 不該呼叫 grant'),
     allow: async (g) => { assert.deepEqual(g, grant); calls.allow++; await over.allow?.(g); },
     firstText: async (g) => { assert.deepEqual(g, grant); calls.firstText++; await over.firstText?.(g); },
     settle: async (g, u) => { assert.deepEqual(g, grant); calls.settle.push(u); },
@@ -97,6 +98,14 @@ export function relayContract(make: MakeRelay) {
         }
         await until(() => request.signal.aborted, '上游的 signal 要被 abort');
         assert.equal(s.calls.firstText, 0);
+        await until(() => s.calls.settle.length > 0, '被中止的那一次也要記費用');
+        await sleep(30);
+        assert.equal(s.calls.settle.length, 1);
+        const u = s.calls.settle[0]!;
+        // AI 還沒回報用量時，輸入至少是送出位元組數的一半
+        if (silent) assert.ok(u.input >= Math.floor(Buffer.byteLength(ai.state.bodies[0]!) / 2), `input ${u.input}`);
+        assert.ok(u.input > 0 && u.micros > 0);
+        assert.equal(u.micros, costMicros(u.model, u));
       });
     }
   }
@@ -173,9 +182,79 @@ export function relayContract(make: MakeRelay) {
     await until(() => s.calls.settle.length > 0, 'settle');
     await sleep(30);
     assert.equal(s.calls.settle.length, 1);
-    const { micros, ...u } = s.calls.settle[0]!;
-    assert.deepEqual(u, { model: MODELS[0], input: 111, output: 444, cacheRead: 222, cacheWrite: 333 });
-    assert.ok(Number.isInteger(micros) && micros > 0);
+    assert.deepEqual(s.calls.settle[0], { model: MODELS[0], input: 111, output: 444, cacheRead: 222, cacheWrite: 333, micros: 5517 });
+  });
+
+  // 金額是照單價手算的；haiku 在輸入＋快取讀＋快取寫到 100000 時換價
+  for (const [name, model, [input, cacheRead, cacheWrite], micros] of [
+    ['sonnet', 'claude-sonnet-5-6', [111, 222, 333], 5517],
+    ['haiku', 'claude-haiku-5-5', [111, 222, 333], 277],
+    ['haiku 99999', 'claude-haiku-5-5', [98_999, 500, 500], 10_190],
+    ['haiku 100000', 'claude-haiku-5-5', [99_000, 500, 500], 50_948],
+  ] as const) {
+    run(`計價（${name}）：照 PRICES，無條件進位`, async () => {
+      const ai = upstream(), s = await setup(ai.fetch);
+      const sending = s.relay.send(grant, { ...body, model }, new AbortController().signal);
+      await within(ai.called, '送往 AI');
+      ai.push(startWith(input, cacheRead, cacheWrite) + textDelta('a') + done); ai.close();
+      await reading(await within(sending, '回應')).all();
+      await until(() => s.calls.settle.length === 1, 'settle');
+      assert.deepEqual(s.calls.settle[0], { model, input, output: 444, cacheRead, cacheWrite, micros });
+    });
+  }
+
+  const image = (size: number) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(size) } });
+  const pictured: Checked = { ...body, messages: [{ role: 'user', content: [image(300_000), image(200_000), { type: 'text', text: '請問這一題'.repeat(400) }] }] };
+  const estimated = (sent: string, input: number) => {
+    const want = (Buffer.byteLength(sent) - 500_000) / 2 + 2 * 1600;
+    assert.ok(Number.isInteger(input), `input ${input}`);
+    assert.ok(input >= Math.floor(want) && input <= Math.ceil(want) + 50, `估算輸入應約 ${Math.ceil(want)}，實際 ${input}`);
+  };
+
+  for (const [how, silent] of [['allow 沒過', true], ['AI 回應前 App 斷線', true], ['AI 回應後 App 斷線、沒給用量', false]] as const) {
+    run(`估算輸入（${how}）：位元組除以 2，不含圖片 base64，圖片每張 1600`, async () => {
+      const ai = upstream({ silent }), gate = deferred(), c = new AbortController();
+      const s = await setup(ai.fetch, how === 'allow 沒過' ? { allow: () => gate.promise } : {});
+      const sending = s.relay.send(grant, structuredClone(pictured), c.signal);
+      sending.catch(() => {});
+      await within(ai.called, '送往 AI');
+      if (how === 'allow 沒過') gate.reject(new ApiError('spend_limit'));
+      else if (silent) c.abort();
+      else {
+        ai.push(textDelta('partial'));
+        await reading(await within(sending, '回應')).until('partial');
+        c.abort();
+      }
+      await until(() => s.calls.settle.length > 0, 'settle');
+      const u = s.calls.settle[0]!;
+      estimated(ai.state.bodies[0]!, u.input);
+      assert.equal(u.micros, costMicros(u.model, u));
+    });
+  }
+
+  run('沒給完整用量：輸出取已知用量和「收到的文字位元組數 ÷ 2」較大者', async () => {
+    const ai = upstream(), s = await setup(ai.fetch), c = new AbortController();
+    const sending = send(s, c.signal);
+    await within(ai.called, '送往 AI');
+    const long = '很長的回答'.repeat(100); // 1500 位元組
+    ai.push(start + textDelta(long.slice(0, 250)) + textDelta(long.slice(250)));
+    const r = reading(await within(sending, '回應'));
+    await r.until(textDelta(long.slice(250)));
+    await r.reader.cancel();
+    await until(() => s.calls.settle.length > 0, 'settle');
+    const u = s.calls.settle[0]!;
+    assert.equal(u.input, 111);
+    assert.ok(u.output >= 750 && u.output <= 800, `output ${u.output}`);
+    assert.equal(u.micros, costMicros(u.model, u));
+  });
+
+  run('AI 沒送 message_stop 就斷線：算中途出錯，照記費用', async () => {
+    const ai = upstream(), s = await setup(ai.fetch);
+    const sending = send(s);
+    await within(ai.called, '送往 AI');
+    ai.push(start + textDelta('partial')); ai.close();
+    assert.equal(await reading(await within(sending, '回應')).all(), start + textDelta('partial') + STREAM_ERROR);
+    await until(() => s.calls.settle.length === 1, 'settle');
   });
 
   for (const [how, leave] of [
@@ -238,6 +317,15 @@ export function relayContract(make: MakeRelay) {
       else { assert.ok(got instanceof ApiError, String(got)); assert.equal(got.code, 'ai_failed'); assert.equal(got.status, 502); seen = `${got.message} ${String(got.cause ?? '')}`; }
       for (const secret of [KEY, QUESTION, 'UPSTREAM-SECRET']) assert.ok(!seen.includes(secret), seen);
       assert.equal(s.calls.firstText, 0);
+      await sleep(30);
+      if (name.startsWith('AI 回')) {
+        // AI 明確拒絕：不記
+        assert.equal(s.calls.settle.reduce((n, u) => n + costMicros(u.model, u), 0), 0);
+      } else {
+        // 連不上不算明確拒絕：可能已經送到了，往高估
+        assert.equal(s.calls.settle.length, 1);
+        assert.ok(s.calls.settle[0]!.input > 0);
+      }
     });
   }
 }

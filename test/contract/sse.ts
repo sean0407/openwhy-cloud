@@ -3,7 +3,9 @@ import { deferred, within } from './harness.ts';
 
 export const ev = (type: string, data: Record<string, unknown> = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 
-export const start = ev('message_start', { message: { model: 'claude-sonnet-5-6', usage: { input_tokens: 111, cache_read_input_tokens: 222, cache_creation_input_tokens: 333, output_tokens: 1 } } });
+export const startWith = (input: number, cacheRead: number, cacheWrite: number) =>
+  ev('message_start', { message: { model: 'claude-sonnet-5-6', usage: { input_tokens: input, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: cacheWrite, output_tokens: 1 } } });
+export const start = startWith(111, 222, 333);
 export const textDelta = (text: string) => ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text } });
 export const thinkingDelta = (thinking: string) => ev('content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking } });
 export const done = ev('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 444 } }) + ev('message_stop');

@@ -28,6 +28,8 @@ export interface Auth {
 export interface Quota {
   /** 可以查資料庫 */
   open(a: Account, id: string, kind: Kind): Promise<{ grant: Grant; charged: boolean }>;
+  /** 用 id 找開著的場次；不查資料庫；沒有或不是自己的丟 404，已結束或到期丟 409 */
+  grant(a: Account, id: string): Promise<Grant>;
   /** 每題呼叫；不查資料庫；不行就丟 ApiError */
   allow(g: Grant): Promise<void>;
   /** 扣場；可重複呼叫，只算一次；失敗要能補做，不擋住文字 */
@@ -51,6 +53,7 @@ export const ERRORS = {
   spend_limit: { status: 429, message: '已到費用上限，AI 暫停使用。' },
   too_fast: { status: 429, message: '送得太快了，請稍後再試。' },
   ai_failed: { status: 502, message: 'AI 沒有回應，請再試一次。' },
+  unavailable: { status: 503, message: '服務暫時不能用，請稍後再試。' },
 } as const;
 
 export type ErrorCode = keyof typeof ERRORS;
@@ -76,7 +79,31 @@ export class ApiError extends Error {
 }
 
 export const MODELS: readonly string[] = ['claude-sonnet-5-6', 'claude-haiku-5-5'];
-export const MESSAGE_FIELDS = ['model', 'max_tokens', 'system', 'messages', 'stream', 'thinking', 'output_config'] as const;
+/** 每百萬 token 的美元（也就是每個 token 幾 micros） */
+export type Price = { input: number; output: number; cacheRead: number; cacheWrite: number };
+export const PRICES: Record<string, Price & { long?: Price & { from: number } }> = {
+  'claude-sonnet-5-6': { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+  // long：輸入＋快取讀＋快取寫合計達 from 時，整題改用這組
+  'claude-haiku-5-5': { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125, long: { from: 100_000, input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 } },
+};
+
+/** 一次呼叫的費用（micros，無條件進位成整數）。所有金額一律由這裡算。 */
+export function costMicros(model: string, u: Pick<Usage, 'input' | 'output' | 'cacheRead' | 'cacheWrite'>): number {
+  const base = PRICES[model];
+  if (!base) throw new Error(`沒有單價：${model}`);
+  const p = base.long && u.input + u.cacheRead + u.cacheWrite >= base.long.from ? base.long : base;
+  // 單價放大 1000 倍成整數再加總，避免浮點誤差讓進位多算 1
+  const n = (price: number) => Math.round(price * 1000);
+  return Math.ceil((u.input * n(p.input) + u.output * n(p.output) + u.cacheRead * n(p.cacheRead) + u.cacheWrite * n(p.cacheWrite)) / 1000);
+}
+
+/** 缺用量時的估算：送出的位元組數（不含圖片的 base64）除以幾、每張圖算多少 token */
+export const ESTIMATE_BYTES_PER_TOKEN = 2;
+export const ESTIMATE_IMAGE_TOKENS = 1600;
+/** Google 登入的 state 多久過期 */
+export const AUTH_STATE_MS = 10 * 60 * 1000;
+
+export const MESSAGE_FIELDS =['model', 'max_tokens', 'system', 'messages', 'stream', 'thinking', 'output_config'] as const;
 export const MAX_TOKENS: Record<Kind, number> = { interview: 4096, practice: 4096, prep: 16000 };
 export const MAX_BODY_BYTES = 6 * 1024 * 1024;
 /** interview 與 practice 合計 */

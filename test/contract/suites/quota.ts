@@ -2,10 +2,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { ApiError, INTERVIEW_MS, MODELS, type Account, type Grant, type Kind, type Usage } from '../../../src/contract.ts';
+import { ApiError, ERRORS, INTERVIEW_MS,type Account, type Grant, type Kind, type Usage } from '../../../src/contract.ts';
 import { clock, HOUR, rejectsWith, within, type MakeQuota, type QuotaHarness, type QuotaOptions } from '../harness.ts';
 
-const usage = (micros: number): Usage => ({ model: MODELS[0]!, input: 100, output: 50, cacheRead: 0, cacheWrite: 0, micros });
+// 剛好值 micros 的用量（sonnet 快取讀每 10 個 token 是 1 micro）。micros 欄位故意給 0：金額要由 quota 自己算
+const usage = (micros: number): Usage => ({ model: 'claude-sonnet-5-6', input: 0, output: 0, cacheRead: micros * 10, cacheWrite: 0, micros: 0 });
 
 export function quotaContract(make: MakeQuota) {
   const run = (name: string, body: (h: QuotaHarness, time: ReturnType<typeof clock>) => Promise<void>, o: Partial<QuotaOptions> = {}) =>
@@ -321,6 +322,85 @@ export function quotaContract(make: MakeQuota) {
     await h.flush();
     assert.equal(await h.left(a), 2);
     assert.deepEqual(await h.quota.end(a, g.interview), { charged: true });
+  });
+
+  run('grant：找回開著的場次，內容和開場時相同；不查資料庫', async (h, time) => {
+    const a = await h.account({ credits: 2 });
+    const all = [await open(h, a), await open(h, a, 'practice'), await open(h, a, 'prep')];
+    time.advance(HOUR);
+    const before = h.db.calls();
+    for (const m of ['ok', 'error', 'hang'] as const) {
+      h.db.mode(m);
+      for (const { grant } of all) assert.deepEqual(await within(h.quota.grant(a, grant.interview), `grant（資料庫 ${m}）`), grant);
+    }
+    assert.equal(h.db.calls(), before);
+  });
+
+  run('grant：沒有或不是自己的 404（回應相同），已結束或到期 409，停用 401', async (h, time) => {
+    const a = await h.account({ credits: 3 }), b = await h.account({ credits: 1 });
+    const one = (await open(h, a)).grant, two = (await open(h, a)).grant;
+    const theirs = await rejectsWith(h.quota.grant(b, one.interview), 'not_found');
+    const nothing = await rejectsWith(h.quota.grant(b, randomUUID()), 'not_found');
+    assert.equal(theirs.message, nothing.message);
+    await h.quota.end(a, one.interview);
+    await rejectsWith(h.quota.grant(a, one.interview), 'conflict');
+    time.advance(INTERVIEW_MS + 1000);
+    await rejectsWith(h.quota.grant(a, two.interview), 'conflict');
+    const three = (await open(h, a)).grant;
+    await h.disable(a.id);
+    await rejectsWith(h.quota.grant(a, three.interview), 'signed_out');
+  });
+
+  run('場次結束後才出現第一個字仍扣一次，end 的 charged 變 true', async (h, time) => {
+    const a = await h.account({ credits: 3 }), g = (await open(h, a)).grant;
+    assert.deepEqual(await h.quota.end(a, g.interview), { charged: false });
+    await h.quota.firstText(g);
+    await h.quota.firstText(g);
+    await h.flush();
+    assert.equal(await h.left(a), 2);
+    assert.deepEqual(await h.quota.end(a, g.interview), { charged: true });
+    const late = (await open(h, a)).grant;
+    time.advance(INTERVIEW_MS + 1000);
+    await h.quota.firstText(late);
+    await h.flush();
+    assert.equal(await h.left(a), 1);
+  });
+
+  run('503：開場時資料庫連不上回 unavailable，不占名額也不算次數', async (h) => {
+    const a = await h.account({ credits: 1 }), id = randomUUID();
+    h.db.mode('error');
+    for (let i = 0; i < 4; i++) {
+      for (const kind of ['interview', 'practice', 'prep'] as const) {
+        const e = await rejectsWith(open(h, a, kind, kind === 'interview' ? id : randomUUID()), 'unavailable');
+        assert.equal(e.message, ERRORS.unavailable.message);
+      }
+    }
+    h.db.mode('ok');
+    await open(h, a, 'interview', id);
+    await open(h, a, 'practice');
+    await open(h, a, 'prep');
+  });
+
+  run('費用一律用 PRICES 計算，不理呼叫端給的 micros', async (h) => {
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    const tokens = { input: 111, output: 444, cacheRead: 222, cacheWrite: 333 };
+    await h.quota.settle(g, { model: 'claude-sonnet-5-6', ...tokens, micros: 999_999_999 });
+    await h.flush();
+    assert.equal(await h.spent(a), 5517);
+    await h.quota.settle(g, { model: 'claude-haiku-5-5', ...tokens, micros: 0 });
+    await h.flush();
+    assert.equal(await h.spent(a), 5517 + 277);
+    await h.quota.allow(g);
+  });
+
+  run('場次結束、帳號停用後的費用照記（中止的那一題也要算）', async (h) => {
+    const a = await h.account({ credits: 2 }), one = (await open(h, a)).grant, two = (await open(h, a)).grant;
+    await h.quota.end(a, one.interview);
+    await h.quota.settle(one, usage(100));
+    await h.disable(a.id);
+    await h.quota.settle(two, usage(200));
+    await h.flush();
+    assert.equal(await h.spent(a), 300);
   });
 
   run('429 spend_limit：個人到上限後 allow 拒絕，別人不受影響；沒出現文字也記費用；上限可設定', async (h) => {

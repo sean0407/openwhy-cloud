@@ -1,7 +1,8 @@
 // 約定「HTTP」表的 /v1/auth/*，不變的規則 4，內部模組 Auth，audit 的登入類動作
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clock, isError, within, type AuthHarness, type MakeAuth } from '../harness.ts';
+import { AUTH_STATE_MS } from '../../../src/contract.ts';
+import { clock, isError,within, type AuthHarness, type MakeAuth } from '../harness.ts';
 import { BASE, getCode, newUser, pkce, post, signIn, startUrl, tokens } from '../signin.ts';
 
 export function authContract(make: MakeAuth) {
@@ -85,6 +86,87 @@ export function authContract(make: MakeAuth) {
     const c = await getCode(send(h), h.approveGoogle, newUser());
     await isError(await exchange(h, b.code, c.verifier), 'bad_request');
     await isError(await h.handle(post('/v1/auth/token', { code: c.code })), 'bad_request');
+  });
+
+  run('HTTP token：verifier 錯過一次，那個 code 就作廢', async (h) => {
+    const a = await getCode(send(h), h.approveGoogle, newUser());
+    await isError(await exchange(h, a.code, pkce().verifier), 'bad_request');
+    await isError(await exchange(h, a.code, a.verifier), 'bad_request');
+  });
+
+  const begin = async (h: AuthHarness, state = 'client-state', port = '50123') => {
+    const { verifier, challenge } = pkce();
+    const res = await h.handle(new Request(startUrl({ challenge, port, state }), { redirect: 'manual' }));
+    assert.equal(res.status, 302);
+    return { verifier, google: new URL(res.headers.get('location')!).searchParams.get('state')! };
+  };
+  const callback = (h: AuthHarness, q: Record<string, string>) =>
+    h.handle(new Request(`${BASE}/v1/auth/callback?${new URLSearchParams(q)}`, { redirect: 'manual' }));
+  const refused = async (res: Response) => {
+    assert.equal(res.headers.get('location'), null, '不能轉址');
+    await isError(res, 'bad_request');
+  };
+
+  run('HTTP callback：帶對的 state 就 302 到本機位址，換得到憑證', async (h) => {
+    const user = newUser(), s = await begin(h);
+    const res = await callback(h, { code: await h.googleCode(user), state: s.google });
+    assert.equal(res.status, 302);
+    const back = new URL(res.headers.get('location')!);
+    assert.equal(back.origin, 'http://127.0.0.1:50123');
+    assert.deepEqual([...back.searchParams.keys()].sort(), ['code', 'state']);
+    assert.equal(back.searchParams.get('state'), 'client-state');
+    const t = await tokens(await exchange(h, back.searchParams.get('code')!, s.verifier));
+    assert.equal((await who(h, t.access))?.email, user.email);
+  });
+
+  run('HTTP callback：state 不對、沒帶、缺 code 回 400 不轉址', async (h) => {
+    const s = await begin(h), code = await h.googleCode(newUser());
+    await refused(await callback(h, { code, state: 'made-up-state' }));
+    await refused(await callback(h, { code, state: 'client-state' }));
+    await refused(await callback(h, { code }));
+    await refused(await callback(h, { state: s.google }));
+  });
+
+  run('HTTP callback：同一個 state 不能用兩次，同時送也只成功一次', async (h) => {
+    const s = await begin(h);
+    assert.equal((await callback(h, { code: await h.googleCode(newUser()), state: s.google })).status, 302);
+    await refused(await callback(h, { code: await h.googleCode(newUser()), state: s.google }));
+    const t = await begin(h);
+    const codes = await Promise.all(Array.from({ length: 5 }, () => h.googleCode(newUser())));
+    const all = await Promise.all(codes.map((code) => callback(h, { code, state: t.google })));
+    assert.equal(all.filter((r) => r.status === 302).length, 1);
+  });
+
+  run('HTTP callback：state 10 分鐘過期', async (h, time) => {
+    const early = await begin(h);
+    time.advance(AUTH_STATE_MS - 1000);
+    assert.equal((await callback(h, { code: await h.googleCode(newUser()), state: early.google })).status, 302);
+    const late = await begin(h);
+    time.advance(AUTH_STATE_MS + 1000);
+    await refused(await callback(h, { code: await h.googleCode(newUser()), state: late.google }));
+  });
+
+  run('503：換憑證時資料庫連不上回 unavailable', async (h) => {
+    const a = await getCode(send(h), h.approveGoogle, newUser());
+    h.db.mode('error');
+    await isError(await exchange(h, a.code, a.verifier), 'unavailable');
+  });
+
+  run('503：整個登入流程碰到資料庫壞掉，只會是照常轉址或 unavailable', async (h) => {
+    const s = await begin(h);
+    h.db.mode('error');
+    const res = await callback(h, { code: await h.googleCode(newUser()), state: s.google });
+    if (res.status === 302) await isError(await exchange(h, new URL(res.headers.get('location')!).searchParams.get('code')!, s.verifier), 'unavailable');
+    else await isError(res, 'unavailable');
+  });
+
+  run('503：refresh 時資料庫連不上，恢復後同一個 refresh 還能用', async (h) => {
+    const t = await login(h);
+    h.db.mode('error');
+    await isError(await refresh(h, t.refresh), 'unavailable');
+    h.db.mode('ok');
+    const next = await tokens(await refresh(h, t.refresh));
+    assert.ok(await who(h, next.access));
   });
 
   run('HTTP token：code 只能用一次，同時送也只成功一次', async (h) => {

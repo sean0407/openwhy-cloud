@@ -42,7 +42,7 @@ async function seed(): Promise<Who> {
   await sql`insert into ow.credits (account_id, delta) values (${who.id}, 5)`;
   await sql`insert into ow.spend (account_id, day, micros) values (${who.id}, '2027-01-05', 100)`;
   await sql`insert into ow.orders (account_id) values (${who.id})`;
-  await sql`insert into ow.audit (account_id, action) values (${who.id}, 'seed')`;
+  await sql`insert into ow.audit (account_id, action) values (${who.id}, 'login')`;
   return who;
 }
 
@@ -92,9 +92,27 @@ after(async () => {
   if (dir) await rm(dir, { recursive: true, force: true });
 });
 
-test('資料表：七張表都在', async () => {
+test('資料表：八張表都在', async () => {
   const have = (await tables()).map((t) => t.relname);
-  for (const t of Object.keys(APP_RIGHTS)) assert.ok(have.includes(t), `缺 ow.${t}`);
+  for (const t of [...Object.keys(APP_RIGHTS), 'deleted_spend']) assert.ok(have.includes(t), `缺 ow.${t}`);
+});
+
+test('audit：action 由資料庫限定，只收六種', async () => {
+  const c = await seed();
+  for (const action of ['login', 'logout', 'disable', 'delete', 'charge', 'admin']) await sql`insert into ow.audit (account_id, action) values (${c.id}, ${action})`;
+  for (const action of ['seed', 'Login', '', '題目內容']) {
+    await assert.rejects(async () => { await sql`insert into ow.audit (account_id, action) values (${c.id}, ${action})`; },
+      (e: { code?: string }) => ['23514', '23503', '22P02'].includes(e.code!), `收了 ${action}`);
+  }
+});
+
+test('credits：interview_id 一定是同一帳號真的場次', async () => {
+  const c = await seed(), d = await seed();
+  const put = (id: string) => sql`insert into ow.credits (account_id, delta, interview_id) values (${c.id}, -1, ${id})`;
+  for (const [id, what] of [[randomUUID(), '不存在的場次'], [d.interview, '別人的場次']] as const) {
+    await assert.rejects(async () => { await put(id); }, (e: { code?: string }) => e.code === '23503', what);
+  }
+  await put(c.interview);
 });
 
 test('RLS：每張表（含之後新增的）都有開，view 用呼叫者權限，ow_app 不擁有任何表', async () => {
@@ -175,9 +193,9 @@ test('隔離：改不到別人的列，也不能替別人新增', async () => {
   }
   await denied(as('ow_app', B.id, (tx) => tx`insert into ow.logins (account_id, refresh_hash, family) values (${A.id}, ${randomUUID()}, ${randomUUID()})`), '替 A 加登入');
   await denied(as('ow_app', B.id, (tx) => tx`insert into ow.interviews (id, account_id, kind) values (${randomUUID()}, ${A.id}, 'interview')`), '替 A 開場');
-  await denied(as('ow_app', B.id, (tx) => tx`insert into ow.credits (account_id, delta, interview_id) values (${A.id}, -1, ${randomUUID()})`), '扣 A 的場');
+  await denied(as('ow_app', B.id, (tx) => tx`insert into ow.credits (account_id, delta, interview_id) values (${A.id}, -1, ${A.interview})`), '扣 A 的場');
   await denied(as('ow_app', B.id, (tx) => tx`insert into ow.spend (account_id, day, micros) values (${A.id}, '2027-02-01', 1)`), '記到 A 的費用');
-  await denied(as('ow_app', B.id, (tx) => tx`insert into ow.audit (account_id, action) values (${A.id}, 'fake')`), '冒 A 留紀錄');
+  await denied(as('ow_app', B.id, (tx) => tx`insert into ow.audit (account_id, action) values (${A.id}, 'login')`), '冒 A 留紀錄');
   // 把自己的列改掛到別人名下
   await denied(as('ow_app', B.id, (tx) => tx`update ow.logins set account_id = ${A.id} where account_id = ${B.id}`), '把登入轉給 A');
   assert.equal(await everything(), before);
@@ -210,7 +228,8 @@ test('interviews：account_id＋id 是主鍵，kind 只有三種', async () => {
 
 test('場次帳：網站不能自己加場次，一次只能扣 1', async () => {
   for (const delta of [1, 100, -2, 0]) {
-    await denied(as('ow_app', A.id, (tx) => tx`insert into ow.credits (account_id, delta, interview_id) values (${A.id}, ${delta}, ${randomUUID()})`), `ow_app 寫入 ${delta}`);
+    // 用真的場次，擋下的原因才是數字不對
+    await denied(as('ow_app', A.id, (tx) => tx`insert into ow.credits (account_id, delta, interview_id) values (${A.id}, ${delta}, ${A.interview})`), `ow_app 寫入 ${delta}`);
   }
 });
 
@@ -225,7 +244,8 @@ test('場次帳：同一場只扣一次', async () => {
 
 test('場次帳：兩個帳號用同一個 id，各扣各的', async () => {
   const one = await seed(), two = await seed(), id = randomUUID();
-  for (const w of [one, two]) await as('ow_app', w.id, (tx) => tx`insert into ow.credits (account_id, delta, interview_id) values (${w.id}, -1, ${id})`);
+  for (const w of [one, two]) await sql`insert into ow.interviews (id, account_id, kind) values (${id}, ${w.id}, 'interview')`;
+  for (const w of [one, two])await as('ow_app', w.id, (tx) => tx`insert into ow.credits (account_id, delta, interview_id) values (${w.id}, -1, ${id})`);
   const rows = await sql`select sum(delta)::int as n from ow.credits where account_id in (${one.id}, ${two.id}) group by account_id`;
   assert.deepEqual(rows.map((r) => r.n), [4, 4]);
 });
@@ -269,6 +289,7 @@ test('管理指令：ow_admin 看得到所有帳號、能加場次與退款、�
     assert.equal((await tx`select id from ow.accounts where id in (${A.id}, ${B.id})`).length, 2);
     await tx`insert into ow.credits (account_id, delta) values (${B.id}, 10)`;
     assert.equal((await tx`update ow.accounts set disabled_at = now() where id = ${B.id} returning 1`).length, 1);
+    await tx`insert into ow.audit (account_id, action) values (${B.id}, 'admin')`;
   });
   await sql`update ow.accounts set disabled_at = null where id = ${B.id}`;
 });
@@ -300,6 +321,19 @@ test('刪除帳號：ow.delete_account() 整列刪除自己的資料，orders �
   assert.equal(await count('orders', 'account_id is null'), loose + 1);
   assert.equal(await deletions(), noted + 1);
   assert.deepEqual([await mine(A), await mine(B)], others);
+});
+
+test('刪除帳號：全站每天的費用總數不變，deleted_spend 只留日期和金額', async () => {
+  const one = await seed(), two = await seed();
+  await sql`insert into ow.spend (account_id, day, micros) values (${one.id}, '2027-01-06', 7)`;
+  const totals = async () => (await sql`select day::text as day, sum(micros)::int as micros
+    from (select day, micros from ow.spend union all select day, micros from ow.deleted_spend) x group by day order by day`).map((r) => [r.day, r.micros]);
+  const before = await totals();
+  for (const w of [one, two]) await as('ow_app', w.id, (tx) => tx`select ow.delete_account()`);
+  assert.deepEqual(await totals(), before);
+  const who = await sql`select a.attname from pg_attribute a where a.attrelid = 'ow.deleted_spend'::regclass and a.attnum > 0 and not a.attisdropped
+    and (a.atttypid = 'uuid'::regtype or a.attname in ('account_id', 'email', 'google_sub'))`;
+  assert.deepEqual(who.map((r) => r.attname), []);
 });
 
 test('刪除帳號：沒有身分時呼叫不會刪到任何東西', async () => {

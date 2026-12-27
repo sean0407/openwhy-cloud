@@ -19,6 +19,8 @@ export type AuthHarness = {
   /** 處理 /v1/auth/* 的 HTTP 請求；錯誤也用 Response 回，不丟例外 */
   handle(request: Request): Promise<Response>;
   approveGoogle: ApproveGoogle;
+  /** 只做「Google 發授權碼」這一半：回傳後端的假 Google 會認得的 code，測試自己打 /v1/auth/callback */
+  googleCode(user: GoogleUser): Promise<string>;
   /** 停用／刪除帳號（管理指令、DELETE /v1/me 走到的那條路） */
   disable(accountId: string): Promise<void>;
   remove(accountId: string): Promise<void>;
@@ -121,6 +123,8 @@ export async function isError(res: Response, ...codes: ErrorCode[]) {
   assert.ok(codes.includes(code), `代碼應為 ${codes.join('|')}，實際 ${res.status} ${text}`);
   assert.equal(res.status, ERRORS[code].status, text);
   assert.ok(typeof body.error.message === 'string' && body.error.message.length > 0);
+  // 503 不帶任何內部訊息：就是代碼表那一句
+  if (code === 'unavailable') assert.equal(body.error.message, ERRORS.unavailable.message);
   if (code === 'too_fast') {
     const after = res.headers.get('retry-after') ?? '';
     assert.match(after, /^[0-9]+$/, 'too_fast 要帶 retry-after（秒）');
