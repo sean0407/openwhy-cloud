@@ -366,6 +366,60 @@ export function quotaContract(make: MakeQuota) {
     assert.equal(await h.left(a), 1);
   });
 
+  for (const how of ['結束', '到期'] as const) {
+    run(`402：已${how}但還有請求在途（allow 過、還沒 settle）且沒扣的仍占用；全部 settle 才放回`, async (h, time) => {
+      const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+      await ask(h, g, 2);
+      if (how === '結束') await h.quota.end(a, g.interview);
+      else time.advance(INTERVIEW_MS + 1000);
+      await rejectsWith(open(h, a), 'no_interviews_left');
+      await h.quota.settle(g, usage(1));
+      await rejectsWith(open(h, a), 'no_interviews_left');
+      await h.quota.settle(g, usage(1));
+      await open(h, a);
+      assert.equal(await h.left(a), 1);
+    });
+  }
+
+  run('402：被 allow 拒絕的那次 settle，不能把還在途的那次放掉', async (h) => {
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    for (let i = 0; i < 29; i++) { await h.quota.allow(g); await h.quota.settle(g, usage(1)); }
+    await h.quota.allow(g); // 第 30 題，在途
+    await rejectsWith(h.quota.allow(g), 'too_fast');
+    await h.quota.settle(g, usage(1)); // 被拒那次的費用
+    await h.quota.end(a, g.interview);
+    await rejectsWith(open(h, a), 'no_interviews_left');
+    await h.quota.settle(g, usage(1));
+    await open(h, a);
+  });
+
+  // firstText 一定在同一個回應的 settle 之前（文字出現在回應途中，settle 在回應結束後）
+  for (const order of [
+    ['end', 'firstText', 'settle'], ['firstText', 'end', 'settle'], ['firstText', 'settle', 'end'],
+    ['end', 'settle'], ['settle', 'end'],
+  ] as const) {
+    run(`剩 1 場，順序 ${order.join(' → ')}，中途一直想再開一場：餘額不會是負數`, async (h) => {
+      const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+      await h.quota.allow(g);
+      const extra: Grant[] = [];
+      const tryOpen = async () => {
+        try { extra.push((await open(h, a)).grant); }
+        catch (e) { assert.ok(e instanceof ApiError && e.code === 'no_interviews_left', String(e)); }
+      };
+      for (const step of order) {
+        if (step === 'end') await h.quota.end(a, g.interview);
+        else if (step === 'firstText') await h.quota.firstText(g);
+        else await h.quota.settle(g, usage(1));
+        await tryOpen();
+      }
+      for (const x of extra) await h.quota.firstText(x);
+      await h.flush();
+      assert.equal(await h.left(a), 0);
+      // 第一場沒出現文字的話，放回的那一場要開得出來
+      assert.equal(extra.length, order.includes('firstText' as never) ? 0 : 1);
+    });
+  }
+
   run('503：開場時資料庫連不上回 unavailable，不占名額也不算次數', async (h) => {
     const a = await h.account({ credits: 1 }), id = randomUUID();
     h.db.mode('error');
