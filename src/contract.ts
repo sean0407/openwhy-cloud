@@ -36,8 +36,9 @@ export interface Quota {
   allow(g: Grant, call: string, reserve: number): Promise<void>;
   /** 扣場；可重複呼叫，只算一次；失敗要能補做，不擋住文字 */
   firstText(g: Grant): Promise<void>;
-  /** 每次 allow（包括被拒的）剛好一次；null＝不記費用；同一個 call 重送不重複算 */
-  settle(g: Grant, call: string, usage: Usage | null): Promise<void>;
+  /** 每次 allow（包括被拒的）剛好一次；null＝不記費用；同一個 call 重送不重複算。
+   * texted＝這一題送出過文字：釋放占用的同一步先扣場，和 firstText 走同一個只算一次的扣場 */
+  settle(g: Grant, call: string, usage: Usage | null, texted: boolean): Promise<void>;
   end(a: Account, id: string): Promise<{ charged: boolean }>;
 }
 
@@ -85,7 +86,7 @@ export const MODELS: readonly string[] = ['claude-sonnet-5-6', 'claude-haiku-5-5
 export type Price = { input: number; output: number; cacheRead: number; cacheWrite: number };
 export const PRICES: Record<string, Price & { long?: Price & { from: number } }> = {
   'claude-sonnet-5-6': { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
-  // long：輸入＋快取讀＋快取寫合計達 from 時，整題改用這組
+  // long：結算時輸入＋快取讀＋快取寫合計「超過」from，整題改用這組（預扣在達到 from 時就用，寧可多）
   'claude-haiku-5-5': { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125, long: { from: 100_000, input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 } },
 };
 
@@ -93,7 +94,7 @@ export const PRICES: Record<string, Price & { long?: Price & { from: number } }>
 export function costMicros(model: string, u: Pick<Usage, 'input' | 'output' | 'cacheRead' | 'cacheWrite'>): number {
   const base = PRICES[model];
   if (!base) throw new Error(`沒有單價：${model}`);
-  const p = base.long && u.input + u.cacheRead + u.cacheWrite >= base.long.from ? base.long : base;
+  const p = base.long && u.input + u.cacheRead + u.cacheWrite > base.long.from ? base.long : base;
   // 單價放大 1000 倍成整數再加總，避免浮點誤差讓進位多算 1
   const n = (price: number) => Math.round(price * 1000);
   return Math.ceil((u.input * n(p.input) + u.output * n(p.output) + u.cacheRead * n(p.cacheRead) + u.cacheWrite * n(p.cacheWrite)) / 1000);
@@ -104,6 +105,10 @@ export const ESTIMATE_BYTES_PER_TOKEN = 2;
 export const ESTIMATE_IMAGE_TOKENS = 4784;
 /** 一次 messages 最多幾張圖 */
 export const MAX_IMAGES = 20;
+/** 圖片只收這幾種 */
+export const IMAGE_MEDIA_TYPES: readonly string[] = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+/** thinking.type 只收這兩種；thinking 只能有 type、display */
+export const THINKING_TYPES: readonly string[] = ['adaptive', 'disabled'];
 /** Google 登入的 state 多久過期 */
 export const AUTH_STATE_MS = 10 * 60 * 1000;
 

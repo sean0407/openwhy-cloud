@@ -82,6 +82,7 @@ export type AppHarness = {
   audit(): Promise<AuditEntry[]>;
   /** 把後端保存的所有東西（資料表、Durable Object storage、紀錄）倒成一個字串 */
   dump(): Promise<string>;
+  /** 把等著補做的事做完，包括照 now 已經到期的鬧鐘（例如清掉過期的登入碼）；不靠另一次登入觸發 */
   flush(): Promise<void>;
   db: DbControl;
   close?(): Promise<void>;
