@@ -22,6 +22,8 @@ type Live = { object: any; ready: Promise<unknown> };
 type Room = { binding: string; id: string; name: string | undefined; data: Map<string, unknown>; alarm: number | null; due: number | null; live: Live | undefined };
 /** 和扣場模組共用的綁定；一個帳號編號一個，用 idFromName(帳號編號) */
 export const SHARED = 'ACCOUNTS';
+/** 物件剛好在時限前做完時，回程多花的時間 */
+const LATE_MS = 100;
 type Id = { toString(): string; name: string | undefined };
 
 const idOf = (binding: string, name: string) => createHash('sha256').update(`${binding}:${name}`).digest('hex');
@@ -34,7 +36,7 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
   /** 每個綁定被呼叫、被寫入（含設鬧鐘）幾次 */
   const traffic = { calls: {} as Record<string, number>, writes: {} as Record<string, number> };
   const add = (to: Record<string, number>, binding: string) => { to[binding] = (to[binding] ?? 0) + 1; };
-  let slow = 0, crash = false, hang = false, largest = 0;
+  let slow = 0, crash = false, hang = false, late = false, delivered = 0, largest = 0;
   /** 呼叫在路上的時間；平常只隔一輪，jitter 之後去程和回程各有一半機會隨機慢一點（差得夠大，先後才會真的對調） */
   const travel = async () => { await tick(); if (slow && Math.random() < 0.5) await new Promise((ok) => { setTimeout(ok, Math.random() * slow); }); };
 
@@ -112,7 +114,7 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
   const plain = (v: unknown) => (v instanceof Response || v instanceof Request ? v : structuredClone(v));
   async function call(room: Room, method: string, args: unknown[]) {
     add(traffic.calls, room.binding);
-    const sent = args.map(plain);
+    const sent = args.map(plain), start = Date.now();
     await travel();
     if (hang) await new Promise(() => {}); // 對方一直不回
     try {
@@ -122,6 +124,9 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
       if (typeof object[method] !== 'function') throw new Error(`${room.binding} 沒有方法 ${method}`);
       const got = plain(await object[method](...sent));
       if (slow) await travel();
+      // 參數裡的時限（真的時間）；物件在時限前做完，結果過了時限才送到
+      const by = late ? args.find((a): a is number => typeof a === 'number' && a > start && a < start + 60_000) : undefined;
+      if (by !== undefined) { await new Promise((ok) => { setTimeout(ok, by + LATE_MS - Date.now()); }); delivered++; }
       return got;
     } catch (e) {
       throw new Error(e instanceof Error ? e.message : String(e));
@@ -170,6 +175,10 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
     crashOnce() { crash = true; },
     /** 開著的時候，呼叫任何物件都永遠等不到回應 */
     hang(on: boolean) { hang = on; },
+    /** 開著的時候，帶時限的呼叫都照常做完，但結果剛過時限才送回 */
+    late(on: boolean) { late = on; },
+    /** 這樣晚送的有幾次 */
+    delivered: () => delivered,
     /** 響過的鬧鐘 */
     rings,
     /** 到目前為止的次數 */
