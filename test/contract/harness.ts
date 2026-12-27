@@ -47,10 +47,12 @@ export type QuotaHarness = {
   spent(a: Account): Promise<number>;
   /** 資料庫裡全站「今天（台灣，照 now）」的費用：spend＋deleted_spend */
   siteSpent(): Promise<number>;
-  /** 全站共用的那個 Durable Object 連不上（true）／恢復（false） */
+  /** 全站共用的那個 Durable Object 連不上（true）／恢復（false）。連不上時帳號端的 settle 照樣要返回，先存著，恢復後補送（flush 要送完） */
   siteDown(down: boolean): void;
-  /** 全站那個物件重新啟動：記憶體清掉，之後從資料庫（ow.spend_total）重算 */
+  /** 全站那個物件重新啟動：記憶體清掉，它自己的儲存（今日累計、在途預扣）還在；不查資料庫。帳號端存著的東西不受影響 */
   siteRestart(): Promise<void>;
+  /** 換成儲存是空的全站物件（第一次上線、儲存遺失）：要用 ow.spend_total 算一次，算好前 allow 丟 unavailable。不可以等資料庫回應才返回 */
+  siteReset(): Promise<void>;
   disable(accountId: string): Promise<void>;
   /** 刪除帳號（DELETE /v1/me 走到的那條路） */
   remove(accountId: string): Promise<void>;

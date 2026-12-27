@@ -101,7 +101,9 @@ export function costMicros(model: string, u: Pick<Usage, 'input' | 'output' | 'c
 
 /** 缺用量時的估算：送出的位元組數（不含圖片的 base64）除以幾、每張圖算多少 token */
 export const ESTIMATE_BYTES_PER_TOKEN = 2;
-export const ESTIMATE_IMAGE_TOKENS = 1600;
+export const ESTIMATE_IMAGE_TOKENS = 4784;
+/** 一次 messages 最多幾張圖 */
+export const MAX_IMAGES = 20;
 /** Google 登入的 state 多久過期 */
 export const AUTH_STATE_MS = 10 * 60 * 1000;
 
