@@ -284,3 +284,23 @@ check('退款、折讓還沒處理完：Email 留到處理完，折讓通知寄�
   for (let i = 0; i < 2; i++) { w.later(HOUR); await w.sweep(); }
   assert.deepEqual([(await row(w, o))[0], (await personal(w, o))[0]], ['allowance', null]);
 }, { at: '2027-02-28T10:00:00+08:00' });
+check('沒付成的（失敗、逾時）：下單滿 30 天才清；待付款與已付款不受影響；別的欄位都不動', async (w) => {
+  const code = { carrier: 'mobile', barcode: '/AB+1-.9' }, full = [w.a.email, '/AB+1-.9'];
+  const failed = await w.order(code), expired = await w.order(code);
+  await w.notify(w.ec.notice(w.ec.decline(failed.t)));
+  w.later(29 * DAY);
+  await w.sweep();
+  assert.deepEqual([(await w.row(failed)).status, (await w.row(expired)).status], ['failed', 'expired']);
+  for (const o of [failed, expired]) assert.deepEqual(await personal(w, o), full, '29 天還在');
+  const before = [await w.row(failed), await w.row(expired)];
+  w.later(DAY - HOUR);
+  await w.sweep();
+  for (const o of [failed, expired]) assert.deepEqual(await personal(w, o), full, '差一小時滿 30 天，還在');
+  const pending = await w.order(code), paid = await w.paid(code);
+  w.later(HOUR + MIN);
+  await w.sweep();
+  for (const [i, o] of [failed, expired].entries()) assert.deepEqual(await w.row(o), { ...before[i], email: null, barcode: null }, '滿 30 天');
+  assert.deepEqual([(await w.row(pending)).status, (await w.row(paid)).status], ['pending', 'paid']);
+  for (const o of [pending, paid]) assert.deepEqual(await personal(w, o), full);
+  assert.equal((await w.root`select email from ow.accounts where id = ${w.a.id}`)[0]!.email, w.a.email);
+});
