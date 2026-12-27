@@ -178,7 +178,9 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - 綠界明細是「已授權」送 `N`；「要關帳」送 `E` 再 `N`；「已關帳」送 `R`；「操作取消」送 `N`；其他狀態不送。
 - 時間限制（文件 /2885/）：20:15 到 20:30 不能呼叫，前後各留一分鐘；`E` 要在授權隔天 06:00 之後（都是台灣時間）。沒到時間就停在 `refunding`，由排程接手。當天送 `N` 文件沒寫限制，上線前核對。
 - 退刷送出後，明細多一筆負的或正的金額都當作已經退了（文件沒寫清楚是哪種）；認不出來就不再送，等人處理。明細的授權單號前面可能補零，要當作同一筆。
-- 不管授權單號是綠界給的還是人補的，查到的明細授權時間（`authtime`）和這張訂單的付款時間要差在 1 天以內。文件 /2894/ 的說明是 24 小時制，範例卻是「2016/5/12 下午 07:09:17」，兩種都認，其他寫法不猜（記 `detail_bad_auth_time`）。差超過 1 天、沒有或看不懂，就是別張的，不看它的狀態、不送任何動作，停在 `refunding`，記錄寫原因。滿 24 小時列進 `sweep()` 的清單（`kind: "refund"`）通知人。綠界可能回重複的單號，付款照樣要記進去，所以 `auth_no` 不能加唯一索引。
+- 不管授權單號是綠界給的還是人補的，查到的明細授權時間（`authtime`）和這張訂單的付款時間要差在 1 天以內。文件 /2894/ 的說明是 24 小時制，範例卻是「2016/5/12 下午 07:09:17」，兩種都認，其他寫法不猜（記 `detail_bad_auth_time`）。差超過 1 天就是別張的，沒有或看不懂就是不確定，都不看它的狀態、不送任何動作、不當成退完，停在 `refunding`，記錄寫原因。
+- 差超過 1 天（記 `detail_auth_time_differs`）：用 `ow.pay_auth_bad(id, tries, now)` 記下來，`sweep()` 馬上列進清單（`kind: "auth"`，`since` 是第一次發現的時間）通知人；使用者按退款時發現的也要記，下一次排程就會列。人工更正單號，或結案後重新按退款時清掉。沒有或看不懂的不算，滿 24 小時才列（`kind: "refund"`）。
+- 綠界可能回重複的單號，付款照樣要記進去，所以 `auth_no` 不能加唯一索引。
 - 結果不明就停在 `refunding`，場次不還，由排程接著做。只有第一次就被明確拒絕、再看一次明細也沒變，才把場次加回來。排程接手後被拒，不能當作沒退。
 - 授權單號（`gwsr`）：查詢訂單會不會回，文件說法不一（/2890/ 沒列、/5675/ 說會），有回就存。沒有的話，退款時用訂單編號查 `/1.0.0/CreditDetail/QueryTrade`（文件 /9088/，網域 `ecpayment`，用付款那一組金鑰加密），取 `TradeID`。
 - 還是要不到：照樣收下退款、停在 `refunding`，沒送過任何動作，排程每 10 分鐘再要一次；滿 1 小時列進 `sweep()` 的清單（`kind: "auth"`）通知人。人補上授權單號，或到後台退好再結案（見「人工處理」）。
@@ -203,14 +205,14 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - 四類各有自己的份：約 12、12、10、4 個綠界要求（做到一半的那筆做完）或 45 秒就停，所以待付款再多也擋不到別類，一次合計不超過 50 個。剩下的下次再做，也算跑完。個別問不到、403、對不上也算；資料庫出錯不算，`done` 是 false。
 - **60 分鐘沒有跑完一次，就不能下單**；通知、看紀錄、退款照常。
 - 綠界回 403：全部停 30 分鐘；只有驗證手機條碼收到的例外（見「發票」）。這時按退款會先收回場次，之後再送。
-- `sweep()` 回傳並記錄卡超過 24 小時的退款與發票，以及 1 小時還要不到授權單號的退款。
+- `sweep()` 回傳並記錄卡滿 24 小時的退款與發票，以及授權單號有問題的退款：滿 1 小時還要不到的，和查到是別筆的（馬上列）。
 
 ### 人工處理
 `ow_ops` 的人員先用 `select * from ow.pay_stuck(now())` 看清單，到綠界後台確認那一筆，再執行下面其中一個。一定要在後台看到結果才動手，不能只看有沒有卡住。5 分鐘內剛送出的不能動。
 | 情況 | 執行 |
 |---|---|
 | `auth`：後台查得到授權單號 | `select ow.pay_set_auth('<訂單編號>', '<授權單號>', '<理由>', now())`，排程接著退。別張訂單已經有的單號不收（`auth_taken`，前面補零的算同一個） |
-| 人工補的授權單號填錯，還沒退成 | 再執行一次 `ow.pay_set_auth`，填對的單號與理由；每次填的單號都留紀錄。綠界自己給的單號不能改（`auth_state`），到後台退好再結案。記錄寫授權時間對不上時，先查是不是填錯 |
+| `auth`：人工補的單號是別筆的，還沒退成 | 再執行一次 `ow.pay_set_auth`，填對的單號與理由；每次填的單號都留紀錄。綠界自己給的單號不能改（`auth_state`），到後台退好再結案 |
 | `auth`、`refund`：錢已經在後台退了，或確定一毛都沒退 | `select ow.pay_close_refund('<訂單編號>', <true 已退｜false 沒退>, '<理由>', now())`；帳號已刪除的只能結「已退」 |
 | `invoice`：手機條碼有問題 | `select ow.pay_invoice_ecpay('<訂單編號>', '<理由>', now())`，改存綠界載具，排程重開；先通知使用者 |
 | `invoice`：字軌用完 | 到後台補字軌，不用執行什麼，排程會再開 |
@@ -223,7 +225,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 | 身分 | 可以 |
 |---|---|
 | `ow_app`（網站） | 讀自己的訂單（讀不到 Email、手機條碼、結案紀錄，也讀不到發票表，發票狀態與號碼由 `pay_orders` 給）；`pay_orders`、`pay_unfinished`（只回有沒有還沒做完的）、`pay_link`、`pay_open`、`pay_who`、`pay_check_barcode`、`pay_start`、`pay_refund_block`、`pay_refund`。加不了場次，寫不進付款、退款、發票結果 |
-| `ow_pay`（收款） | 沒有任何資料表權限；只能執行 `pay_paid`、`pay_unpaid`、`pay_next`、`pay_paused`、`pay_refunded`、`pay_refund_failed`、`pay_invoice_next`、`pay_invoice_done`、`pay_invoice_to_ecpay`、`pay_swept`、`pay_pause`、`pay_pause_barcode`、`pay_stuck` |
+| `ow_pay`（收款） | 沒有任何資料表權限；只能執行 `pay_paid`、`pay_unpaid`、`pay_next`、`pay_paused`、`pay_auth_bad`、`pay_refunded`、`pay_refund_failed`、`pay_invoice_next`、`pay_invoice_done`、`pay_invoice_to_ecpay`、`pay_swept`、`pay_pause`、`pay_pause_barcode`、`pay_stuck` |
 | `ow_ops`（營運，一人一個帳號） | 只有 `pay_stuck`、`pay_close_refund`、`pay_set_auth`、`pay_invoice_ecpay`、`pay_invoice_by_hand` |
 
 資料庫另外自己守住：一張訂單的場次合計只會是 0 或 1，狀態要相符，收回後餘額不能是負的；訂單與發票不能刪，下單內容與綠界編號不能改（人工補的授權單號例外，要和紀錄一起改）。上鎖順序是扣場的帳號鎖 → 帳號 → 場次帳 → 訂單 → 發票。

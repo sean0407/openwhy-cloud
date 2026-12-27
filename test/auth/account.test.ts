@@ -1,6 +1,6 @@
 // 資料隔離（每張表、每個動作，從資料庫目錄列出）與刪除帳號
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { AUTH_STATE_MS } from '../../src/contract.ts';
 import { isError, sleep } from '../contract/harness.ts';
 import { ADMIN_KEY, bearer, check, code, exchange, login, logout, newUser, refresh, retry, tokens, who, type GoogleUser, type RealHarness, type Tokens } from './real.ts';
@@ -29,8 +29,10 @@ const columns = (h: RealHarness, t: Table) => h.root<Column[]>`
 
 /** 新表的必填欄位照型別自動填；有額外限制（例如只收幾種值）的才要寫在這裡 */
 const SAMPLE: Record<string, Record<string, unknown>> = {
-  interviews: { kind: 'interview' }, credits: { delta: 5 }, audit: { action: 'login' },
+  interviews: { kind: 'interview' }, credits: { delta: 5 }, audit: { action: 'login' }, pay_links: { kind: 'ticket' },
 };
+/** 長度或格式有限制、每次又要不同的 */
+const FRESH: Record<string, Record<string, () => unknown>> = { pay_links: { hash: () => randomBytes(32).toString('base64url') } };
 const byType: Record<string, () => unknown> = {
   uuid: randomUUID, text: () => `sample-${randomUUID()}`, 'character varying': () => `sample-${randomUUID()}`, date: () => '2027-01-05',
   'timestamp with time zone': () => '2027-01-05T00:00:00Z', boolean: () => false, smallint: () => 1, integer: () => 1, bigint: () => 1, numeric: () => 1, jsonb: () => ({}),
@@ -39,7 +41,7 @@ async function insertion(h: RealHarness, t: Table, owner: string | null) {
   const row: Record<string, unknown> = { [t.owner!]: owner };
   for (const c of await columns(h, t)) {
     if (!c.needed || c.name === t.owner) continue;
-    row[c.name] = SAMPLE[t.name]?.[c.name] ?? byType[c.type]?.();
+    row[c.name] = SAMPLE[t.name]?.[c.name] ?? FRESH[t.name]?.[c.name]?.() ?? byType[c.type]?.();
     assert.notEqual(row[c.name], undefined, `${t.name}.${c.name}（${c.type}）不知道怎麼填，請在 SAMPLE 加一筆`);
   }
   const names = Object.keys(row);
@@ -203,7 +205,10 @@ check('隔離：拿別人的帳號編號拼自己的憑證，認不出任何人�
 // ── 刪除帳號 ──
 const erase = (h: RealHarness, p: Person, confirm: unknown = p.user.email) => h.handle(bearer(p.t.access, 'DELETE', '/v1/me', { confirm }));
 /** 刪除後可以留下的列，和那些列可以有值的欄位。沒列到的表一列都不能留；付款加欄位時，依法要留的寫在這裡 */
-const KEPT: Record<string, string[]> = { orders: ['id', 'created_at'], audit: ['id', 'action', 'created_at'], deleted_spend: ['day', 'micros'] };
+const KEPT: Record<string, string[]> = {
+  orders: ['id', 'created_at', 'trade_no', 'amount', 'status', 'carrier', 'ecpay_no', 'auth_no', 'paid_at', 'refund_at', 'refunded_at', 'auth_bad_at', 'tried_at', 'tries', 'closings'],
+  audit: ['id', 'action', 'created_at'], deleted_spend: ['day', 'micros'],
+};
 
 check('刪除帳號：每張表都查不到，只留規定的欄位；別人的一個字都沒變', async (h) => {
   const [a, b] = await two(h), all = (await tables(h)).filter((t) => t.owner || KEPT[t.name]);
@@ -219,6 +224,10 @@ check('刪除帳號：每張表都查不到，只留規定的欄位；別人的�
     }
   }
   assert.ok(traces.size >= 6, `對照組：每張表的編號都有收進來 ${traces.size}`);
+  for (const name of ['pay_links', 'pay_barcode_checks']) {
+    const t = all.find((x) => x.name === name);
+    assert.ok(t && (await lines(t, a.id)).length, `對照組：${name} 有這個人的列，刪除後要清掉`);
+  }
   assert.equal((await erase(h, a)).status, 204);
   assert.equal(await who(h, a.t.access), null);
   await isError(await h.handle(bearer(a.t.access)), 'signed_out');

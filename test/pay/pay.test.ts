@@ -344,7 +344,7 @@ check('網站身分加不了場次、改不了訂單與發票，也不能執行�
     ['pay_invoice_next', (tx) => tx`select ow.pay_invoice_next(${at})`], ['pay_invoice_done', (tx) => tx`select ow.pay_invoice_done(${id}, 1, 'none', null, null)`],
     ['pay_swept', (tx) => tx`select ow.pay_swept(${at})`], ['pay_pause', (tx) => tx`select ow.pay_pause(${at})`], ['pay_stuck', (tx) => tx`select ow.pay_stuck(${at})`],
     ['pay_close_refund', (tx) => tx`select ow.pay_close_refund(${o.t.no}, true, 'x', ${at})`], ['pay_held', (tx) => tx`select ow.pay_held(${w.a.id}, ${at})`], ['pay_forget', (tx) => tx`select ow.pay_forget(${id})`],
-    ['pay_paused', (tx) => tx`select ow.pay_paused(${at})`], ['pay_invoice_to_ecpay', (tx) => tx`select ow.pay_invoice_to_ecpay(${id}, 0, ${at})`], ['pay_note', (tx) => tx`select ow.pay_note(${id}, 'x', 'x', ${at})`],
+    ['pay_paused', (tx) => tx`select ow.pay_paused(${at})`], ['pay_auth_bad', (tx) => tx`select ow.pay_auth_bad(${id}, 1, ${at})`], ['pay_invoice_to_ecpay', (tx) => tx`select ow.pay_invoice_to_ecpay(${id}, 0, ${at})`], ['pay_note', (tx) => tx`select ow.pay_note(${id}, 'x', 'x', ${at})`],
     ['pay_set_auth', (tx) => tx`select ow.pay_set_auth(${o.t.no}, '1', 'x', ${at})`], ['pay_invoice_ecpay', (tx) => tx`select ow.pay_invoice_ecpay(${o.t.no}, 'x', ${at})`],
     ['pay_invoice_by_hand', (tx) => tx`select ow.pay_invoice_by_hand(${o.t.no}, 'issued', 'AB12345678', ${at}, 'x', ${at})`],
     ['pay_pause_barcode', (tx) => tx`select ow.pay_pause_barcode(${at})`], ['看驗證紀錄', (tx) => tx`select * from ow.pay_barcode_checks`], ['清驗證紀錄', (tx) => tx`delete from ow.pay_barcode_checks`],
