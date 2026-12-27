@@ -1,6 +1,6 @@
 // 帳號物件與全站物件共用的型別與小工具。
 import type postgres from 'postgres';
-import { DAY_UTC_OFFSET_MS, type ErrorCode, type Grant, type Kind, type Usage } from '../contract.ts';
+import { CALL_MS, DAY_UTC_OFFSET_MS, type ErrorCode, type Grant, type Kind, type Usage } from '../contract.ts';
 
 /** Durable Object 的 ctx.storage 用到的部分。中間沒有 await 的幾個寫入，官方保證一次寫完或都沒寫 */
 export type Store = {
@@ -19,14 +19,14 @@ export type Reply<T> = { ok: true; value: T } | { ok: false; code: ErrorCode; re
 export const ok = <T>(value: T): Reply<T> => ({ ok: true, value });
 export const no = (code: ErrorCode, retryAfter?: number): Reply<never> => ({ ok: false, code, ...(retryAfter === undefined ? {} : { retryAfter }) });
 
-/** 一題的結算。key 不含帳號編號；day＝結算那天（台灣日期） */
+/** 一題的結算。key 不含帳號編號；day＝費用屬於哪一天（台灣日期） */
 export type Bill = { key: string; micros: number; day: string };
 
 /** 全站物件的遠端呼叫 */
 export type SiteObject = {
   flush(): Promise<void>;
   reserve(key: string, micros: number): Promise<Reply<null>>;
-  /** 同一個 key 重送不重複算；micros 是 0 就只放掉預扣 */
+  /** 同一個 key 只算一次，金額不同時取大的；micros 是 0 就只放掉預扣 */
   settle(bills: Bill[]): Promise<Reply<null>>;
 };
 
@@ -44,8 +44,16 @@ export type AccountObject = {
 export type State = 'active' | 'disabled' | 'deleted';
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
+/** 每個帳號每天（台灣時間）最多開幾場 interview，沒扣場也算 */
+export const INTERVIEWS_PER_DAY = 20;
+/** 同一帳號任意 60 秒內最多嘗試幾題，被拒的也算；再多就不呼叫全站物件 */
+export const ATTEMPTS_PER_WINDOW = 120;
+/** 場次到期後在物件裡留多久 */
+export const KEEP_INTERVIEW_MS = 7 * DAY_MS;
 /** 台灣日期 */
 export const dayOf = (ms: number) => new Date(ms + DAY_UTC_OFFSET_MS).toISOString().slice(0, 10);
+/** 一直沒結算的題算在到期那天；放行時的那天更晚（時鐘倒退過）就算那天 */
+export const dueDay = (at: number, day: string) => { const due = dayOf(at + CALL_MS); return due > day ? due : day; };
 /** 台灣那一天從哪個時刻開始 */
 export const dayStart = (ms: number) => Date.parse(dayOf(ms)) - DAY_UTC_OFFSET_MS;
 
