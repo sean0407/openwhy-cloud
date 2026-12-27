@@ -37,7 +37,7 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | 409 | `conflict` | 同一個 id 用在不同用途，或場次已結束 |
 | 413 | `too_large` | 太大 |
 | 429 | `spend_limit` | 到達個人或全站費用上限；AI 停止，App 其他功能照常 |
-| 429 | `too_fast` | 同一帳號 60 秒內超過 30 題；帶 `retry-after`（秒） |
+| 429 | `too_fast` | 同一帳號任意 60 秒內超過 30 題（`prep` 也算）；帶 `retry-after`（秒），等完就能再問 |
 | 502 | `ai_failed` | AI 沒回應或拒絕；不含對方的原始錯誤 |
 
 已經開始轉送後才出錯：送 `event: error`，`data: {"type":"error","error":{"type":"ai_failed"}}`，然後結束。
@@ -67,12 +67,12 @@ interface Quota {
 }
 interface Relay { send(g: Grant, body: Checked, signal: AbortSignal): Promise<Response> }
 type Usage = { model: string; input: number; output: number; cacheRead: number; cacheWrite: number; micros: number }; // micros＝百萬分之一美元
-class ApiError extends Error { status: number; code: string }
+class ApiError extends Error { status: number; code: string; retryAfter?: number }
 ```
 每個介面都有假的替身（`src/fake/`），和真的程式通過同一套 `test/contract/*.ts`。中途斷線也要 `settle`，用已知的用量。
 
 ## 資料表（schema `ow`，一次建好）
-`accounts(id, email, google_sub, disabled_at)`、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id)`（其他欄位留給付款）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；不含內容）。各表另有時間欄位。
+`accounts(id, email, google_sub, disabled_at)`、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id)`（其他欄位留給付款）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；`action` 是 `login`、`logout`、`disable`、`delete`、`charge`、`admin`；不含內容）。各表另有時間欄位。
 - 「只加不改」是對網站帳號而言。刪除帳號由 `ow.delete_account()` 執行：場次帳、登入、場次、費用整列刪除，`orders` 留下依法要留的欄位並清空 `account_id`，`audit` 留一筆不含身分的刪除紀錄。
 - 建帳號、用 Google 識別碼或 refresh 找人、加總全站費用，都走 `security definer` 函式，並固定 `search_path`。
 角色：`ow_app` 只能經 RLS 存取 `app.me` 那個帳號；`ow_admin` 給 Sean 的管理指令；網站不能用管理員連線。
