@@ -104,7 +104,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 每個介面都有假的替身（`src/fake/`），和真的程式通過同一套 `test/contract/*.ts`。中途斷線也要 `settle`，用已知的用量。
 
 ## 付款
-應徵者用信用卡一次付清買 1 場 `interview`，NT$129（含稅）。綠界收款並開電子發票。程式在 `src/pay/`，資料庫部分在 `db/0002_pay.sql`（還在 `test/pay/0002_pay.sql` 時是提案，未生效），檢查在 `test/pay/`。
+應徵者用信用卡一次付清買 1 場 `interview`，NT$129（含稅）。綠界收款並開電子發票。程式在 `src/pay/`，資料庫部分在 `db/0002_pay.sql`，檢查在 `test/pay/`。
 
 ### HTTP
 | 方法與路徑 | 誰 | 送 | 回 |
@@ -169,6 +169,8 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - `sweep()` 回傳並記錄卡超過 24 小時的退款與發票。
 
 ### 人工結案
+
+`closings` 每一筆的 `at` 由營運填，另記資料庫自己的時間 `db_at`，兩者差很多時要查。
 `ow_ops` 的人員先到綠界後台確認那一筆，再執行 `select ow.pay_close_refund('<訂單編號>', <true 已退｜false 一毛都沒退>, '<理由>', now())`。5 分鐘內剛送出的不能結；帳號已刪除的只能結「已退」。誰、何時、結果、理由寫進 `closings`，只加不改。`select * from ow.pay_stuck(now())` 看清單。一定要看到綠界後台的退款或未退款狀態才結，不能只看有沒有卡住。
 
 ### 誰能做什麼
