@@ -15,48 +15,70 @@ export function reservedIn(all: Iterable<Reserved>, now: number): number {
   return sum;
 }
 
-export function makeSite(db: Db, now: Now, limit: number) {
-  const spend: DaySpend = { day: '', micros: 0 }, reserved = new Map<string, Reserved>();
-  /** 連不上時沒送到的 settle，恢復後補上 */
-  const owed: { key: string; micros: number }[] = [];
-  let down = false, loaded = true;
+/** done：今天算過的題，補送重複時用來擋 */
+type State = DaySpend & { reserved: Map<string, Reserved>; done: Set<string> };
 
-  async function load() {
-    await db.flush(); // 還沒寫進資料庫的費用要先寫，重算才不會漏
-    await db.query(() => {
-      if (loaded) return;
-      spend.day = dayOf(now());
-      spend.micros = db.siteSpent(spend.day);
-      loaded = true;
-    });
+/**
+ * account 是帳號端：
+ * counted＝手上還沒送到、但費用已經寫進資料庫的題（從資料庫重算時已經包含）；ready＝可以補送了。
+ */
+export function makeSite(db: Db, now: Now, limit: number, account: { counted(): string[]; ready(): void }) {
+  /** 重啟後還在的儲存；memory 是它讀進來的樣子，每次改完都要存回去 */
+  let storage: State | null = null, memory: State | null = null;
+  let down = false, loading: Promise<void> | undefined;
+
+  const save = () => { storage = structuredClone(memory); };
+
+  /** 儲存是空的才會用到；失敗了等下一次再試 */
+  function load(): Promise<void> {
+    return loading ??= (async () => {
+      await db.flush(); // 已經算過、還沒寫進資料庫的費用要先寫，加總才不會漏
+      await db.query(() => {
+        const day = dayOf(now());
+        memory = { day, micros: db.siteSpent(day), reserved: new Map(), done: new Set(account.counted()) };
+        save();
+      });
+      account.ready();
+    })().catch(() => {}).finally(() => { loading = undefined; });
   }
 
-  function apply(key: string, micros: number) {
-    reserved.delete(key);
-    if (loaded) addTo(spend, now(), micros); // 沒載入時不加：之後從資料庫重算就包含它
+  function reach(): State {
+    if (down || !memory) throw new ApiError('unavailable');
+    const today = dayOf(now());
+    if (memory.day !== today) Object.assign(memory, { day: today, micros: 0, done: new Set() });
+    return memory;
   }
 
   return {
-    held: { spend, reserved, owed },
+    held: () => storage,
+    load: async () => { if (!memory) await load(); },
     async reserve(key: string, micros: number) {
-      if (down) throw new ApiError('unavailable');
-      if (!loaded) await load();
-      for (const [k, r] of reserved) if (now() >= r.at + CALL_MS) reserved.delete(k);
-      if (!(todayOf(spend, now()) + reservedIn(reserved.values(), now()) + micros <= limit)) throw new ApiError('spend_limit');
-      reserved.set(key, { at: now(), micros });
+      // 資料庫正常時馬上就算好；沒好就不等，直接回 503
+      if (!down && !memory) await Promise.race([load(), new Promise((ok) => { setTimeout(ok, 0); })]);
+      const s = reach();
+      for (const [k, r] of s.reserved) if (now() >= r.at + CALL_MS) s.reserved.delete(k);
+      if (s.micros + reservedIn(s.reserved.values(), now()) + micros > limit) throw new ApiError('spend_limit');
+      s.reserved.set(key, { at: now(), micros });
+      save();
     },
-    settle(key: string, micros: number) {
-      if (down) owed.push({ key, micros }); else apply(key, micros);
+    /** day：這筆費用是哪一天的；隔天才補送到的不算進今天 */
+    settle(key: string, micros: number, day: string) {
+      const s = reach();
+      s.reserved.delete(key);
+      if (day === s.day && !s.done.has(key)) {
+        s.done.add(key);
+        s.micros += micros;
+      }
+      save();
     },
     setDown(v: boolean) {
       down = v;
-      if (!down) for (const o of owed.splice(0)) apply(o.key, o.micros);
+      if (!down) account.ready();
     },
-    async restart() {
-      loaded = false;
-      reserved.clear();
-      owed.length = 0;
-      await load().catch(() => {}); // 資料庫也壞了就等下一題再試，載入前不放行
+    async restart() { memory = structuredClone(storage); },
+    async reset() {
+      storage = memory = null;
+      void load();
     },
   };
 }

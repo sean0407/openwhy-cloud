@@ -1,4 +1,4 @@
-import { ApiError, MAX_TEXT_BYTES, MAX_TOKENS, MESSAGE_FIELDS, MODELS, type Checked, type Kind } from '../contract.ts';
+import { ApiError, MAX_IMAGES, MAX_TEXT_BYTES, MAX_TOKENS, MESSAGE_FIELDS, MODELS, type Checked, type Kind } from '../contract.ts';
 import type { MakeApp } from '../../test/contract/harness.ts';
 import { authOn } from './auth.ts';
 import { makeDb } from './db.ts';
@@ -29,12 +29,15 @@ function check(body: Record<string, unknown>, kind: Kind): Checked {
     && Array.isArray(body.messages) && body.messages.every(isMessage)
     && (system === undefined || typeof system === 'string' || (Array.isArray(system) && system.every(isText)));
   if (!ok) throw new ApiError('bad_request');
-  if (measure(body as Checked).textBytes > MAX_TEXT_BYTES) throw new ApiError('too_large');
+  const { textBytes, images } = measure(body as Checked);
+  if (images > MAX_IMAGES) throw new ApiError('bad_request');
+  if (textBytes > MAX_TEXT_BYTES) throw new ApiError('too_large');
   return body as Checked;
 }
 
 export const makeApp: MakeApp = async (o) => {
-  const db = makeDb(o.now), login = authOn(db, o.now), { quota, held } = quotaOn(db, o);
+  const db = makeDb(o.now), login = authOn(db, o.now), { quota, site, flush, held } = quotaOn(db, o);
+  await site.load();
   const relay = await makeRelay({ now: o.now, quota, fetch: o.fetch, apiKey: o.apiKey });
 
   async function route(request: Request): Promise<Response> {
@@ -82,8 +85,8 @@ export const makeApp: MakeApp = async (o) => {
     disable: db.disable, dbDisable: db.dbDisable,
     spent: async (account) => db.spent(account),
     audit: db.audit,
-    dump: async () => JSON.stringify({ tables: db.tables, memory: db.memory, login: login.held, quota: held }, (_, v) => (v instanceof Map || v instanceof Set ? [...v] : v)),
-    flush: db.flush,
+    dump: async () => JSON.stringify({ tables: db.tables, memory: db.memory, login: login.held, quota: held() }, (_, v) => (v instanceof Map || v instanceof Set ? [...v] : v)),
+    flush,
     db: db.control,
   };
 };

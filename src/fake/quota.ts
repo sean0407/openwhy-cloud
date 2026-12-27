@@ -8,7 +8,24 @@ import { dayOf, makeDb, type Db, type Interview } from './db.ts';
 import { addTo, makeSite, reservedIn, todayOf } from './site.ts';
 
 export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_MICROS, globalMicros = SPEND_GLOBAL_DAY_MICROS }: QuotaOptions) {
-  const site = makeSite(db, now, globalMicros);
+  /** 還沒送到全站那邊的 settle；written＝費用已經寫進資料庫 */
+  const outbox = new Map<string, { micros: number; day: string; written: boolean }>();
+  const site = makeSite(db, now, globalMicros, {
+    counted: () => [...outbox].filter(([, o]) => o.written).map(([key]) => key),
+    ready: () => deliver(),
+  });
+  function deliver() {
+    for (const [key, o] of outbox) {
+      try { site.settle(key, o.micros, o.day); } catch { return; } // 還連不上，留著下次補送
+      outbox.delete(key);
+    }
+  }
+  async function flush() {
+    await db.flush();
+    await site.load();
+    deliver();
+  }
+
   /** 算過的請求 */
   const settled = new Set<string>();
   /** 用雜湊：帳號刪除後還要擋重送，但不能留下帳號 id */
@@ -104,13 +121,19 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
       const micros = usage ? costMicros(usage.model, usage) : 0, day = dayOf(now()), m = db.memory.get(g.account);
       settled.add(key);
       m?.interviews.get(g.interview)?.underway.delete(call);
-      site.settle(key, micros);
+      const sending = { micros, day, written: false };
+      outbox.set(key, sending);
+      deliver();
       if (!micros) return;
       if (m) addTo(m.spend, now(), micros);
       await db.write(g.account, () => {
+        sending.written = true;
         const row = db.tables.spend.find((s) => s.account === g.account && s.day === day);
         if (row) row.micros += micros; else db.tables.spend.push({ account: g.account, day, micros });
-      }, () => db.addDeletedSpend(day, micros));
+      }, () => {
+        sending.written = true;
+        db.addDeletedSpend(day, micros);
+      });
     },
 
     async end(a, id) {
@@ -124,11 +147,12 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
     },
   };
 
-  return { quota, site, held: { site: site.held, settled } };
+  return { quota, site, flush, held: () => ({ site: site.held(), settled, outbox }) };
 }
 
 export const makeQuota: MakeQuota = async (o) => {
-  const db = makeDb(o.now), { quota, site } = quotaOn(db, o);
+  const db = makeDb(o.now), { quota, site, flush } = quotaOn(db, o);
+  await site.load();
   return {
     quota,
     async account({ credits = 0 } = {}): Promise<Account> {
@@ -139,7 +163,7 @@ export const makeQuota: MakeQuota = async (o) => {
     left: async (a) => db.left(a.id),
     spent: async (a) => db.spent(a.id),
     siteSpent: async () => db.siteSpent(dayOf(o.now())),
-    siteDown: site.setDown, siteRestart: site.restart,
-    disable: db.disable, remove: db.remove, audit: db.audit, flush: db.flush, db: db.control,
+    siteDown: site.setDown, siteRestart: site.restart, siteReset: site.reset,
+    disable: db.disable, remove: db.remove, audit: db.audit, flush, db: db.control,
   };
 };

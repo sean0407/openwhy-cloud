@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { ApiError, costMicros, ESTIMATE_BYTES_PER_TOKEN, ESTIMATE_IMAGE_TOKENS, SEND_MS, STREAM_ERROR, type Checked, type Usage } from '../contract.ts';
+import { ApiError, costMicros, ESTIMATE_BYTES_PER_TOKEN, ESTIMATE_IMAGE_TOKENS, PRICES, SEND_MS, STREAM_ERROR, type Checked, type Usage } from '../contract.ts';
 import type { MakeRelay } from '../../test/contract/harness.ts';
 
 type AiUsage = { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
@@ -23,6 +23,13 @@ export function measure(body: Checked) {
   return { sent, textBytes: bytes(sent) - base64, images: images.length };
 }
 
+/** 一題最多花多少：輸入全算最貴的快取寫入。atMost 是輸入 token 的上界（一個位元組最多一個 token），可能跨過長文門檻就先用長文單價。 */
+function mostMicros(model: string, input: number, atMost: number, output: number): number {
+  const base = PRICES[model]!, p = base.long && atMost >= base.long.from ? base.long : base;
+  const n = (price: number) => Math.round(price * 1000); // 和 costMicros 一樣先放大成整數，避免浮點誤差
+  return Math.ceil((input * n(p.cacheWrite) + output * n(p.output)) / 1000);
+}
+
 export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
   async send(g, body, signal) {
     const { sent, textBytes, images } = measure(body), call = randomUUID();
@@ -30,7 +37,7 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
     const usage: Usage = { model: body.model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, micros: 0 };
 
     try {
-      await quota.allow(g, call, costMicros(body.model, { ...usage, cacheWrite: estimated, output: body.max_tokens }));
+      await quota.allow(g, call, mostMicros(body.model, estimated, textBytes + images * ESTIMATE_IMAGE_TOKENS, body.max_tokens));
       if (signal.aborted) throw new ApiError('ai_failed');
     } catch (e) {
       quota.settle(g, call, null).catch(() => {}); // 還沒送出，不記費用
