@@ -4,7 +4,7 @@ import {
   SPEND_GLOBAL_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS, type Account, type Grant, type Quota,
 } from '../contract.ts';
 import type { MakeQuota, QuotaOptions } from '../../test/contract/harness.ts';
-import { dayOf, makeDb, type Db, type Interview } from './db.ts';
+import { DAY_MS, dayOf, makeDb, type Db, type Interview } from './db.ts';
 import { addTo, makeSite, reservedIn, todayOf } from './site.ts';
 
 export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_MICROS, globalMicros = SPEND_GLOBAL_DAY_MICROS }: QuotaOptions) {
@@ -46,6 +46,19 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
     if (!i) throw new ApiError('not_found');
     if (!isOpen(i)) throw new ApiError('conflict');
     return i;
+  }
+
+  /** 扣場，只算一次。第一個 await 之前就在記憶體裡扣好，呼叫端不必等。 */
+  async function charge(g: Grant) {
+    const i = db.memory.get(g.account)?.interviews.get(g.interview);
+    // 不看是否已結束：文字已經出去了，不然問完馬上結束就不用扣
+    if (!i || i.kind !== 'interview' || i.charged) return;
+    i.charged = true;
+    await db.write(g.account, () => {
+      db.tables.credits.push({ account: g.account, delta: -1, interview: g.interview });
+      db.tables.interviews.find((r) => r.account === g.account && r.id === g.interview)!.chargedAt = now();
+      db.tables.audit.push({ account: g.account, action: 'charge' });
+    });
   }
 
   const quota: Quota = {
@@ -103,37 +116,31 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
       }
     },
 
-    async firstText(g) {
-      const i = db.memory.get(g.account)?.interviews.get(g.interview);
-      // 不看是否已結束：文字已經出去了，不然問完馬上結束就不用扣
-      if (!i || i.kind !== 'interview' || i.charged) return;
-      i.charged = true;
-      await db.write(g.account, () => {
-        db.tables.credits.push({ account: g.account, delta: -1, interview: g.interview });
-        db.tables.interviews.find((r) => r.account === g.account && r.id === g.interview)!.chargedAt = now();
-        db.tables.audit.push({ account: g.account, action: 'charge' });
-      });
-    },
+    firstText: charge,
 
-    async settle(g, call, usage) {
+    async settle(g, call, usage, texted) {
+      // 先扣再釋放占用，中間不能有 await：不然空檔裡又能開一場
+      const charging = texted ? charge(g) : undefined;
       const key = keyOf(g, call);
-      if (settled.has(key)) return;
+      if (settled.has(key)) return charging;
       const micros = usage ? costMicros(usage.model, usage) : 0, day = dayOf(now()), m = db.memory.get(g.account);
       settled.add(key);
       m?.interviews.get(g.interview)?.underway.delete(call);
       const sending = { micros, day, written: false };
       outbox.set(key, sending);
       deliver();
-      if (!micros) return;
+      if (!micros) return charging;
       if (m) addTo(m.spend, now(), micros);
-      await db.write(g.account, () => {
+      const writing = db.write(g.account, () => {
         sending.written = true;
         const row = db.tables.spend.find((s) => s.account === g.account && s.day === day);
         if (row) row.micros += micros; else db.tables.spend.push({ account: g.account, day, micros });
       }, () => {
         sending.written = true;
-        db.addDeletedSpend(day, micros);
+        // 拖過昨天的資料庫不收，也不影響任何一天的上限，不再補做
+        if (day >= dayOf(now() - DAY_MS)) db.addDeletedSpend(day, micros);
       });
+      await Promise.all([charging, writing]);
     },
 
     async end(a, id) {

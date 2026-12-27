@@ -135,15 +135,20 @@ as $$
         + coalesce((select d.micros from ow.deleted_spend d where d.day = p_day), 0))::bigint
 $$;
 
--- 帳號刪除後才到的費用，記進台灣日期的今天。
-create function ow.add_deleted_spend(p_micros bigint) returns void
+-- 帳號刪除後才到的費用，記進 settle 那一天（台灣日期）。只收今天與昨天：補寫可能跨過午夜，但不能改到更早的總數。
+create function ow.add_deleted_spend(p_day date, p_micros bigint) returns void
 language plpgsql security definer set search_path = pg_catalog, pg_temp
 as $$
+declare
+  v_today date := (now() at time zone 'Asia/Taipei')::date;
 begin
+  if p_day is null or p_day not in (v_today, v_today - 1) then
+    raise exception 'day must be today or yesterday' using errcode = 'invalid_parameter_value';
+  end if;
   if p_micros is null or p_micros < 0 then
     raise exception 'micros must not be negative' using errcode = 'invalid_parameter_value';
   end if;
-  insert into ow.deleted_spend as d (day, micros) values ((now() at time zone 'Asia/Taipei')::date, p_micros)
+  insert into ow.deleted_spend as d (day, micros) values (p_day, p_micros)
   on conflict (day) do update set micros = d.micros + excluded.micros;
 end
 $$;
@@ -183,7 +188,7 @@ end
 $$;
 
 revoke all on all functions in schema ow from public;
-grant execute on function ow.me(), ow.sign_in(text, text), ow.find_login(text), ow.add_deleted_spend(bigint) to ow_app;
+grant execute on function ow.me(), ow.sign_in(text, text), ow.find_login(text), ow.add_deleted_spend(date, bigint) to ow_app;
 grant execute on function ow.spend_total(date), ow.delete_account() to ow_app, ow_admin;
 
 -- ── RLS ──

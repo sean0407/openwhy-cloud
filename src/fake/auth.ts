@@ -14,17 +14,41 @@ function dropExpired(map: Map<string, { expiresAt: number }>, now: number) {
 }
 
 export function authOn(db: Db, now: Now) {
-  const starts = new Map<string, { challenge: string; port: number; state: string; expiresAt: number }>();
+  /** turn：開始登入與作廢的先後。用序號不用時間，同一毫秒也分得出來 */
+  const starts = new Map<string, { challenge: string; port: number; state: string; turn: number; expiresAt: number }>();
   /** 假的 Google 發出、還沒拿來用的授權碼；不是後端保存的東西 */
   const googleCodes = new Map<string, GoogleUser>();
-  const codes = new Map<string, { user: GoogleUser; challenge: string; expiresAt: number }>();
+  /** user 是 null＝已作廢 */
+  type Code = { user: GoogleUser | null; challenge: string; expiresAt: number };
+  const codes = new Map<string, Code>();
+  /** 已經取出、正在等資料庫的登入碼 */
+  const exchanging = new Set<Code>();
+  /** 剛刪除或停用的 Google 帳號：在那之前開始、還沒走到 callback 的登入也不算。只留加了隨機鹽的雜湊，留到那些登入過期為止。 */
+  const cut = new Map<string, { turn: number; expiresAt: number }>();
+  const salt = secret();
+  let turn = 0;
+
+  function sweep() {
+    for (const map of [starts, codes, cut]) dropExpired(map, now());
+  }
+  /** 不靠下一次登入：放進東西時就排好到期清理 */
+  function sweepIn(ms: number) {
+    setTimeout(sweep, ms + 1).unref?.();
+  }
+
+  db.onGone((sub) => {
+    for (const [key, c] of codes) if (c.user?.sub === sub) codes.delete(key);
+    for (const c of exchanging) if (c.user?.sub === sub) c.user = null;
+    cut.set(hash(salt + sub), { turn: ++turn, expiresAt: now() + AUTH_STATE_MS });
+    sweepIn(AUTH_STATE_MS);
+  });
 
   function start(url: URL): Response {
     const q = url.searchParams, challenge = q.get('challenge') ?? '', port = q.get('port') ?? '', state = q.get('state') ?? '';
     if (!/^[\w-]{43}$/.test(challenge) || !/^[1-9]\d{3,4}$/.test(port) || Number(port) < 1024 || Number(port) > 65535 || !STATE_PATTERN.test(state)) throw new ApiError('bad_request');
-    dropExpired(starts, now());
     const id = secret();
-    starts.set(id, { challenge, port: Number(port), state, expiresAt: now() + AUTH_STATE_MS });
+    starts.set(id, { challenge, port: Number(port), state, turn: ++turn, expiresAt: now() + AUTH_STATE_MS });
+    sweepIn(AUTH_STATE_MS);
     const google = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     google.search = new URLSearchParams({ client_id: 'fake', redirect_uri: `${url.origin}/v1/auth/callback`, response_type: 'code', scope: 'openid email', state: id }).toString();
     return new Response(null, { status: 302, headers: { location: google.href } });
@@ -50,10 +74,10 @@ export function authOn(db: Db, now: Now) {
     if (!from || from.expiresAt <= now()) throw new ApiError('bad_request');
     const user = googleCodes.get(given);
     googleCodes.delete(given);
-    if (!user) throw new ApiError('bad_request');
-    dropExpired(codes, now());
+    if (!user || from.turn < (cut.get(hash(salt + user.sub))?.turn ?? 0)) throw new ApiError('bad_request');
     const code = secret();
     codes.set(hash(code), { user, challenge: from.challenge, expiresAt: now() + CODE_MS });
+    sweepIn(CODE_MS);
     const back = new URL(`http://127.0.0.1:${from.port}/`);
     back.search = new URLSearchParams({ code, state: from.state }).toString();
     return new Response(null, { status: 302, headers: { location: back.href } });
@@ -72,13 +96,15 @@ export function authOn(db: Db, now: Now) {
 
   async function token(request: Request): Promise<Response> {
     const { code, verifier } = await readObject(request);
-    if (typeof code !== 'string' || typeof verifier !== 'string') throw new ApiError('bad_request');
-    // 先拿掉再檢查：猜錯 verifier 的 code 也不能再用
+    if (typeof code !== 'string') throw new ApiError('bad_request');
+    // 先拿掉再檢查：verifier 沒帶、型別不對或猜錯，這個 code 都不能再用
     const found = codes.get(hash(code));
     codes.delete(hash(code));
-    if (!found || found.expiresAt <= now() || !sameSecret(hash(verifier), found.challenge)) throw new ApiError('bad_request');
-    const { sub, email } = found.user;
+    if (!found || found.expiresAt <= now() || typeof verifier !== 'string' || !sameSecret(hash(verifier), found.challenge)) throw new ApiError('bad_request');
+    exchanging.add(found);
     return Response.json(await db.query(() => {
+      if (!found.user) throw new ApiError('bad_request'); // 等資料庫的時候帳號被刪除或停用
+      const { sub, email } = found.user;
       const id = [...db.tables.accounts].find(([, a]) => a.googleSub === sub)?.[0] ?? db.createAccount(email, sub);
       const m = db.memory.get(id)!, row = db.tables.accounts.get(id)!, family = randomUUID();
       if (m.disabled || row.disabledAt !== null) throw new ApiError('signed_out');
@@ -86,7 +112,7 @@ export function authOn(db: Db, now: Now) {
       m.devices.set(family, new Map());
       db.tables.audit.push({ account: id, action: 'login' });
       return issue(id, family);
-    }));
+    }).finally(() => exchanging.delete(found)));
   }
 
   async function refresh(request: Request): Promise<Response> {
@@ -124,6 +150,7 @@ export function authOn(db: Db, now: Now) {
   }
 
   async function route(request: Request): Promise<Response> {
+    sweep();
     const url = new URL(request.url);
     switch (`${request.method} ${url.pathname}`) {
       case 'GET /v1/auth/start': return start(url);
@@ -151,9 +178,9 @@ export function authOn(db: Db, now: Now) {
   };
 
   return {
-    auth, handle, approveGoogle, googleCode,
+    auth, handle, approveGoogle, googleCode, sweep,
     /** 給 dump 用 */
-    held: { starts, codes },
+    held: { starts, codes, exchanging, cut },
   };
 }
 

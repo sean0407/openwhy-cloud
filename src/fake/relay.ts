@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { ApiError, costMicros, ESTIMATE_BYTES_PER_TOKEN, ESTIMATE_IMAGE_TOKENS, PRICES, SEND_MS, STREAM_ERROR, type Checked, type Usage } from '../contract.ts';
+import { ApiError, costMicros, ESTIMATE_BYTES_PER_TOKEN, ESTIMATE_IMAGE_TOKENS, IMAGE_MEDIA_TYPES, PRICES, SEND_MS, STREAM_ERROR, type Checked, type Usage } from '../contract.ts';
 import type { MakeRelay } from '../../test/contract/harness.ts';
 
 type AiUsage = { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
 type AiEvent = { type?: string; message?: { usage?: AiUsage }; usage?: AiUsage; delta?: { type?: string; text?: string; thinking?: string; partial_json?: string } };
-type Block = { type?: string; source?: { type?: string; data?: unknown } } | null;
+type Source = { type?: unknown; media_type?: unknown; data?: unknown };
+type Block = { type?: string; source?: Source } | null;
 
 function parse(event: string): AiEvent {
   if (/^event: ?error\r?$/m.test(event)) return { type: 'error' };
@@ -14,12 +15,17 @@ function parse(event: string): AiEvent {
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 
+/** 收的圖片：列出的型別，而且真的是 base64 */
+export const isImageSource = (s: Source | undefined): s is { type: 'base64'; media_type: string; data: string } =>
+  s?.type === 'base64' && IMAGE_MEDIA_TYPES.includes(s.media_type as string)
+  && typeof s.data === 'string' && s.data.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(s.data);
+
 /** 實際要送的內容、扣掉圖片 base64 後的位元組數、圖片張數。圖片只會在 messages 的內容區塊裡，別處長得像的照文字算。 */
 export function measure(body: Checked) {
   const sent = JSON.stringify(body);
   const images = (body.messages as ({ content?: unknown } | null)[])
     .flatMap((m) => (Array.isArray(m?.content) ? (m.content as Block[]) : [])).filter((b) => b?.type === 'image');
-  const base64 = images.reduce((n, b) => n + (b?.source?.type === 'base64' && typeof b.source.data === 'string' ? bytes(b.source.data) : 0), 0);
+  const base64 = images.reduce((n, b) => n + (isImageSource(b?.source) ? b.source.data.length : 0), 0);
   return { sent, textBytes: bytes(sent) - base64, images: images.length };
 }
 
@@ -40,7 +46,7 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
       await quota.allow(g, call, mostMicros(body.model, estimated, textBytes + images * ESTIMATE_IMAGE_TOKENS, body.max_tokens));
       if (signal.aborted) throw new ApiError('ai_failed');
     } catch (e) {
-      quota.settle(g, call, null).catch(() => {}); // 還沒送出，不記費用
+      quota.settle(g, call, null, false).catch(() => {}); // 還沒送出，不記費用
       throw e;
     }
 
@@ -48,7 +54,7 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
     signal.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(abort, SEND_MS);
     timer.unref?.();
-    let inputKnown = false, outputKnown = false, complete = false, received = 0, settled = false;
+    let inputKnown = false, outputKnown = false, complete = false, received = 0, texted = false, settled = false;
     /** 每次送出都剛好 settle 一次；refused＝AI 明確拒絕，不記費用，但仍要告訴 quota 這一題結束了 */
     const settle = (refused = false) => {
       if (settled) return;
@@ -59,7 +65,7 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
       // 只封頂估算的部分，AI 回報的照收
       if (!complete || !outputKnown) usage.output = Math.max(usage.output, Math.min(body.max_tokens, Math.ceil(received / ESTIMATE_BYTES_PER_TOKEN)));
       usage.micros = costMicros(usage.model, usage);
-      quota.settle(g, call, refused ? null : { ...usage }).catch(() => {});
+      quota.settle(g, call, refused ? null : { ...usage }, texted).catch(() => {});
     };
 
     const ask = async () => fetch(new Request('https://api.anthropic.com/v1/messages', {
@@ -72,7 +78,7 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
     if (!answer?.ok || !answer.body) { abort(); settle(answer?.ok === false); throw new ApiError('ai_failed'); }
 
     const reader = answer.body.getReader(), decoder = new TextDecoder('utf-8', { ignoreBOM: true }), encoder = new TextEncoder();
-    let rest = '', texted = false;
+    let rest = '';
 
     const learn = (u: AiUsage = {}) => {
       usage.input = u.input_tokens ?? usage.input;

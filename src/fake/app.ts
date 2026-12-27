@@ -1,10 +1,10 @@
-import { ApiError, MAX_IMAGES, MAX_TEXT_BYTES, MAX_TOKENS, MESSAGE_FIELDS, MODELS, type Checked, type Kind } from '../contract.ts';
+import { ApiError, MAX_IMAGES, MAX_TEXT_BYTES, MAX_TOKENS, MESSAGE_FIELDS, MODELS, THINKING_TYPES, type Checked, type Kind } from '../contract.ts';
 import type { MakeApp } from '../../test/contract/harness.ts';
 import { authOn } from './auth.ts';
 import { makeDb } from './db.ts';
 import { bearer, errorResponse, readObject, sameSecret } from './http.ts';
 import { quotaOn } from './quota.ts';
-import { makeRelay, measure } from './relay.ts';
+import { isImageSource, makeRelay, measure } from './relay.ts';
 
 const INTERVIEW = /^\/v1\/interviews\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})(\/messages|\/end)?$/i;
 
@@ -17,7 +17,10 @@ const only = (v: unknown, ...keys: string[]): v is Record<string, unknown> =>
 const cacheOk = (v: unknown) => v === undefined || v === null || (only(v, 'type') && v.type === 'ephemeral');
 const isText = (b: unknown) => only(b, 'type', 'text', 'cache_control') && b.type === 'text' && typeof b.text === 'string' && cacheOk(b.cache_control);
 const isImage = (b: unknown) => only(b, 'type', 'source', 'cache_control') && b.type === 'image' && cacheOk(b.cache_control)
-  && only(b.source, 'type', 'media_type', 'data') && b.source.type === 'base64' && typeof b.source.media_type === 'string' && typeof b.source.data === 'string';
+  && only(b.source, 'type', 'media_type', 'data') && isImageSource(b.source);
+const optional = (v: unknown, type: 'string' | 'object') => v === undefined || (typeof v === type && v !== null);
+const isThinking = (v: unknown) => only(v, 'type', 'display') && THINKING_TYPES.includes(v.type as string) && optional(v.display, 'string');
+const isOutputConfig = (v: unknown) => only(v, 'effort', 'format') && optional(v.effort, 'string') && optional(v.format, 'object');
 const isMessage = (m: unknown) => only(m, 'role', 'content') && typeof m.role === 'string'
   && (typeof m.content === 'string' || (Array.isArray(m.content) && m.content.every((b) => isText(b) || isImage(b))));
 
@@ -27,6 +30,8 @@ function check(body: Record<string, unknown>, kind: Kind): Checked {
     && body.stream === true && MODELS.includes(body.model as string)
     && Number.isInteger(max) && (max as number) >= 1 && (max as number) <= MAX_TOKENS[kind]
     && Array.isArray(body.messages) && body.messages.every(isMessage)
+    && (body.thinking === undefined || isThinking(body.thinking))
+    && (body.output_config === undefined || isOutputConfig(body.output_config))
     && (system === undefined || typeof system === 'string' || (Array.isArray(system) && system.every(isText)));
   if (!ok) throw new ApiError('bad_request');
   const { textBytes, images } = measure(body as Checked);
@@ -86,7 +91,8 @@ export const makeApp: MakeApp = async (o) => {
     spent: async (account) => db.spent(account),
     audit: db.audit,
     dump: async () => JSON.stringify({ tables: db.tables, memory: db.memory, login: login.held, quota: held() }, (_, v) => (v instanceof Map || v instanceof Set ? [...v] : v)),
-    flush,
+    // 測試的時鐘是假的，到期清理的計時器不會跟著走，在這裡一起做
+    flush: async () => { login.sweep(); await flush(); },
     db: db.control,
   };
 };

@@ -22,6 +22,7 @@ export type DaySpend = { day: string; micros: number };
 
 export type Db = ReturnType<typeof makeDb>;
 
+export const DAY_MS = 24 * 60 * 60 * 1000;
 /** 台灣日期 */
 export const dayOf = (ms: number) => new Date(ms + DAY_UTC_OFFSET_MS).toISOString().slice(0, 10);
 
@@ -85,8 +86,16 @@ export function makeDb(now: Now) {
     return id;
   }
 
-  /** 在 query 裡呼叫 */
-  const addDeletedSpend = (day: string, micros: number) => tables.deletedSpend.set(day, (tables.deletedSpend.get(day) ?? 0) + micros);
+  /** 帳號刪除或停用生效的那一步要一起做的事；參數是那個帳號的 Google sub */
+  const gone: ((googleSub: string) => void)[] = [];
+
+  const keepSpend = (day: string, micros: number) => tables.deletedSpend.set(day, (tables.deletedSpend.get(day) ?? 0) + micros);
+
+  /** ow.add_deleted_spend：只收今天與昨天（台灣日期）。在 query 裡呼叫。 */
+  function addDeletedSpend(day: string, micros: number) {
+    if (day !== dayOf(now()) && day !== dayOf(now() - DAY_MS)) throw new Error('只能記今天或昨天');
+    keepSpend(day, micros);
+  }
 
   const revokeLogins = (id: string) => { for (const l of tables.logins) if (l.account === id) l.revokedAt ??= now(); };
 
@@ -109,6 +118,7 @@ export function makeDb(now: Now) {
     if (!m) return;
     if (!row) { memory.delete(id); return; }
     m.disabled = row.disabledAt !== null;
+    if (m.disabled) for (const f of gone) f(row.googleSub);
     const live = new Set(tables.logins.filter((l) => l.account === id && l.revokedAt === null).map((l) => l.family));
     for (const family of m.devices.keys()) if (!live.has(family)) m.devices.delete(family);
   });
@@ -119,9 +129,12 @@ export function makeDb(now: Now) {
   }
 
   const remove = (id: string) => query(() => {
-    if (!tables.accounts.delete(id)) return;
+    const row = tables.accounts.get(id);
+    if (!row) return;
+    tables.accounts.delete(id);
     memory.delete(id);
-    for (const s of tables.spend) if (s.account === id) addDeletedSpend(s.day, s.micros);
+    for (const f of gone) f(row.googleSub);
+    for (const s of tables.spend) if (s.account === id) keepSpend(s.day, s.micros);
     for (const name of ['logins', 'interviews', 'credits', 'spend', 'audit'] as const) {
       const rows: { account: string | null }[] = tables[name];
       rows.splice(0, rows.length, ...rows.filter((r) => r.account !== id));
@@ -131,7 +144,7 @@ export function makeDb(now: Now) {
 
   const sum = (rows: number[]) => rows.reduce((a, b) => a + b, 0);
   return {
-    tables, memory, query, write, flush, control, createAccount, addDeletedSpend, dbDisable, dbSignOut, reload, disable, remove,
+    tables, memory, query, write, flush, control, createAccount, addDeletedSpend, onGone: (f: (googleSub: string) => void) => { gone.push(f); }, dbDisable, dbSignOut, reload, disable, remove,
     left: (id: string) => sum(tables.credits.filter((c) => c.account === id).map((c) => c.delta)),
     spent: (id: string) => sum(tables.spend.filter((s) => s.account === id).map((s) => s.micros)),
     siteSpent: (day: string) => sum(tables.spend.filter((s) => s.day === day).map((s) => s.micros)) + (tables.deletedSpend.get(day) ?? 0),
