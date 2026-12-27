@@ -4,6 +4,7 @@
 // - 鬧鐘照測試的時鐘，由 runAlarms() 觸發。
 // 支援：stub.fetch()、stub.<方法>()、idFromName、idFromString、newUniqueId、get、getByName；
 // ctx.id、ctx.waitUntil、ctx.blockConcurrencyWhile、ctx.storage 的 get/put/delete/list/deleteAll/transaction/鬧鐘。
+// put、delete 一次最多 128 個鍵，和真的一樣。
 // 沒有 storage.sql、storage.kv；要用的話先在這裡補上。
 // - 代理（stub）只要有一次呼叫失敗就壞了，之後都失敗，要重拿。
 // - 綁定 SHARED 的物件和扣場模組共用儲存與鬧鐘：這裡模擬外層物件和扣場那一半（儲存鍵 q:、自己的鬧鐘），
@@ -29,7 +30,8 @@ const tick = () => new Promise<void>((ok) => { setImmediate(ok); });
 export function durable(objects: Record<string, Class>, env: Record<string, unknown>, now: () => number) {
   const rooms = new Map<string, Room>(), background = new Set<Promise<unknown>>();
   const trespasses: string[] = [];
-  let slow = 0, crash = false;
+  const rings: { binding: string; at: number }[] = [];
+  let slow = 0, crash = false, hang = false, largest = 0;
   /** 呼叫在路上的時間；平常只隔一輪，jitter 之後去程和回程各有一半機會隨機慢一點（差得夠大，先後才會真的對調） */
   const travel = async () => { await tick(); if (slow && Math.random() < 0.5) await new Promise((ok) => { setTimeout(ok, Math.random() * slow); }); };
 
@@ -45,15 +47,21 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
         return structuredClone(room.data.get(k));
       },
       async put(k: string | Record<string, unknown>, v?: unknown) {
+        if (typeof k !== 'string' && Object.keys(k).length > 128) throw new RangeError('一次最多 128 個鍵');
         for (const [key, value] of typeof k === 'string' ? [[k, v] as const] : Object.entries(k)) { mine(key); room.data.set(key, structuredClone(value)); }
       },
       async delete(k: string | string[]) {
+        if (Array.isArray(k) && k.length > 128) throw new RangeError('一次最多 128 個鍵');
         for (const key of [k].flat()) mine(key);
         if (!Array.isArray(k)) return room.data.delete(k);
         return k.filter((x) => room.data.delete(x)).length;
       },
-      async list(o: { prefix?: string; limit?: number } = {}) {
-        const keys = [...room.data.keys()].filter((k) => k.startsWith(o.prefix ?? '')).sort().slice(0, o.limit);
+      async list(o: { prefix?: string; limit?: number; start?: string; startAfter?: string; end?: string; reverse?: boolean } = {}) {
+        const keys = [...room.data.keys()].filter((k) => k.startsWith(o.prefix ?? '') && (o.start === undefined || k >= o.start)
+          && (o.startAfter === undefined || k > o.startAfter) && (o.end === undefined || k < o.end)).sort();
+        if (o.reverse) keys.reverse();
+        if (o.limit !== undefined) keys.length = Math.min(keys.length, o.limit);
+        largest = Math.max(largest, keys.length);
         return new Map(keys.map((k) => [k, structuredClone(room.data.get(k))]));
       },
       async deleteAll() { if (shared) trespasses.push('用了 deleteAll()'); room.data.clear(); },
@@ -99,6 +107,7 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
   async function call(room: Room, method: string, args: unknown[]) {
     const sent = args.map(plain);
     await travel();
+    if (hang) await new Promise(() => {}); // 對方一直不回
     try {
       if (crash) { crash = false; throw new Error('Durable Object reset because its code was updated.'); }
       const { object, ready } = wake(room);
@@ -152,6 +161,17 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
     jitter(ms: number) { slow = ms; },
     /** 下一次呼叫任何物件時失敗一次，像剛好重新部署 */
     crashOnce() { crash = true; },
+    /** 開著的時候，呼叫任何物件都永遠等不到回應 */
+    hang(on: boolean) { hang = on; },
+    /** 響過的鬧鐘 */
+    rings,
+    /** 一次 list 最多拿過幾筆 */
+    largest: () => largest,
+    /** 等 ctx.waitUntil 的工作做完，最多兩秒 */
+    async idle() {
+      const end = Date.now() + 2000;
+      while (background.size && Date.now() < end) await Promise.race([Promise.all(background), new Promise((ok) => { setTimeout(ok, 50); })]);
+    },
     trespasses,
     /** 扣場那一半在這個帳號的物件排了工作；做完是 null */
     other: {
@@ -170,6 +190,7 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
         const again: Room[] = [];
         for (const r of due) {
           r.alarm = null;
+          rings.push({ binding: r.binding, at: now() });
           try {
             const { object, ready } = wake(r);
             await ready;

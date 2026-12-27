@@ -16,9 +16,9 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 |---|---|---|
 | `GET /v1/auth/start?challenge=<S256>&port=<1024-65535>&state=<隨機>` | | 302 到 Google；完成後 302 到 `http://127.0.0.1:<port>/?code=…&state=…`（只允許這個位址） |
 | `GET /v1/auth/callback` | Google 帶回的 `code`、`state` | 302 到上面的本機位址；`state` 不對或過期（10 分鐘）回 400，不轉址 |
-| `POST /v1/auth/token` | `{code, verifier}` | `{access, access_expires_at, refresh}`（時間都是 epoch 毫秒）；code 只能用一次，60 秒內有效；code 或 verifier 不對（包括沒帶 verifier、型別不對）回 400，那個 code 同時作廢 |
+| `POST /v1/auth/token` | `{code, verifier}` | `{access, access_expires_at, refresh}`（時間都是 epoch 毫秒）；code 只能成功一次，60 秒內有效；code 或 verifier 不對（包括沒帶 verifier、型別不對）回 400，那個 code 同時作廢；回 503 時 code 沒有作廢，60 秒內可用同一個 code 再送 |
 | `POST /v1/auth/refresh` | `{refresh}` | 同上；舊 refresh 立即作廢，再拿舊的來用就登出這台裝置 |
-| `POST /v1/auth/logout` | | 204 |
+| `POST /v1/auth/logout` | | 204；立即失效，不等資料庫，寫不成的之後自己補 |
 | `GET /v1/me` | | `{id, email, interviews_left}` |
 | `DELETE /v1/me` | `{confirm: "<自己的 email>"}` | 204；雲端資料全部刪除，付款紀錄只留依法要留的欄位並切斷和帳號的關聯 |
 | `PUT /v1/interviews/<uuid>` | `{kind: "interview"｜"practice"｜"prep"}` | `{id, kind, state: "open", charged}`；同一個 id 重送結果相同，不多扣；kind 不同回 409 |
@@ -51,7 +51,15 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 - `refresh` 從發出起 90 天沒用就失效（回 401）；每次換新重新起算。
 - 管理指令改完資料庫（停用、登出裝置）一定要接著呼叫 `reload`；呼叫失敗就算這次管理動作沒完成，要重試。
 
-- 還沒用的登入碼過期就清掉，不等下一次登入；刪除帳號、停用帳號時，那個 Google 帳號還沒用的登入碼同時作廢並清掉個資。刪除或停用之前就開始、之後才走到 callback 或換碼的登入也回 400，要重新登入；為此可以留一筆加鹽的 Google 帳號雜湊，最多 10 分鐘，不留 Email 或原始編號。
+- 還沒用的登入碼過期後自己清掉（最多晚 30 秒），不等下一次登入；刪除帳號、停用帳號時，那個 Google 帳號還沒用的登入碼同時作廢並清掉個資。刪除或停用之前就開始、之後才走到 callback 或換碼的登入也回 400，要重新登入；為此可以留一筆加鹽的 Google 帳號雜湊，最多 10 分鐘，不留 Email 或原始編號。
+
+### 上限與時限
+- 全站同時最多 5000 筆還沒走完的登入（`start` 之後，到換碼成功或過期為止）。滿了 `start` 回 503 `unavailable`；已經開始的登入照樣走得完，登入中的人、登出、停用、刪除都不受影響。清理的鬧鐘兩次至少隔 30 秒，而且分批讀，不一次載入全部。同一個 IP 的次數由 Cloudflare 的設定限制，不在程式裡。
+- `/v1/auth/*`、`/v1/me`、管理的 `reload` 每個請求 15 秒內一定有回應，含排隊、跨物件呼叫、等 Google；超過回 503。時限到了還沒開始的工作不再做。提交已經送出、結果不明的 `refresh` 照「回應遺失」處理。
+- 資料庫連線不足時，等一下自己再試一次，還是不行才回 503。每個帳號物件最多 1 條連線；一筆交易逾時，只關它自己的連線，不影響別人正在做的。
+- 換碼要先讓 code 作廢，才把憑證交出去。同一個 code 正在換的時候，另一個請求回 400。
+- 刪除帳號時，提交的回應遺失就立刻再查一次：真的刪掉了就回 204 並立即失效；連查也查不到才回 503，之後由鬧鐘收尾。
+- 不是開發環境時，`DATABASE_URL` 必須是 Neon 的連線池網址（主機第一段以 `-pooler` 結尾），或這台電腦；不合的話登入一律 503。
 
 ## 扣場規則
 - `interview`：第一次送出文字（`content_block_delta` 的 `text_delta`）時扣 1 場。同一個 id 之後不再扣。沒出現過文字就不扣。場次結束後才出現的第一個字也要扣，所以 `end` 回的 `charged` 之後可能從 false 變 true。

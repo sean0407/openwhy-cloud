@@ -1,5 +1,6 @@
 // 和 Google 之間：送出去的內容、id_token 的檢查、金鑰輪替、要信任誰（設定）
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { HOUR, isError } from '../contract/harness.ts';
 import { BASE, pkce, startUrl } from '../contract/signin.ts';
 import { CLIENT_ID, CLIENT_SECRET, REAL, TEST_ISSUER, encode, encodeHmac, encodeUnsigned, jwk, newKey, pem, testUrls, type Token } from './google.ts';
@@ -201,12 +202,30 @@ const wrong: Record<string, Settings> = {
   '測試簽發者不在本機': { ENVIRONMENT: 'development', TEST_ISSUER: 'https://evil.example' },
   '測試簽發者的主機名稱只是開頭像本機': { ENVIRONMENT: 'development', TEST_ISSUER: 'http://127.0.0.1.evil.example' },
   '測試簽發者把本機寫在帳號的位置': { ENVIRONMENT: 'development', TEST_ISSUER: 'http://127.0.0.1:8788@evil.example' },
+  '正式環境的資料庫是 Neon 的直連網址': { DATABASE_URL: 'postgresql://ow_app:x@ep-test-example-000000.us-east-2.aws.neon.tech/db?sslmode=require' },
+  '正式環境的資料庫只有網域中段像連線池': { DATABASE_URL: 'postgresql://ow_app:x@ep-test-example-000000.x-pooler.us-east-2.aws.neon.tech/db' },
+  '正式環境的資料庫名稱像連線池，但不是 Neon': { DATABASE_URL: 'postgresql://ow_app:x@ep-test-pooler.neon.tech.example.com/db' },
+  '正式環境的資料庫把連線池寫在帳號的位置': { DATABASE_URL: 'postgresql://ep-test-pooler.us-east-2.aws.neon.tech:x@db.example.com/db' },
+  '環境名稱不認得，資料庫是直連網址': { ENVIRONMENT: 'staging', DATABASE_URL: 'postgresql://ow_app:x@ep-test-example-000000.us-east-2.aws.neon.tech/db' },
+  '沒有 DATABASE_URL': { DATABASE_URL: '' },
+  'DATABASE_URL 不是網址': { DATABASE_URL: 'ow_app' },
   '缺 GOOGLE_CLIENT_ID': { GOOGLE_CLIENT_ID: '' },
   '缺 GOOGLE_CLIENT_SECRET': { GOOGLE_CLIENT_SECRET: '' },
 };
 for (const [name, settings] of Object.entries(wrong)) {
   check(`設定：${name} → 登入不能用，不會悄悄改用別的`, async () => { await refusesToStart(settings); });
 }
+
+check('設定：Neon 的連線池網址可以開始登入', async (h) => {
+  assert.equal((await begin(h)).to.origin, new URL(REAL.authorize).origin);
+}, { DATABASE_URL: 'postgresql://ow_app:x@ep-test-example-000000-pooler.us-east-2.aws.neon.tech/db?sslmode=require' });
+
+check('設定：資料庫不是連線池時，withAccount 直接丟錯，一條連線都不開', async (h) => {
+  const env = { ...h.env, DATABASE_URL: 'postgresql://ow_app:x@ep-test-example-000000.us-east-2.aws.neon.tech/db' };
+  let ran = false;
+  await assert.rejects(h.withAccount(env, randomUUID(), async () => { ran = true; }));
+  assert.equal(ran, false);
+}); // 有沒有想連出去，結束時會查
 
 const development = { ENVIRONMENT: 'development', TEST_ISSUER };
 check('設定：開發環境用本機的測試簽發者可以登入，只連它的網址', async (h) => {

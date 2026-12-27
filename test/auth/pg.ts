@@ -3,7 +3,7 @@
 import { after, before } from 'node:test';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
-import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
+import { Socket, connect, createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import EmbeddedPostgres from 'embedded-postgres';
@@ -15,6 +15,17 @@ export type Sql = postgres.Sql;
 const HOST = '127.0.0.1';
 const password = () => randomBytes(12).toString('hex');
 const quiet = { onnotice: () => {}, connection: { lock_timeout: 6000, statement_timeout: 8000 } };
+
+/** 有人想連到這台電腦以外的地方：不連，記下來 */
+export const outside: string[] = [];
+const real = Socket.prototype.connect;
+Socket.prototype.connect = function (this: Socket, ...args: any[]) {
+  const o = Array.isArray(args[0]) ? args[0][0] : args[0], host = typeof o === 'object' ? o.path ?? o.host ?? 'localhost' : typeof args[1] === 'string' ? args[1] : 'localhost';
+  if (/^(127\.0\.0\.1|localhost|::1|\/.*)$/.test(host)) return (real as any).apply(this, args);
+  outside.push(host);
+  process.nextTick(() => this.destroy(Object.assign(new Error('connect ENETUNREACH'), { code: 'ENETUNREACH' })));
+  return this;
+} as typeof real;
 
 const freePort = () => new Promise<number>((ok) => {
   const s = createServer().listen(0, HOST, () => { const { port } = s.address() as AddressInfo; s.close(() => ok(port)); });
@@ -65,6 +76,18 @@ export type Database = {
   settled(): Promise<void>;
   /** 每一段送往資料庫的資料隨機慢 0 到 ms 毫秒，用來打亂同時發生的事的先後 */
   jitter(ms: number): void;
+  /** 接下來跳過 skip 條，再拒絕 n 條新連線：連線不足 */
+  refuse(n: number, skip?: number): void;
+  /** 還有幾條沒拒絕到；0＝該拒絕的都拒絕過了 */
+  refusing(): number;
+  /** 下一個送查詢的連線從此卡死，別條不受影響 */
+  stallNext(): void;
+  /** 跳過 skip 個之後的下一個 commit 照樣送到資料庫、也真的提交，但回應送不回後端，連線斷掉 */
+  loseCommit(skip?: number): void;
+  /** 後端同時開著的連線：現在幾條；上次 count(true) 之後最多幾條 */
+  /** 轉接站現在是不是正常 */
+  ok(): boolean;
+  count(reset?: boolean): { open: number; peak: number };
   close(): Promise<void>;
 };
 
@@ -77,7 +100,7 @@ export async function makeDatabase(): Promise<Database> {
   const root = open('postgres', c.rootPassword, 3), admin = open('ow_admin', c.adminPassword, 2);
   return {
     url: `postgres://ow_app:${c.appPassword}@${HOST}:${proxy.port}/${database}`,
-    appPassword: c.appPassword, root, admin, control: proxy.control, settled: proxy.settled, jitter: proxy.jitter,
+    appPassword: c.appPassword, root, admin, control: proxy.control, settled: proxy.settled, jitter: proxy.jitter, refuse: proxy.refuse, refusing: proxy.refusing, stallNext: proxy.stallNext, loseCommit: proxy.loseCommit, count: proxy.count, ok: proxy.ok,
     async close() {
       proxy.close();
       await Promise.all([root.end({ timeout: 2 }), admin.end({ timeout: 2 })]);
@@ -86,47 +109,81 @@ export async function makeDatabase(): Promise<Database> {
   };
 }
 
+/** 資料庫連線用完時回的 FATAL */
+const tooMany = (() => {
+  const body = Buffer.from('SFATAL\0VFATAL\0C53300\0Msorry, too many clients already\0\0'), head = Buffer.alloc(5);
+  head.write('E');
+  head.writeInt32BE(body.length + 4, 1);
+  return Buffer.concat([head, body]);
+})();
+
 async function makeProxy(target: number) {
   let mode: 'ok' | 'error' | 'hang' = 'ok', calls = 0, slow = 0, settled = Promise.resolve();
+  let refusing = 0, skipping = 0, stalling = false, losing = -1, peak = 0;
   const open = new Set<{ kill(): void; drain(): void }>();
   const server = createServer((client: Socket) => {
     if (mode === 'error') { client.destroy(); return; }
+    if (skipping > 0) skipping--;
+    else if (refusing > 0) {
+      refusing--;
+      client.on('error', () => {});
+      client.once('data', () => { client.end(tooMany); });
+      return;
+    }
     const up = connect(target, HOST), waiting: Buffer[] = [];
+    let stuck = false, lost = false;
     client.setNoDelay(true);
     up.setNoDelay(true);
     let timer: NodeJS.Timeout | undefined;
     const drain = () => {
-      if (mode === 'hang' || timer) return;
+      if (stuck || mode === 'hang' || timer) return;
       if (!slow) { for (const b of waiting.splice(0)) up.write(b); return; }
       if (!waiting.length) return;
       timer = setTimeout(() => {
         timer = undefined;
-        if (mode !== 'hang') { const b = waiting.shift(); if (b) up.write(b); }
+        if (!stuck && mode !== 'hang') { const b = waiting.shift(); if (b) up.write(b); }
         drain();
       }, Math.random() * slow);
     };
     const me = { kill() { clearTimeout(timer); open.delete(me); client.destroy(); up.destroy(); }, drain };
     open.add(me);
+    peak = Math.max(peak, open.size);
     client.on('data', (b: Buffer) => {
       if (b[0] === 0x51 || b[0] === 0x50 || b[0] === 0x42) calls++; // Q、P、B 開頭才是查詢；連線、登入、道別不算
+      if (stalling && (b[0] === 0x51 || b[0] === 0x50 || b[0] === 0x42)) { stalling = false; stuck = true; }
+      if (losing >= 0 && /commit/i.test(b.toString('latin1'))) lost = losing-- === 0;
       waiting.push(b);
       drain();
     });
-    up.on('data', (b: Buffer) => { client.write(b); });
+    up.on('data', (b: Buffer) => { if (lost && b.includes('COMMIT')) me.kill(); else client.write(b); });
     for (const s of [client, up]) { s.on('error', me.kill); s.on('close', me.kill); }
   });
+  /** 斷線的消息都傳到了，而且新的連線真的通得到資料庫（只打招呼，不算查詢） */
+  async function reachable() {
+    await new Promise((ok) => { setTimeout(ok, 30); });
+    const s = connect(port, HOST);
+    await new Promise((ok) => { s.on('error', ok); s.on('close', ok); s.on('data', ok); s.on('connect', () => { s.write(Buffer.from([0, 0, 0, 8, 4, 210, 22, 47])); }); });
+    s.destroy();
+  }
   await new Promise<void>((ok) => { server.listen(0, HOST, ok); });
   server.unref();
+  const { port } = server.address() as AddressInfo;
   const control: DbControl = {
     mode(m) {
-      if (mode === 'error' && m !== 'error') settled = new Promise((ok) => { setTimeout(ok, 30); });
+      if (mode === 'error' && m !== 'error' && server.listening) settled = reachable();
       mode = m;
       for (const c of [...open]) if (m === 'error') c.kill(); else c.drain();
     },
     calls: () => calls,
   };
   return {
-    port: (server.address() as AddressInfo).port, control, settled: () => settled,
+    port, control, settled: () => settled,
+    refuse: (n: number, skip = 0) => { refusing = n; skipping = skip; },
+    refusing: () => refusing,
+    stallNext: () => { stalling = true; },
+    ok: () => mode === 'ok',
+    loseCommit: (skip = 0) => { losing = skip; },
+    count: (reset = false) => { if (reset) peak = open.size; return { open: open.size, peak }; },
     jitter: (ms: number) => { slow = ms; for (const c of open) c.drain(); },
     close: () => { mode = 'error'; for (const c of [...open]) c.kill(); server.close(); },
   };

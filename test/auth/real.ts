@@ -39,8 +39,13 @@
 //   email_verified 不是 true 就拒絕；azp 有值就要是自己；aud 只收單一字串。
 //   公開金鑰清單照 cache-control 的 max-age 快取；遇到不認得的 kid 重抓一次，還是沒有就拒絕。
 //   換碼、refresh 的回應，以及帶登入碼的轉址，都帶 cache-control: no-store。
-//   登出時資料庫連不上：照樣 204 並立即失效，之後用鬧鐘補寫；補寫之前 refresh 也不能用。
-//   刪除帳號時資料庫連不上：503，帳號和登入都維持原狀，可以重試。
+//   登出不等資料庫：立即失效並回 204，寫資料庫的工作交給 ctx.waitUntil，寫不成由鬧鐘補；補寫之前 refresh 也不能用。
+//   刪除帳號時資料庫連不上：503，帳號和登入都維持原狀，可以重試。提交的回應遺失：立刻再查一次，真的刪掉了就 204 並立即失效。
+//
+// ── 上限與時限（數字見 CONTRACT.md「上限與時限」）──
+//   DATABASE_URL：不是 development 時，主機要是 Neon 的連線池（第一段以 -pooler 結尾、網域 .neon.tech），或這台電腦（127.0.0.1、localhost）。
+//   不合就和其他設定錯一樣：登入一律 503，withAccount 丟錯，一條連線都不開。
+//   SIGNINS：全站一個，放還沒走完的登入。鬧鐘、list 都要分批。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Auth, AuditEntry } from '../../src/contract.ts';
@@ -49,7 +54,7 @@ import { BASE, getCode, newUser, post, signIn, tokens, type Tokens } from '../co
 import { captureLogs } from '../contract/sse.ts';
 import { SHARED, durable } from './durable.ts';
 import { CLIENT_ID, CLIENT_SECRET, REAL, fakeGoogle, testUrls, type FakeGoogle } from './google.ts';
-import { makeDatabase, type Database, type Sql } from './pg.ts';
+import { makeDatabase, outside, type Database, type Sql } from './pg.ts';
 
 export type AuthEnv = {
   /** ow_app 的連線字串 */
@@ -94,6 +99,9 @@ export type RealHarness = AuthHarness & {
   admin: Sql;
   /** 資料庫與 Durable Object 的每次往返都隨機慢 0 到 ms 毫秒（可以分開給），打亂同時發生的事的先後 */
   jitter(ms: number, objects?: number): void;
+  /** 資料庫連線的各種毛病，見 pg.ts */
+  line: Pick<Database, 'refuse' | 'refusing' | 'stallNext' | 'loseCommit' | 'count'>;
+  objects: { hang(on: boolean): void; rings: { binding: string; at: number }[]; largest(): number };
   /** 下一次呼叫 Durable Object 時失敗一次 */
   crashOnce(): void;
   /** 共用物件裡扣場那一半排的工作 */
@@ -110,7 +118,7 @@ export type RealHarness = AuthHarness & {
   storage(): string;
   logs(): string;
 };
-export type Settings = Partial<Pick<AuthEnv, 'GOOGLE_CLIENT_ID' | 'GOOGLE_CLIENT_SECRET' | 'ADMIN_KEY' | 'ENVIRONMENT' | 'TEST_ISSUER'>>;
+export type Settings = Partial<Pick<AuthEnv, 'GOOGLE_CLIENT_ID' | 'GOOGLE_CLIENT_SECRET' | 'ADMIN_KEY' | 'ENVIRONMENT' | 'TEST_ISSUER' | 'DATABASE_URL'>>;
 
 const load = async (): Promise<Module> => {
   const where = '../../src/auth/index.ts'; // 用變數，檔案還不存在時型別檢查才會過
@@ -119,6 +127,7 @@ const load = async (): Promise<Module> => {
 
 export async function makeReal({ now, settings = {} }: { now: () => number; settings?: Settings }): Promise<RealHarness> {
   const { createAuth, objects, withAccount } = await load();
+  outside.length = 0;
   const db: Database = await makeDatabase(), logs = captureLogs();
   const google = fakeGoogle(now, settings.ENVIRONMENT === 'development' && settings.TEST_ISSUER ? testUrls(settings.TEST_ISSUER) : REAL);
   const quota: FakeQuota = {
@@ -169,6 +178,8 @@ export async function makeReal({ now, settings = {} }: { now: () => number; sett
       const code = new URL(location).searchParams.get('code');
       if (code) secrets.add(code);
     }
+    // 登出不等資料庫；資料庫正常時，這裡替測試等它寫完，之後查紀錄才有準
+    if (url.pathname === '/v1/auth/logout' && db.ok()) await rooms.idle();
     const text = await res.clone().text();
     if (res.status === 200) {
       const body = JSON.parse(text) as Partial<Tokens>;
@@ -190,7 +201,7 @@ export async function makeReal({ now, settings = {} }: { now: () => number; sett
   };
 
   const h: RealHarness = {
-    google, quota, env, root: db.root, admin: db.admin, jitter: (ms, objects = ms) => { db.jitter(ms); rooms.jitter(objects); }, crashOnce: rooms.crashOnce, other: rooms.other, db: db.control, withAccount, rows, restart,
+    google, quota, env, root: db.root, admin: db.admin, jitter: (ms, objects = ms) => { db.jitter(ms); rooms.jitter(objects); }, crashOnce: rooms.crashOnce, line: db, objects: rooms, other: rooms.other, db: db.control, withAccount, rows, restart,
     get workers() { return workers.map((w) => ({ ...w, handle: (r: Request) => through(w, r) })); },
     get auth() { return workers[turn % workers.length]!.auth; },
     handle: (request) => through(workers[turn++ % workers.length]!, request),
@@ -229,6 +240,7 @@ export async function makeReal({ now, settings = {} }: { now: () => number; sett
       await db.close();
       assert.deepEqual(leaks(logs.text()), [], '紀錄（console）裡有秘密或個資');
       assert.deepEqual(google.strays, [], '連到清單以外的地方');
+      assert.deepEqual(outside, [], '資料庫連到這台電腦以外的地方');
       assert.deepEqual(rooms.trespasses, [], '動到扣場模組的儲存或鬧鐘');
       for (const [i, c] of quota.calls.entries()) {
         if (c.ok && c.state === 'deleted') assert.ok(quota.calls.slice(i).every((d) => d.account !== c.account || d.state === 'deleted'), '送過 deleted 之後又送了別的狀態');
@@ -243,8 +255,8 @@ export async function makeReal({ now, settings = {} }: { now: () => number; sett
 export type Time = ReturnType<typeof clock>;
 
 /** 一條檢查：全新的資料庫、假的 Google、三台 Worker。結束時一律檢查紀錄裡沒有秘密、沒有連到別處 */
-export function check(name: string, body: (h: RealHarness, time: Time) => Promise<void>, settings?: Settings) {
-  test(`C1｜${name}`, { timeout: 30_000 }, async () => {
+export function check(name: string, body: (h: RealHarness, time: Time) => Promise<void>, settings?: Settings, timeout = 30_000) {
+  test(`C1｜${name}`, { timeout }, async () => {
     const time = clock(), h = await makeReal({ now: time.now, ...(settings ? { settings } : {}) });
     let failed: { e: unknown } | undefined;
     try { await body(h, time); } catch (e) { failed = { e }; }
