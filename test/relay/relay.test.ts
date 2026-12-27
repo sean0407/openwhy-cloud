@@ -6,7 +6,7 @@ import { clock, deferred, isError, sleep, until, within, type AiFetch } from '..
 import { BASE, post } from '../contract/signin.ts';
 import { done, start, textDelta, upstream } from '../contract/sse.ts';
 import { makeRelayApp, relayModule, type RelayOptions } from './relay-app.ts';
-import { arrivals, relaySuite } from './relay-suite.ts';
+import { arrivals, gone, relaySuite } from './relay-suite.ts';
 import { clean, KEY, MARKS, watchOutput } from './relay-watch.ts';
 
 relaySuite(makeRelayApp);
@@ -40,7 +40,7 @@ async function setup(over: Partial<Auth & Quota> & { fetch?: AiFetch } = {}, mor
   const { makeMessages } = await relayModule();
   const fetch: AiFetch = async (r) => { steps.push('ai'); return (over.fetch ?? answer)(r); };
   const handle = makeMessages({ now: clock().now, auth, quota, fetch, apiKey: KEY, ...more });
-  const ask = (b: unknown = body) => handle(post(`/v1/interviews/${grant.interview}/messages`, b, 'example-access'), grant.interview);
+  const ask = (b: unknown = body, signal?: AbortSignal) => handle(new Request(post(`/v1/interviews/${grant.interview}/messages`, b, 'example-access'), { signal }), grant.interview);
   return { steps, given, ask };
 }
 
@@ -146,4 +146,105 @@ run('扣場與記費用失敗：回答照常，錯誤不外流', async () => {
   await sleep(30);
   // 失敗的 promise 交給平台會被記成錯誤，連同裡面的訊息
   await within(Promise.all(jobs), 'waitUntil 收到的不可以是失敗的', SLOW);
+});
+
+for (const how of ['AI 還沒回應就斷線', '一個字都不讀就斷線', '正常結束'] as const) {
+  run(`waitUntil（${how}）：送往 AI 之前就登記，到結帳做完才結束`, async () => {
+    const gate = deferred(), up = upstream({ silent: how === 'AI 還沒回應就斷線' }), jobs: Promise<unknown>[] = [], c = new AbortController();
+    let open = 0, atSend = -1;
+    const s = await setup({ settle: () => gate.promise, fetch: (r) => { atSend = open; return up.fetch(r); } }, {
+      waitUntil: (p) => { jobs.push(p); open++; void p.then(() => { open--; }, () => {}); },
+    });
+    const asking = s.ask(body, c.signal);
+    await within(up.called, '送往 AI', SLOW);
+    assert.ok(atSend > 0, '還沒登記 waitUntil 就送出：App 這時斷線，平台會直接收掉');
+    if (how === 'AI 還沒回應就斷線') c.abort();
+    else {
+      up.push(start + textDelta('a'));
+      const r = arrivals(await within(asking, '回應', SLOW));
+      if (how === '正常結束') {
+        await r.until(textDelta('a'));
+        await sleep(30);
+        assert.ok(open > 0, '回答途中要一直登記著');
+        up.push(done); up.close();
+        await r.all();
+      } else await r.reader.cancel();
+    }
+    await until(() => s.steps.includes('settle'), 'settle', SLOW);
+    await sleep(30);
+    assert.ok(open > 0, '結帳還沒做完就放手');
+    gate.resolve();
+    await within(Promise.all(jobs), '結帳做完就要放手', SLOW);
+    assert.equal(s.steps.filter((x) => x === 'settle').length, 1);
+  });
+}
+
+/** 像 Workers 的 ctx：waitUntil 沒綁定 this 就丟 TypeError */
+class Context {
+  #jobs: Promise<unknown>[] = [];
+  waitUntil(p: Promise<unknown>) { this.#jobs.push(p); }
+}
+for (const [name, waitUntil] of [
+  ['沒綁定 this', new Context().waitUntil],
+  ['自己丟錯', () => { throw new Error(`internal ${KEY} ${MARKS.question}`); }],
+] as const) {
+  const watched = (what: string, fn: (s: Awaited<ReturnType<typeof setup>>, up: ReturnType<typeof upstream>, c: AbortController) => Promise<void>, over: Partial<Quota> = {}) =>
+    run(`waitUntil ${name}（${what}）：照樣結帳一次，沒有未處理的錯誤`, async () => {
+      const loose: unknown[] = [], note = (e: unknown) => { loose.push(e); }, up = upstream(), c = new AbortController();
+      process.on('unhandledRejection', note);
+      try {
+        const s = await setup({ fetch: up.fetch, ...over }, { waitUntil });
+        await fn(s, up, c);
+        await until(() => s.steps.includes('settle'), 'settle', SLOW);
+        await sleep(30);
+        assert.equal(s.steps.filter((x) => x === 'settle').length, 1);
+      } finally { process.off('unhandledRejection', note); }
+      assert.equal(loose.length, 0, '有未處理的錯誤');
+    });
+  const begin = async (s: Awaited<ReturnType<typeof setup>>, up: ReturnType<typeof upstream>, c: AbortController) => {
+    const asking = s.ask(body, c.signal);
+    await within(Promise.race([up.called, asking]), '送往 AI', SLOW);
+    up.push(start + textDelta('a'));
+    const res = await within(asking, '回應', SLOW);
+    assert.equal(res.status, 200, 'waitUntil 壞掉不影響回答');
+    const r = arrivals(res);
+    await r.until(textDelta('a'));
+    return r;
+  };
+  watched('正常結束', async (s, up, c) => {
+    const r = await begin(s, up, c);
+    up.push(done); up.close();
+    assert.equal(await r.all(), start + textDelta('a') + done);
+  });
+  watched('App 取消讀取', async (s, up, c) => { await (await begin(s, up, c)).reader.cancel(); await gone(up); });
+  watched('連線中止', async (s, up, c) => { await begin(s, up, c); c.abort(); await gone(up); });
+  watched('額度擋下', async (s) => { await isError(await s.ask(), 'spend_limit'); }, { allow: async () => { throw new ApiError('spend_limit'); } });
+}
+
+run('firstText 與 settle 很久才回來：文字照常逐段送達並結束，waitUntil 等到兩件都做完', async () => {
+  const gates = { firstText: deferred(), settle: deferred() }, up = upstream(), jobs: Promise<unknown>[] = [];
+  let open = 0;
+  const s = await setup({ firstText: () => gates.firstText.promise, settle: () => gates.settle.promise, fetch: up.fetch }, {
+    waitUntil: (p) => { jobs.push(p); open++; void p.then(() => { open--; }, () => {}); },
+  });
+  const asking = s.ask();
+  await within(up.called, '送往 AI', SLOW);
+  up.push(start);
+  const r = arrivals(await within(asking, '回應', SLOW));
+  let want = start;
+  for (let i = 0; i < 8; i++) {
+    const piece = textDelta(`第${i}段`);
+    up.push(piece);
+    want += piece;
+    await r.until(piece); // 沒收到這一段，就不給下一段
+    assert.equal(r.text(), want);
+  }
+  up.push(done); up.close();
+  assert.equal(await r.all(), want + done);
+  await until(() => s.steps.includes('settle'), 'settle', SLOW);
+  gates.settle.resolve(); // 結帳先好，扣場還卡著
+  await sleep(30);
+  assert.ok(open > 0, 'firstText 還沒做完就放手');
+  gates.firstText.resolve();
+  await within(Promise.all(jobs), '都做完就要放手', SLOW);
 });

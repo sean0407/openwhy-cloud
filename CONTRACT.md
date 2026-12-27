@@ -65,7 +65,8 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 - `allow` 沒過的題沒有送出，不記費用，仍要 `settle` 帶 null。
 - 用完的判斷在開場時：剩下的場數減去「開著還沒扣的 interview」小於 1 就回 402。已結束或到期但還有請求在途（那個 `call` 的 `allow` 過、還沒 `settle`）的也算占用，所以餘額不會變成負數。一題從送出到結束最長 5 分鐘（`src/contract.ts` 的 `SEND_MS`），超過就中止並 `settle`；`allow` 後 10 分鐘還沒 `settle` 就當作 Worker 中斷，釋放占用；之後才到的 `settle` 仍記費用。
 
-- 每次送給 AI 都要記費用，包括中途斷線、AI 沒給完整用量。缺的部分往高估：輸入以送出的位元組數除以 2，輸出取「已知用量」與「已收到的文字位元組數除以 2」較大者，估算的部分不超過 `max_tokens`（AI 回報的實際用量不封頂）；圖片每張算 4784（官方文件的單張上限）。AI 明確拒絕（4xx、5xx）不記（`settle` 帶 null）；連不上而不知道有沒有送到，照估算記。送往 AI 之前 App 就斷線：不送、不記。輸出估算包含思考與 JSON 片段。
+- 每次送給 AI 都要記費用，包括中途斷線、AI 沒給完整用量。輸入用 AI 回報的；沒回報就以送出的位元組數除以 2，圖片每張算 4784（官方文件的單張上限）。輸出只有收到最終用量（`message_delta` 的 `output_tokens`，而且後面有 `message_stop`）才照實際記，不封頂；其他一律記這一題的 `max_tokens`（AI 已回報得更多就照回報的），不論是 App 斷線或沒來讀、逾時、AI 中斷、還是 AI 給 error 事件。不可以用已收到的文字推算：App 可以不讀，思考內容也可能不回傳，那樣會少記、繞過每日上限。
+- AI 明確拒絕（4xx、5xx）不記（`settle` 帶 null）。AI 回 3xx、連不上、或還沒回應 App 就斷線或逾時：可能已經收費，照上一條的估算記（輸出記 `max_tokens`）。送往 AI 之前 App 就斷線：不送、不記。
 - AI 沒送 `message_stop` 就斷線，算中途出錯。
 - 單價寫在 `src/contract.ts` 的 `PRICES`（每百萬 token 的美元：輸入、輸出、快取讀、快取寫），兩個模型都要有，金額由它計算，不接受呼叫端給的金額。
 - 已知限制：刪除帳號再重新登入，每日次數與個人費用會歸零；全站上限仍然有效（`deleted_spend` 只留每日總數，不含身分；刪除後才到的費用由 `ow.add_deleted_spend(day, micros)` 加進 `settle` 那一天（台灣日期，只收今天與昨天）；拖到更晚才補得進去的就不記，只影響每日總數的統計，不影響當天的上限）。扣場時帳號已刪除就停止，不重試。
@@ -91,6 +92,13 @@ interface Relay { send(g: Grant, body: Checked, signal: AbortSignal): Promise<Re
 type Usage = { model: string; input: number; output: number; cacheRead: number; cacheWrite: number; micros: number }; // micros＝百萬分之一美元
 class ApiError extends Error { status: number; code: string; retryAfter?: number }
 ```
+`Relay` 的規則：
+- 建立時可以給 `waitUntil?: (work: Promise<unknown>) => void`。Workers 上每個請求各建一個 `Relay`（或 `makeMessages`），傳 `(p) => ctx.waitUntil(p)`；不可以直接傳 `ctx.waitUntil`，也不可以跨請求共用。
+- `allow` 一通過、送往 AI 之前，就登記一個 `waitUntil`，直到這一題的 `firstText` 與 `settle` 都做完才結束，App 斷線時平台才不會先收掉。`allow` 沒過的，`settle` 帶 null 也要交給它。交出去的 promise 不可以失敗。
+- `waitUntil` 自己丟錯時：`settle` 照樣做完剛好一次、照樣停掉送往 AI 的請求、回應不變、沒有未處理的錯誤。
+- 金鑰只送往 `https://api.anthropic.com/v1/messages`，不跟轉址（`redirect: 'manual'`），3xx 對 App 是 502 `ai_failed`。後端不自己重試，由 App 決定。
+- 部署設定：相容日期要在 2026-11-17 以後，或開 `enable_request_signal`，否則 App 斷線時 `request.signal` 不會觸發。
+
 每個介面都有假的替身（`src/fake/`），和真的程式通過同一套 `test/contract/*.ts`。中途斷線也要 `settle`，用已知的用量。
 
 ## 資料表（schema `ow`，一次建好）

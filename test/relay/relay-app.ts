@@ -6,14 +6,14 @@ import { authOn } from '../../src/fake/auth.ts';
 import { makeDb } from '../../src/fake/db.ts';
 import { bearer, errorResponse, readObject, sameSecret } from '../../src/fake/http.ts';
 import { quotaOn } from '../../src/fake/quota.ts';
-import type { AiFetch, MakeApp, Now } from '../contract/harness.ts';
+import { within, type AiFetch, type MakeApp, type Now } from '../contract/harness.ts';
 
 export type RelayOptions = {
   now: Now;
   quota: Quota;
   fetch: AiFetch;
   apiKey: string;
-  /** Workers 的 ctx.waitUntil：回應結束或 App 斷線後才做完的事（firstText、settle）要交給它，否則會被平台中斷 */
+  /** Workers 上傳 (p) => ctx.waitUntil(p)，每個請求各自一個。allow 一通過就登記，到 firstText、settle 都做完才結束 */
   waitUntil?: (work: Promise<unknown>) => void;
 };
 export type RelayModule = {
@@ -38,12 +38,26 @@ export const makeRelayApp: MakeApp = async (o) => {
   const { makeMessages } = await relayModule();
   const db = makeDb(o.now), login = authOn(db, o.now), { quota, site, flush, held } = quotaOn(db, o);
   await site.load();
-  const later = new Set<Promise<unknown>>();
-  const waitUntil = (work: Promise<unknown>) => {
-    const job: Promise<unknown> = work.then(() => {}, () => {}).finally(() => later.delete(job));
-    later.add(job);
+  /** 交給平台等的事。answering：allow 過了、還沒開始結帳，也就是還在回答；這時本來就等不完 */
+  type Job = { done: Promise<unknown>; request: { answering: boolean } };
+  const later = new Set<Job>();
+  /** 收尾：已經開始結帳（或沒通過 allow）的請求，平台還在等的事 */
+  const wrappingUp = () => [...later].filter((j) => !j.request.answering).map((j) => j.done);
+
+  /** 和 Workers 上一樣，每個請求各做一個 */
+  const messages: ReturnType<typeof makeMessages> = (request, interview) => {
+    const state = { answering: false };
+    const waitUntil = (work: Promise<unknown>) => {
+      const job: Job = { request: state, done: work.then(() => {}, () => {}).finally(() => later.delete(job)) };
+      later.add(job);
+    };
+    const watched: Quota = {
+      ...quota,
+      allow: async (...a) => { await quota.allow(...a); state.answering = true; },
+      settle: (...a) => { state.answering = false; return quota.settle(...a); },
+    };
+    return makeMessages({ now: o.now, auth: login.auth, quota: watched, fetch: o.fetch, apiKey: o.apiKey, waitUntil })(request, interview);
   };
-  const messages = makeMessages({ now: o.now, auth: login.auth, quota, fetch: o.fetch, apiKey: o.apiKey, waitUntil });
 
   async function route(request: Request): Promise<Response> {
     const { pathname } = new URL(request.url), { method } = request;
@@ -87,7 +101,7 @@ export const makeRelayApp: MakeApp = async (o) => {
     flush: async () => {
       login.sweep();
       await flush();
-      while (later.size) await Promise.all(later);
+      for (let jobs; (jobs = wrappingUp()).length;) await within(Promise.all(jobs), '結帳開始了，交給 waitUntil 的事卻一直沒做完', 5000);
       await flush();
     },
     db: db.control,

@@ -3,7 +3,7 @@ import { ApiError, costMicros, ESTIMATE_BYTES_PER_TOKEN, ESTIMATE_IMAGE_TOKENS, 
 import type { MakeRelay } from '../../test/contract/harness.ts';
 
 type AiUsage = { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
-type AiEvent = { type?: string; message?: { usage?: AiUsage }; usage?: AiUsage; delta?: { type?: string; text?: string; thinking?: string; partial_json?: string } };
+type AiEvent = { type?: string; message?: { usage?: AiUsage }; usage?: AiUsage; delta?: { type?: string; text?: string } };
 type Source = { type?: unknown; media_type?: unknown; data?: unknown };
 type Block = { type?: string; source?: Source } | null;
 
@@ -54,7 +54,7 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
     signal.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(abort, SEND_MS);
     timer.unref?.();
-    let inputKnown = false, outputKnown = false, complete = false, received = 0, texted = false, settled = false;
+    let inputKnown = false, outputKnown = false, complete = false, texted = false, settled = false;
     /** 每次送出都剛好 settle 一次；refused＝AI 明確拒絕，不記費用，但仍要告訴 quota 這一題結束了 */
     const settle = (refused = false) => {
       if (settled) return;
@@ -62,20 +62,21 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
       if (!inputKnown) usage.input = estimated;
-      // 只封頂估算的部分，AI 回報的照收
-      if (!complete || !outputKnown) usage.output = Math.max(usage.output, Math.min(body.max_tokens, Math.ceil(received / ESTIMATE_BYTES_PER_TOKEN)));
+      // 沒收到最終用量就當作全部用完；AI 回報得更多就照回報的
+      if (!complete || !outputKnown) usage.output = Math.max(usage.output, body.max_tokens);
       usage.micros = costMicros(usage.model, usage);
       quota.settle(g, call, refused ? null : { ...usage }, texted).catch(() => {});
     };
 
     const ask = async () => fetch(new Request('https://api.anthropic.com/v1/messages', {
       method: 'POST',
+      redirect: 'manual', // 跟著轉址走會把金鑰帶去別的網站
       headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
       body: sent,
       signal: stop.signal,
     }));
     const answer = await ask().catch(() => null); // 原始錯誤可能帶金鑰或題目，不往外傳
-    if (!answer?.ok || !answer.body) { abort(); settle(answer?.ok === false); throw new ApiError('ai_failed'); }
+    if (!answer?.ok || !answer.body) { abort(); settle((answer?.status ?? 0) >= 400); throw new ApiError('ai_failed'); }
 
     const reader = answer.body.getReader(), decoder = new TextDecoder('utf-8', { ignoreBOM: true }), encoder = new TextEncoder();
     let rest = '';
@@ -114,7 +115,6 @@ export const makeRelay: MakeRelay = async ({ quota, fetch, apiKey }) => ({
             learn(data.usage);
             inputKnown ||= data.message?.usage?.input_tokens != null;
             outputKnown ||= data.usage?.output_tokens != null;
-            received += bytes(data.delta?.text ?? data.delta?.thinking ?? data.delta?.partial_json ?? '');
             if (data.type === 'message_stop') complete = true;
             if (!texted && data.type === 'content_block_delta' && data.delta?.type === 'text_delta' && data.delta.text) {
               texted = true;

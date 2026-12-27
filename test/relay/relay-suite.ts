@@ -45,7 +45,7 @@ export function arrivals(res: Response) {
 /** 照 SSE 的規則拆成事件；最後沒有空行收尾的半段也留著 */
 const events = (text: string) => text.split('\n\n').filter((e) => e !== '');
 
-const gone = (ai: ReturnType<typeof upstream>) => until(() => ai.aborted().then(() => true, () => false), '停掉送往 AI 的請求', SLOW);
+export const gone = (ai: ReturnType<typeof upstream>) => until(() => ai.aborted().then(() => true, () => false), '停掉送往 AI 的請求', SLOW);
 
 type Ctx = { h: AppHarness; t: TestContext; time: ReturnType<typeof clock>; sent: Request[]; bodies: string[]; ai(next: AiFetch): void };
 
@@ -436,6 +436,34 @@ export function relaySuite(make: MakeApp) {
       assert.equal(await left(h, u.access), CREDITS - charged);
     });
   }
+
+  run('一直送、不讀就斷線：費用照最多的記，很快就到每日上限', async ({ h, ai, sent }) => {
+    const u = await ready(h);
+    ai(async () => sse(start + textDelta('沒人讀') + done));
+    for (let i = 0; i < 2; i++) { // 每題約 41,000，上限 100,000
+      const res = await say(h, u.access, u.interview, ask({ max_tokens: 4096 })), before = await h.spent(u.id);
+      assert.equal(res.status, 200);
+      await res.body!.cancel();
+      await until(async () => { await h.flush(); return (await h.spent(u.id)) >= before + 40_960; }, '這一題要記滿 max_tokens', SLOW);
+    }
+    await isError(await say(h, u.access, u.interview, ask({ max_tokens: 4096 })), 'spend_limit');
+    assert.equal(sent.length, 2);
+  }, { perAccountMicros: 100_000 });
+
+  run('回答到一半做收尾工作：不會卡住，也不會提早結帳', async ({ h, ai }) => {
+    const u = await ready(h), up = upstream();
+    ai(up.fetch);
+    const asking = say(h, u.access, u.interview);
+    await within(up.called, '送往 AI', SLOW);
+    up.push(start + textDelta('a'));
+    const r = arrivals(await within(asking, '回應', SLOW));
+    await r.until(textDelta('a'));
+    await within(h.flush(), '還在回答時 flush 要能返回', SLOW);
+    assert.equal(await h.spent(u.id), 0);
+    up.push(done); up.close();
+    await r.all();
+    await until(async () => { await h.flush(); return (await h.spent(u.id)) > 0; }, '說完要記費用', SLOW);
+  });
 
   const nothing: [string, () => Promise<Response>][] = [
     ...[400, 401, 403, 429, 500, 503, 529].map((status): [string, () => Promise<Response>] => [`AI 回 ${status}`, async () => new Response('{}', { status, headers: { 'retry-after': '1' } })]),
