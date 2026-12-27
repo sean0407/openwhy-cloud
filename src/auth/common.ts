@@ -61,14 +61,16 @@ export type Answer<T> = { value: T } | { error: ErrorCode };
 export const answer = <T>(work: () => Promise<T>): Promise<Answer<T>> =>
   work().then((value) => ({ value }), (e: unknown) => ({ error: e instanceof ApiError ? e.code : 'unavailable' }));
 
+/** 對方到 by 就收手，這裡多等一下才放棄：不然可能先回了 503，對方卻剛好寫成 */
+const GRACE_MS = 500;
 /** 每次都重拿代理：出過錯的不能再用 */
 async function ask<T, R>(objects: Namespace<T>, name: string, by: number, call: (stub: T) => Promise<Answer<R>>): Promise<R> {
   if (Date.now() >= by) throw new ApiError('unavailable');
-  const got = await limit(by, call(objects.get(objects.idFromName(name)))).catch((): Answer<R> => ({ error: 'unavailable' }));
+  const got = await limit(by + GRACE_MS, call(objects.get(objects.idFromName(name)))).catch((): Answer<R> => ({ error: 'unavailable' }));
   if ('error' in got) throw new ApiError(got.error);
   return got.value;
 }
-/** 只有一個 Signins，才排得出「開始登入」和「刪除、停用」的先後 */
+/** 全站只有一個 Signins */
 export const signins = <R>(env: AuthEnv, by: number, call: (s: Signins) => Promise<Answer<R>>) => ask(env.SIGNINS, 'all', by, call);
 export const account = <R>(env: AuthEnv, id: string, by: number, call: (a: AccountHalf) => Promise<Answer<R>>) => ask(env.ACCOUNTS, id, by, call);
 

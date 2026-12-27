@@ -11,6 +11,8 @@ const ACCESS_MS = 15 * 60 * 1000;
 const RETRY_MS = 60 * 1000;
 /** 扣場最多等這麼久，之後交給鬧鐘 */
 const NOTIFY_MS = 5000;
+/** 刪除的交易提早這麼久放棄，留時間再查一次 */
+const RECHECK_MS = 3000;
 const KEY = 'a:state';
 
 /** access：最近兩張的雜湊；until：refresh 的期限 */
@@ -24,6 +26,8 @@ type State = {
   out: string[];
   /** 還要照資料庫對一次狀態並通知扣場 */
   sync: boolean;
+  /** 刪除已經送出、還不知道成不成：查清楚之前，舊憑證一律不認 */
+  doubt: boolean;
 };
 type Row = { disabled_at: Date | null; google_sub: string; families: string[] };
 export type Tokens = { access: string; access_expires_at: number; refresh: string };
@@ -33,7 +37,7 @@ export class AccountHalf {
   #env: AuthEnv;
   #now: () => number;
   #db: Db;
-  #s: State = { id: '', email: '', devices: {}, out: [], sync: false };
+  #s: State = { id: '', email: '', devices: {}, out: [], sync: false, doubt: false };
   #tail: Promise<unknown> = Promise.resolve();
 
   constructor(ctx: Ctx, env: AuthEnv) {
@@ -62,6 +66,7 @@ export class AccountHalf {
   enter(ticket: Ticket, by: number) {
     return answer(() => this.#queue(by, async () => {
       const { id } = ticket, family = randomUUID(), next = this.#mint(id);
+      await this.#settle(by);
       await signins(this.#env, by, (s) => s.current(ticket)); // 排隊時可能剛被刪除或停用
       const email = await this.#db.run(id, by, async (tx) => {
         const [row] = await tx`select email, disabled_at from ow.accounts where id = ${id}`;
@@ -80,6 +85,7 @@ export class AccountHalf {
   refresh(id: string, old: string, by: number) {
     return answer(() => this.#queue(by, async () => {
       const next = this.#mint(id);
+      await this.#settle(by);
       if (!Object.keys(this.#s.devices).length) throw new ApiError('signed_out');
       const { family, reused } = await this.#db.run(id, by, async (tx) => {
         const [row] = await tx`
@@ -129,14 +135,22 @@ export class AccountHalf {
   remove(id: string, by: number) {
     return answer(() => this.#queue(by, async () => {
       await this.#owe(id); // 先記下來：提交後、清掉狀態前就中斷的話，鬧鐘會照資料庫收尾
-      let sent = false;
-      await this.#db.run(id, by, async (tx) => {
+      const stop = by - RECHECK_MS;
+      let over = false;
+      await this.#db.run(id, stop, async (tx) => {
         const [row] = await tx`select google_sub from ow.accounts where id = ${id}`;
         if (!row) return;
-        await signins(this.#env, by, (s) => s.cut(row.google_sub)); // 在刪除之前，之後才建得出來的帳號都會被它擋下
-        sent = true;
+        await signins(this.#env, stop, (s) => s.cut(row.google_sub)); // 在刪除之前，之後才建得出來的帳號都會被它擋下
+        if (over) throw new ApiError('unavailable'); // 等的時候已經放棄了
+        await this.#suspect(true); // 送出之前先存，中斷了也不會放過舊憑證
         await tx`select ow.delete_account()`;
-      }).catch(async (e) => { if (!sent || await this.#read(by)) throw e; }); // 可能提交了只是回應遺失：帳號真的不在就算成功
+      }).catch(async (e) => {
+        over = true;
+        if (!this.#s.doubt) throw e;
+        if (!await this.#read(by)) return; // 其實提交了，只是回應遺失
+        await this.#suspect(false);
+        throw e;
+      });
       await this.#apply(by);
       return null;
     }));
@@ -145,7 +159,7 @@ export class AccountHalf {
   /** 自己接住錯誤並排好下一次：外層不會替這一半重試 */
   async alarm() {
     if (!this.#s.sync && !this.#s.out.length) return;
-    await this.#arm();
+    await this.#arm().catch(() => {});
     const by = deadline();
     await this.#queue(by, async () => {
       await this.#writeOut(by).catch(() => {});
@@ -161,6 +175,7 @@ export class AccountHalf {
   }
 
   #who(access: string): { account: Account; family: string } | null {
+    if (this.#s.doubt) return null;
     for (const [family, device] of Object.entries(this.#s.devices)) {
       if (device.access.some((a) => same(a.hash, access) && a.until > this.#now())) return { account: { id: this.#s.id, email: this.#s.email }, family };
     }
@@ -211,6 +226,14 @@ export class AccountHalf {
     await this.#save();
   }
 
+  async #suspect(doubt: boolean) {
+    this.#s.doubt = doubt;
+    await this.#save();
+  }
+
+  /** 上次刪除不知道成不成：先查清楚 */
+  async #settle(by: number) { if (this.#s.doubt) await this.#apply(by, await this.#read(by)); }
+
   async #read(by: number): Promise<Row | undefined> {
     const { id } = this.#s;
     const [row] = await this.#db.run(id, by, (tx) => tx<Row[]>`
@@ -222,6 +245,7 @@ export class AccountHalf {
   /** 讓記憶體和扣場跟上資料庫；沒有 row＝帳號已刪除。只在排隊中呼叫 */
   async #apply(by: number, row?: Row) {
     const state: AccountState = !row ? 'deleted' : row.disabled_at ? 'disabled' : 'active';
+    this.#s.doubt = false;
     if (!row) this.#s.out = [];
     for (const family of Object.keys(this.#s.devices)) if (state !== 'active' || !row!.families.includes(family)) delete this.#s.devices[family];
     await this.#save();

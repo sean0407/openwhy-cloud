@@ -1,7 +1,7 @@
 // 和 Google 之間：要信任誰、送使用者去登入、拿授權碼換 id_token 並檢查。
 // 規則照 https://developers.google.com/identity/openid-connect/openid-connect
 import { ApiError } from '../contract.ts';
-import { clockOf, limit, same, type AuthEnv } from './common.ts';
+import { clockOf, hash, limit, same, type AuthEnv } from './common.ts';
 import { databaseOk } from './db.ts';
 import type { GoogleUser } from './signins.ts';
 
@@ -85,14 +85,14 @@ export function makeGoogle(env: AuthEnv) {
   }
 
   return {
-    /** 送使用者去的網址 */
-    authorize(redirect_uri: string, state: string, nonce: string): URL {
+    /** 送使用者去的網址；verifier 只送雜湊（PKCE） */
+    authorize(redirect_uri: string, state: string, nonce: string, verifier: string): URL {
       const to = new URL(trust().authorize);
-      to.search = new URLSearchParams({ client_id: id, redirect_uri, response_type: 'code', scope: 'openid email', state, nonce }).toString();
+      to.search = new URLSearchParams({ client_id: id, redirect_uri, response_type: 'code', scope: 'openid email', state, nonce, code_challenge: hash(verifier), code_challenge_method: 'S256' }).toString();
       return to;
     },
-    async user(code: string, redirect_uri: string, nonce: string, by: number): Promise<GoogleUser> {
-      const form = new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri, client_id: id, client_secret: env.GOOGLE_CLIENT_SECRET ?? '' });
+    async user(code: string, redirect_uri: string, nonce: string, verifier: string, by: number): Promise<GoogleUser> {
+      const form = new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri, client_id: id, client_secret: env.GOOGLE_CLIENT_SECRET ?? '' });
       const { res, body } = await call(by, trust().token, { method: 'POST', body: form });
       if (!res.ok) throw refuse(); // 400：授權碼不對、用過或過期
       return verify(body.id_token, nonce, by);

@@ -1,10 +1,11 @@
 // 帳號與登入：/v1/auth/*、/v1/me、管理用的 reload。約定見 CONTRACT.md。
-// 狀態都在兩種 Durable Object：Signins（還沒走完的登入，全站一個）、AccountHalf（登入中的裝置，一個帳號一個）。
+// 狀態都在兩種 Durable Object：Signins（還沒換的登入碼，全站一個）、AccountHalf（登入中的裝置，一個帳號一個）。
 import { ApiError, STATE_PATTERN, type Account, type Auth } from '../contract.ts';
 import { AccountHalf } from './account.ts';
-import { UUID, account, bearer, deadline, empty, failure, hash, json, limit, readObject, redirect, same, secret, signins, type AuthEnv } from './common.ts';
+import { UUID, account, bearer, clockOf, deadline, empty, failure, hash, json, limit, readObject, redirect, same, secret, signins, type AuthEnv } from './common.ts';
 import { makeGoogle } from './google.ts';
 import { Signins } from './signins.ts';
+import { derive, seal, unseal, type Start } from './state.ts';
 
 export { withAccount } from './db.ts';
 export type { AuthEnv } from './common.ts';
@@ -41,20 +42,20 @@ export function createAuth(env: AuthEnv) {
 
   async function remove(id: string, by = deadline()) { await account(env, id, by, (a) => a.remove(id, by)); }
 
-  async function start({ origin, searchParams: q }: URL, by: number): Promise<Response> {
+  /** 不用登入就能叫，所以什麼都不存、不呼叫任何物件 */
+  function start({ origin, searchParams: q }: URL): Response {
     const challenge = q.get('challenge') ?? '', port = q.get('port') ?? '', state = q.get('state') ?? '';
     if (!/^[\w-]{43}$/.test(challenge) || !/^[1-9]\d{3,4}$/.test(port) || Number(port) < 1024 || Number(port) > 65535 || !STATE_PATTERN.test(state)) throw new ApiError('bad_request');
-    const id = secret(), nonce = secret(), to = google.authorize(origin + CALLBACK, id, nonce);
-    await signins(env, by, (s) => s.start(id, { challenge, port: Number(port), state, nonce }));
-    return redirect(to);
+    const from: Start = { challenge, state, port: Number(port), at: clockOf(env)(), random: secret() };
+    return redirect(google.authorize(origin + CALLBACK, seal(env, from), derive(env, 'nonce', from.random), derive(env, 'verifier', from.random)));
   }
 
   async function callback({ origin, searchParams: q }: URL, by: number): Promise<Response> {
-    const given = q.get('code'), id = q.get('state');
-    if (!given || !id) throw new ApiError('bad_request');
-    const from = await signins(env, by, (s) => s.begun(id));
-    const user = await google.user(given, origin + CALLBACK, from.nonce, by);
-    const code = await signins(env, by, (s) => s.issue(id, from, user));
+    const given = q.get('code'), sealed = q.get('state');
+    if (!given || !sealed) throw new ApiError('bad_request');
+    const from = unseal(env, sealed);
+    const user = await google.user(given, origin + CALLBACK, derive(env, 'nonce', from.random), derive(env, 'verifier', from.random), by);
+    const code = await signins(env, by, (s) => s.issue(from, user));
     const back = new URL(`http://127.0.0.1:${from.port}/`);
     back.search = new URLSearchParams({ code, state: from.state }).toString();
     return redirect(back);
@@ -91,7 +92,7 @@ export function createAuth(env: AuthEnv) {
       return empty();
     }
     switch (`${request.method} ${url.pathname}`) {
-      case 'GET /v1/auth/start': return start(url, by);
+      case 'GET /v1/auth/start': return start(url);
       case `GET ${CALLBACK}`: return callback(url, by);
       case 'POST /v1/auth/token': return token(request, by);
       case 'POST /v1/auth/refresh': return refresh(request, by);
@@ -110,6 +111,6 @@ export function createAuth(env: AuthEnv) {
   }
 
   /** 每一步都有時限，外面再包一層，連收內容卡住也算在內 */
-  const handle = (request: Request) => { const by = deadline(); return limit(by + 500, route(request, by)).catch(failure); };
+  const handle = (request: Request) => { const by = deadline(); return limit(by + 1000, route(request, by)).catch(failure); };
   return { auth: { identify: (r) => identify(r), reload: (id) => reload(id) } satisfies Auth, handle, remove: (id: string) => remove(id) };
 }
