@@ -1,5 +1,5 @@
 // 假的 Google：自己產生的金鑰。後端所有對外連線都走這裡的 fetch，連到清單以外的地方就失敗，不會真的連出去。
-import { createHmac, generateKeyPairSync, randomBytes, sign, type KeyObject } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync, randomBytes, sign, type KeyObject } from 'node:crypto';
 import type { GoogleUser } from '../contract/harness.ts';
 
 export const CLIENT_ID = 'test-client-id.apps.example.com';
@@ -36,7 +36,8 @@ export function encodeHmac(t: Token, secret: string): string {
 }
 export const encodeUnsigned = (t: Token) => `${unsigned(t)}.`;
 
-type Issued = { user: GoogleUser; nonce?: string; redirect?: string };
+type Begun = { nonce: string; redirect: string; challenge: string | null };
+type Issued = { user: GoogleUser } & Partial<Begun>;
 export type Seen = { url: string; method: string; body: string; authorization: string };
 
 const firstKey = newKey(); // 產生金鑰很慢，同一個測試檔共用第一把
@@ -57,7 +58,7 @@ export type FakeGoogle = {
   /** 發出過的授權碼與憑證，用來檢查有沒有寫進紀錄 */
   secrets: Set<string>;
   count(url: string): number;
-  /** 後端把使用者送來的網址：記下 state 對應的 nonce */
+  /** 後端把使用者送來的網址：記下 state 對應的 nonce 和 PKCE */
   begin(location: string): void;
   /** 發一個授權碼；還不知道是哪次登入，到 callback 時由 bind 補上 nonce */
   issue(user: GoogleUser): string;
@@ -66,7 +67,7 @@ export type FakeGoogle = {
 };
 
 export function fakeGoogle(now: () => number, urls: typeof REAL): FakeGoogle {
-  const codes = new Map<string, Issued>(), begun = new Map<string, { nonce: string; redirect: string }>();
+  const codes = new Map<string, Issued>(), begun = new Map<string, Begun>();
 
   function token(r: Request, body: string): Response {
     const f = new URLSearchParams(body), basic = r.headers.get('authorization');
@@ -79,6 +80,8 @@ export function fakeGoogle(now: () => number, urls: typeof REAL): FakeGoogle {
     if (id !== CLIENT_ID || secret !== CLIENT_SECRET) return bad('invalid_client', 401);
     codes.delete(code);
     if (f.get('grant_type') !== 'authorization_code' || !issued || f.get('redirect_uri') !== issued.redirect) return bad('invalid_grant');
+    // 開始時有帶 PKCE，換的時候就一定要對；一定要帶由 google.test.ts 檢查
+    if (issued.challenge && createHash('sha256').update(f.get('code_verifier') ?? '').digest('base64url') !== issued.challenge) return bad('invalid_grant');
     const s = Math.floor(now() / 1000);
     const id_token = g.bend({
       header: { alg: 'RS256', kid: g.key.kid, typ: 'JWT' }, key: g.key,
@@ -97,7 +100,7 @@ export function fakeGoogle(now: () => number, urls: typeof REAL): FakeGoogle {
     begin(location) {
       const u = new URL(location), q = u.searchParams;
       if (u.origin + u.pathname !== urls.authorize) return;
-      begun.set(q.get('state') ?? '', { nonce: q.get('nonce') ?? '', redirect: q.get('redirect_uri') ?? '' });
+      begun.set(q.get('state') ?? '', { nonce: q.get('nonce') ?? '', redirect: q.get('redirect_uri') ?? '', challenge: q.get('code_challenge_method') === 'S256' ? q.get('code_challenge') : null });
     },
     issue(user) {
       const code = `4/${randomBytes(24).toString('base64url')}`;

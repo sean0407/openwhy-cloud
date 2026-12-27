@@ -82,8 +82,11 @@ export type Database = {
   refusing(): number;
   /** 下一個送查詢的連線從此卡死，別條不受影響 */
   stallNext(): void;
-  /** 跳過 skip 個之後的下一個 commit 照樣送到資料庫、也真的提交，但回應送不回後端，連線斷掉 */
-  loseCommit(skip?: number): void;
+  /**
+   * 跳過 skip 個之後的下一個 commit 出事。
+   * cut：真的提交了，但回應送不回後端，連線斷掉；silent：真的提交了，但回應永遠不來，連線開著；never：沒送到資料庫就斷線，沒有提交
+   */
+  loseCommit(skip?: number, how?: 'cut' | 'silent' | 'never'): void;
   /** 後端同時開著的連線：現在幾條；上次 count(true) 之後最多幾條 */
   /** 轉接站現在是不是正常 */
   ok(): boolean;
@@ -119,7 +122,7 @@ const tooMany = (() => {
 
 async function makeProxy(target: number) {
   let mode: 'ok' | 'error' | 'hang' = 'ok', calls = 0, slow = 0, settled = Promise.resolve();
-  let refusing = 0, skipping = 0, stalling = false, losing = -1, peak = 0;
+  let refusing = 0, skipping = 0, stalling = false, losing = -1, how: 'cut' | 'silent' | 'never' = 'cut', peak = 0;
   const open = new Set<{ kill(): void; drain(): void }>();
   const server = createServer((client: Socket) => {
     if (mode === 'error') { client.destroy(); return; }
@@ -152,10 +155,11 @@ async function makeProxy(target: number) {
       if (b[0] === 0x51 || b[0] === 0x50 || b[0] === 0x42) calls++; // Q、P、B 開頭才是查詢；連線、登入、道別不算
       if (stalling && (b[0] === 0x51 || b[0] === 0x50 || b[0] === 0x42)) { stalling = false; stuck = true; }
       if (losing >= 0 && /commit/i.test(b.toString('latin1'))) lost = losing-- === 0;
+      if (lost && how === 'never') { me.kill(); return; }
       waiting.push(b);
       drain();
     });
-    up.on('data', (b: Buffer) => { if (lost && b.includes('COMMIT')) me.kill(); else client.write(b); });
+    up.on('data', (b: Buffer) => { if (!lost || !b.includes('COMMIT')) client.write(b); else if (how === 'cut') me.kill(); });
     for (const s of [client, up]) { s.on('error', me.kill); s.on('close', me.kill); }
   });
   /** 斷線的消息都傳到了，而且新的連線真的通得到資料庫（只打招呼，不算查詢） */
@@ -182,7 +186,7 @@ async function makeProxy(target: number) {
     refusing: () => refusing,
     stallNext: () => { stalling = true; },
     ok: () => mode === 'ok',
-    loseCommit: (skip = 0) => { losing = skip; },
+    loseCommit: (skip = 0, kind = 'cut' as typeof how) => { losing = skip; how = kind; },
     count: (reset = false) => { if (reset) peak = open.size; return { open: open.size, peak }; },
     jitter: (ms: number) => { slow = ms; for (const c of open) c.drain(); },
     close: () => { mode = 'error'; for (const c of [...open]) c.kill(); server.close(); },

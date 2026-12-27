@@ -45,7 +45,15 @@
 // ── 上限與時限（數字見 CONTRACT.md「上限與時限」）──
 //   DATABASE_URL：不是 development 時，主機要是 Neon 的連線池（第一段以 -pooler 結尾、網域 .neon.tech），或這台電腦（127.0.0.1、localhost）。
 //   不合就和其他設定錯一樣：登入一律 503，withAccount 丟錯，一條連線都不開。
-//   SIGNINS：全站一個，放還沒走完的登入。鬧鐘、list 都要分批。
+//   SIGNINS：全站一個，只放 Google 驗證成功之後的東西：還沒換的登入碼、用過的 state（只留雜湊）、剛刪除或停用的帳號（加鹽雜湊）。
+//   鬧鐘、list 都要分批。
+//
+// ── 開始登入不留任何東西 ──
+//   GET /v1/auth/start 不呼叫任何 Durable Object、不碰資料庫。要記得的都在給 Google 的 state 裡：
+//   App 的 challenge、App 的 state、port、開始時間、隨機值，加密而且防改（AEAD）。
+//   金鑰沿用 GOOGLE_CLIENT_SECRET：用 HKDF 推導，state、nonce、PKCE verifier 各用各的一把，不直接拿密鑰當金鑰。
+//   nonce 和給 Google 的 PKCE verifier 由隨機值推導，callback 時重算，所以每台 Worker、重新部署後都認得。
+//   換掉 GOOGLE_CLIENT_SECRET 時，進行到一半的登入會失效，重新登入就好。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Auth, AuditEntry } from '../../src/contract.ts';
@@ -101,7 +109,9 @@ export type RealHarness = AuthHarness & {
   jitter(ms: number, objects?: number): void;
   /** 資料庫連線的各種毛病，見 pg.ts */
   line: Pick<Database, 'refuse' | 'refusing' | 'stallNext' | 'loseCommit' | 'count'>;
-  objects: { hang(on: boolean): void; rings: { binding: string; at: number }[]; largest(): number };
+  objects: { hang(on: boolean): void; rings: { binding: string; at: number }[]; largest(): number; traffic(): { calls: Record<string, number>; writes: Record<string, number> } };
+  /** 設定不同、其他都一樣的另一台 Worker */
+  worker(settings: Settings): Worker;
   /** 下一次呼叫 Durable Object 時失敗一次 */
   crashOnce(): void;
   /** 共用物件裡扣場那一半排的工作 */
@@ -202,6 +212,7 @@ export async function makeReal({ now, settings = {} }: { now: () => number; sett
 
   const h: RealHarness = {
     google, quota, env, root: db.root, admin: db.admin, jitter: (ms, objects = ms) => { db.jitter(ms); rooms.jitter(objects); }, crashOnce: rooms.crashOnce, line: db, objects: rooms, other: rooms.other, db: db.control, withAccount, rows, restart,
+    worker: (other) => { const w = createAuth({ ...env, ...other }); return { ...w, handle: (r: Request) => through(w, r) }; },
     get workers() { return workers.map((w) => ({ ...w, handle: (r: Request) => through(w, r) })); },
     get auth() { return workers[turn % workers.length]!.auth; },
     handle: (request) => through(workers[turn++ % workers.length]!, request),

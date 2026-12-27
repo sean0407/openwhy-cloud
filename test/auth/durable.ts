@@ -31,6 +31,9 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
   const rooms = new Map<string, Room>(), background = new Set<Promise<unknown>>();
   const trespasses: string[] = [];
   const rings: { binding: string; at: number }[] = [];
+  /** 每個綁定被呼叫、被寫入（含設鬧鐘）幾次 */
+  const traffic = { calls: {} as Record<string, number>, writes: {} as Record<string, number> };
+  const add = (to: Record<string, number>, binding: string) => { to[binding] = (to[binding] ?? 0) + 1; };
   let slow = 0, crash = false, hang = false, largest = 0;
   /** 呼叫在路上的時間；平常只隔一輪，jitter 之後去程和回程各有一半機會隨機慢一點（差得夠大，先後才會真的對調） */
   const travel = async () => { await tick(); if (slow && Math.random() < 0.5) await new Promise((ok) => { setTimeout(ok, Math.random() * slow); }); };
@@ -47,10 +50,12 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
         return structuredClone(room.data.get(k));
       },
       async put(k: string | Record<string, unknown>, v?: unknown) {
+        add(traffic.writes, room.binding);
         if (typeof k !== 'string' && Object.keys(k).length > 128) throw new RangeError('一次最多 128 個鍵');
         for (const [key, value] of typeof k === 'string' ? [[k, v] as const] : Object.entries(k)) { mine(key); room.data.set(key, structuredClone(value)); }
       },
       async delete(k: string | string[]) {
+        add(traffic.writes, room.binding);
         if (Array.isArray(k) && k.length > 128) throw new RangeError('一次最多 128 個鍵');
         for (const key of [k].flat()) mine(key);
         if (!Array.isArray(k)) return room.data.delete(k);
@@ -66,6 +71,7 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
       },
       async deleteAll() { if (shared) trespasses.push('用了 deleteAll()'); room.data.clear(); },
       async setAlarm(at: number | Date) {
+        add(traffic.writes, room.binding);
         if (shared && room.alarm !== null && Number(at) > room.alarm) trespasses.push('把鬧鐘延後');
         room.alarm = Number(at);
       },
@@ -105,6 +111,7 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
 
   const plain = (v: unknown) => (v instanceof Response || v instanceof Request ? v : structuredClone(v));
   async function call(room: Room, method: string, args: unknown[]) {
+    add(traffic.calls, room.binding);
     const sent = args.map(plain);
     await travel();
     if (hang) await new Promise(() => {}); // 對方一直不回
@@ -165,6 +172,8 @@ export function durable(objects: Record<string, Class>, env: Record<string, unkn
     hang(on: boolean) { hang = on; },
     /** 響過的鬧鐘 */
     rings,
+    /** 到目前為止的次數 */
+    traffic: () => structuredClone(traffic),
     /** 一次 list 最多拿過幾筆 */
     largest: () => largest,
     /** 等 ctx.waitUntil 的工作做完，最多兩秒 */

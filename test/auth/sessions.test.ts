@@ -282,9 +282,8 @@ check('回應不准被快取：換碼、refresh、帶登入碼的轉址都是 no
   assert.deepEqual([done, got, next].map((r) => [r.status, r.headers.get('cache-control')]), [[302, 'no-store'], [200, 'no-store'], [200, 'no-store']]);
 });
 
-check('過期的登入（state、登入碼）自己清掉：不必等下一次登入，storage 什麼都不留', async (h, time) => {
+check('過期的登入碼自己清掉：不必等下一次登入，storage 什麼都不留', async (h, time) => {
   await code(h); // 沒拿去換
-  await begin(h); // 沒走完
   assert.notEqual(h.storage(), '', '對照組：還沒過期時有存');
   time.advance(AUTH_STATE_MS + 1000);
   await h.flush();

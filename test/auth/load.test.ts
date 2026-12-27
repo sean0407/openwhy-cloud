@@ -1,12 +1,12 @@
 // 大量登入、連線不夠、卡住、回應遺失：有上限、有時限，不連累別人，也不讓人白白重來。數字見 CONTRACT.md「上限與時限」
 import assert from 'node:assert/strict';
-import { AUTH_STATE_MS } from '../../src/contract.ts';
+import { AUTH_STATE_MS, CODE_MS } from '../../src/contract.ts';
 import { isError, sleep } from '../contract/harness.ts';
 import { pkce, startUrl } from '../contract/signin.ts';
 import { newKey } from './google.ts';
 import { ADMIN_KEY, bearer, check, code, exchange, login, logout, newUser, refresh, tokens, who, type GoogleUser, type RealHarness, type Tokens } from './real.ts';
 
-const MAX_STARTS = 5000, SWEEP_GAP_MS = 30_000, MAX_LIST = 1000;
+const MAX_CODES = 5000, SWEEP_GAP_MS = 30_000, MAX_LIST = 1000;
 /** 約定是 15 秒；電腦忙的時候計時器會晚一點 */
 const LIMIT_MS = 15_000, SLACK_MS = 2000;
 
@@ -17,42 +17,48 @@ const person = async (h: RealHarness, user: GoogleUser = newUser()) => { const t
 const erase = (h: RealHarness, p: { user: GoogleUser; t: Tokens }) => h.handle(bearer(p.t.access, 'DELETE', '/v1/me', { confirm: p.user.email }));
 const reload = (h: RealHarness, id: string) => h.handle(bearer(ADMIN_KEY, 'POST', `/v1/admin/accounts/${id}/reload`));
 const count = (all: Response[], status: number) => all.filter((r) => r.status === status).length;
-/** 開始 n 次登入，每次都要成功 */
+/** 每次換一個人，走到 Google 驗證成功為止；回傳 callback 的回應 */
+const verified = async (h: RealHarness) => h.approveGoogle((await start(h)).headers.get('location')!, newUser());
+/** 發出 n 個沒人來換的登入碼，每個都要成功 */
 async function fill(h: RealHarness, n: number) {
   for (let left = n; left > 0; left -= 100) {
-    const all = await Promise.all(many(Math.min(left, 100), () => start(h)));
+    const all = await Promise.all(many(Math.min(left, 100), () => verified(h)));
     assert.equal(count(all, 302), all.length, '還沒滿就被擋');
   }
 }
+const full = async (res: Response) => {
+  assert.equal(res.headers.get('location'), null, '不能轉址');
+  await isError(res, 'unavailable');
+};
 
-// ── 1. 大量開始登入 ──
-check('開始登入：同時最多 5000 筆，同時搶也不會超過；滿了回 503，重新啟動後還是滿的', async (h) => {
-  await fill(h, MAX_STARTS - 10);
-  const race = await Promise.all(many(60, () => start(h)));
+// ── 1. 大量登入碼（開始登入不占名額，見 start.test.ts） ──
+check('登入碼：同時最多 5000 個，同時搶也不會超過；滿了 callback 回 503 不轉址，重新啟動後還是滿的；過期後自己空出來', async (h, time) => {
+  await fill(h, MAX_CODES - 10);
+  const race = await Promise.all(many(60, () => verified(h)));
   assert.equal(count(race, 302), 10);
-  for (const r of race) if (r.status !== 302) await isError(r, 'unavailable');
+  for (const r of race) if (r.status !== 302) await full(r);
   h.restart();
-  await isError(await start(h), 'unavailable');
+  await full(await verified(h));
+  time.advance(CODE_MS + 1000);
+  await h.flush();
+  time.advance(SWEEP_GAP_MS);
+  await h.flush();
+  assert.equal((await verified(h)).status, 302, '過期的還占著名額');
+  time.advance(AUTH_STATE_MS + 1000);
+  await h.flush();
+  time.advance(SWEEP_GAP_MS);
+  await h.flush();
+  assert.equal(h.storage(), '');
   assert.ok(h.objects.largest() <= MAX_LIST, `一次讀出 ${h.objects.largest()} 筆`);
-}, undefined, 60_000);
+}, undefined, 90_000);
 
-check('開始登入滿了：已經在登入的人走得完並空出位子；登入中的人、登出、停用、刪除都不受影響', async (h) => {
+check('登入碼滿了：開始登入、已經拿到登入碼的、登入中的人、登出、停用、刪除都不受影響；換掉一個就空出一個', async (h) => {
   const a = await person(h), b = await person(h), c = await person(h), d = await person(h), waiting = await code(h);
-  // 還沒走到 callback 的那一個：先開始，等滿了才回來
+  await fill(h, MAX_CODES - 1);
   const began = pkce(), user = newUser();
   const first = await h.handle(new Request(startUrl({ challenge: began.challenge, port: '50123', state: 'app-state-0123456789' }), { redirect: 'manual' }));
-  let room = 0;
-  for (; ; room += 100) {
-    assert.ok(room <= MAX_STARTS, '一直沒有滿');
-    if (count(await Promise.all(many(100, () => start(h))), 302) < 100) break;
-  }
-  await isError(await start(h), 'unavailable');
-
-  await tokens(await exchange(h, waiting));
-  const back = await h.approveGoogle(first.headers.get('location')!, user);
-  assert.equal(back.status, 302);
-  await tokens(await exchange(h, { code: new URL(back.headers.get('location')!).searchParams.get('code')!, verifier: began.verifier }));
-  assert.equal((await start(h)).status, 302, '走完的沒有空出位子');
+  assert.equal(first.status, 302, '開始登入也被擋');
+  await full(await h.approveGoogle(first.headers.get('location')!, user));
 
   assert.equal((await h.handle(bearer(a.t.access))).status, 200);
   a.t = await tokens(await refresh(h, a.t.refresh));
@@ -62,31 +68,36 @@ check('開始登入滿了：已經在登入的人走得完並空出位子；登�
   assert.equal(h.quota.last(c.id), 'disabled');
   assert.equal((await erase(h, d)).status, 204);
   assert.deepEqual(await Promise.all([a, b, c, d].map(async (p) => await who(h, p.t.access) !== null)), [true, false, false, false]);
-}, undefined, 60_000);
 
-check('開始登入滿了：過期後自己清空，又能登入；清理分批讀，storage 什麼都不留', async (h, time) => {
-  await fill(h, MAX_STARTS);
-  time.advance(AUTH_STATE_MS + 1000);
-  await h.flush();
-  time.advance(SWEEP_GAP_MS);
-  await h.flush();
-  assert.equal(h.storage(), '');
-  assert.ok(h.objects.largest() <= MAX_LIST, `一次讀出 ${h.objects.largest()} 筆`);
-  assert.equal((await start(h)).status, 302);
-}, undefined, 60_000);
+  await tokens(await exchange(h, waiting));
+  // 被擋下的那一次什麼都沒存：同一個 state 沒過期，回 Google 再按一次同意就走得完
+  const back = await h.approveGoogle(first.headers.get('location')!, user);
+  assert.equal(back.status, 302, '換掉的沒有空出名額，或被擋下的那次把 state 用掉了');
+  await full(await verified(h));
+  await tokens(await exchange(h, { code: new URL(back.headers.get('location')!).searchParams.get('code')!, verifier: began.verifier }));
+}, undefined, 90_000);
 
-check('開始登入：不管多少人陸續過期，鬧鐘兩次整理至少隔 30 秒，最後還是清乾淨', async (h, time) => {
+const swept = (h: RealHarness) => h.objects.rings.filter((r) => r.binding === 'SIGNINS').map((r) => r.at);
+check('清理：不管多少登入碼陸續過期，鬧鐘兩次至少隔 30 秒；最後清乾淨，之後不再響', async (h, time) => {
   for (let i = 0; i < 90; i++) {
-    await start(h);
-    if (i % 9 === 0) await code(h); // 登入碼 60 秒就過期
+    if (i % 3 === 0) await code(h);
     time.advance(1000);
     await h.flush();
   }
   for (let t = 0; t < AUTH_STATE_MS + 2 * SWEEP_GAP_MS; t += 1000) { time.advance(1000); await h.flush(); }
-  const at = h.objects.rings.filter((r) => r.binding === 'SIGNINS').map((r) => r.at);
+  const at = swept(h);
   assert.ok(at.length > 0);
   for (let i = 1; i < at.length; i++) assert.ok(at[i]! - at[i - 1]! >= SWEEP_GAP_MS, `隔 ${at[i]! - at[i - 1]!} 毫秒就又響了`);
   assert.equal(h.storage(), '');
+  for (let t = 0; t < 60; t++) { time.advance(60_000); await h.flush(); }
+  assert.equal(swept(h).length, at.length, '沒有東西要清還在響');
+});
+
+check('清理：登入碼都換掉之後，鬧鐘不空轉——到 state 過期為止最多再響兩次', async (h, time) => {
+  await login(h);
+  for (let t = 0; t < AUTH_STATE_MS + SWEEP_GAP_MS; t += 1000) { time.advance(1000); await h.flush(); }
+  assert.ok(swept(h).length <= 2, `響了 ${swept(h).length} 次`);
+  assert.ok(!h.storage().includes('SIGNINS'));
 });
 
 // ── 2. 連線不夠 ──
@@ -250,10 +261,10 @@ check('總時限：跨物件呼叫一直沒回應、Google 一步比一步慢，
   h.google.published = [h.google.key];
   h.google.override = (r) => slow(r, 9000);
   const callback = h.approveGoogle(began.headers.get('location')!, newUser());
-  await sleep(300); // callback 要先過「取出 state」那次呼叫，才輪到 Google
+  await sleep(300);
   h.objects.hang(true);
   await inTime({
-    callback, start: start(h), 換碼: exchange(h, c), refresh: refresh(h, a.t.refresh), me: h.handle(bearer(a.t.access)),
+    callback, 換碼: exchange(h, c), refresh: refresh(h, a.t.refresh), me: h.handle(bearer(a.t.access)),
     登出: logout(h, b.t.access), reload: reload(h, a.id), 刪除: erase(h, a),
   });
 }, undefined, 60_000);
@@ -290,15 +301,53 @@ check('刪除：資料庫已經提交但回應遺失，立刻再查一次：回 
   assert.ok(!(await h.dump()).includes(a.id));
 });
 
-check('刪除：提交後回應遺失、再查也連不上：回 503，恢復後鬧鐘自己收尾', async (h, time) => {
-  const a = await person(h);
-  h.line.loseCommit();
-  h.line.refuse(1000);
-  await isError(await erase(h, a), 'unavailable');
-  h.line.refuse(0);
-  time.advance(10 * 60_000);
-  await h.flush();
+check('刪除：已經提交，但回應一直不來：留了時間再查一次，15 秒內回 204、馬上失效、通知扣場', async (h) => {
+  const a = await person(h), other = await login(h, a.user), from = Date.now();
+  h.line.loseCommit(0, 'silent');
+  const res = await erase(h, a), took = Date.now() - from;
+  assert.deepEqual((await h.rows()).accounts, [], '對照組：真的刪掉了');
+  assert.equal(res.status, 204);
+  assert.ok(took <= LIMIT_MS + SLACK_MS, `${took} 毫秒`);
   assert.equal(await who(h, a.t.access), null);
+  assert.equal(await who(h, other.access), null);
   assert.equal(h.quota.last(a.id), 'deleted');
-  assert.ok(!h.storage().includes(a.id));
+});
+
+for (const how of ['cut', 'silent'] as const) {
+  check(`刪除：提交後${how === 'cut' ? '回應遺失' : '回應一直不來'}、再查也連不上：回 503，舊憑證馬上就不能用，重新啟動也一樣；恢復後鬧鐘自己收尾`, async (h, time) => {
+    const a = await person(h);
+    h.line.loseCommit(0, how);
+    h.line.refuse(1000);
+    await isError(await erase(h, a), 'unavailable');
+    assert.deepEqual((await h.rows()).accounts, [], '對照組：真的刪掉了');
+    assert.equal(await who(h, a.t.access), null, '資料已經刪了，舊憑證還能用');
+    h.restart();
+    assert.equal(await who(h, a.t.access), null, '重新啟動後舊憑證又能用');
+    h.line.refuse(0);
+    time.advance(10 * 60_000);
+    await h.flush();
+    assert.equal(await who(h, a.t.access), null);
+    assert.equal(h.quota.last(a.id), 'deleted');
+    assert.ok(!h.storage().includes(a.id));
+  });
+}
+
+check('刪除：其實沒有提交、當下又查不到：回 503；恢復後查清楚沒刪，refresh 照樣能用，不會把人登出', async (h, time) => {
+  const a = await person(h), b = await person(h);
+  for (const p of [a, b]) {
+    h.restart(); // 不留舊連線，再查那一次才真的連不上
+    h.line.loseCommit(0, 'never');
+    // 刪除自己用掉一條連線之後，後面的都拒絕
+    h.line.refuse(1000, 1);
+    await isError(await erase(h, p), 'unavailable');
+    h.line.refuse(0);
+  }
+  assert.equal((await h.rows()).accounts!.length, 2, '對照組：沒有刪掉');
+  a.t = await tokens(await refresh(h, a.t.refresh)); // 不等鬧鐘
+  assert.ok(await who(h, a.t.access));
+  time.advance(5 * 60_000);
+  await h.flush();
+  assert.ok(await who(h, b.t.access), '鬧鐘查清楚後沒有恢復');
+  assert.ok(!h.quota.calls.some((c) => c.state === 'deleted'));
+  assert.equal((await erase(h, a)).status, 204);
 });

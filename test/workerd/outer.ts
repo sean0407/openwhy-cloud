@@ -8,7 +8,7 @@ type State = 'active' | 'disabled' | 'deleted';
 type Env = AuthEnv;
 const accounts = (env: Env, id: string): any => env.ACCOUNTS.get(env.ACCOUNTS.idFromName(id));
 
-/** 設定裡只有文字和綁定，扣場的代理在這裡補上；每次都重拿，不留著用 */
+/** 設定裡只有文字和綁定，扣場的代理在這裡補上；每次都重拿，不留著用。帳號物件通知扣場時，叫的就是它自己：workerd 裡要真的走得通 */
 const wire = (env: Env): AuthEnv => ({ ...env, quota: (id) => accounts(env, id) });
 
 /** 把一半的公開方法接到外層的原型上；alarm 由外層自己寫 */
@@ -30,8 +30,8 @@ export class Accounts extends DurableObject {
   async setState(state: State) { await this.storage.put('q:state', state); }
   async quotaState() { return await this.storage.get('q:state') ?? null; }
   async flush() {}
-  /** 兩半共用一個鬧鐘，一方出錯不擋另一方 */
-  async alarm() { await Promise.allSettled([(async () => this.auth.alarm())(), this.flush()]); }
+  /** 兩半共用一個鬧鐘：同時跑，各自接住錯誤（包括還沒回傳 Promise 就丟的），一方出錯或很慢都不擋另一方 */
+  async alarm() { await Promise.allSettled([(async () => this.auth.alarm())(), (async () => this.flush())()]); }
 }
 expose(Accounts, objects.ACCOUNTS);
 
