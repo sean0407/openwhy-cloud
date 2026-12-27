@@ -12,7 +12,8 @@ export type RelayOptions = {
   quota: Quota;
   fetch: (request: Request) => Promise<Response>;
   apiKey: string;
-  /** Workers 的 ctx.waitUntil，每個請求各自一個。沒給時，App 一斷線，扣場與記費用就可能被平台中斷 */
+  /** 接線要傳 (p) => ctx.waitUntil(p)，每個請求各自一個；直接傳 ctx.waitUntil 會因為沒綁定 this 而丟錯。
+   * 沒給或丟錯時照樣結帳，但 App 一斷線，平台可能先收掉 */
   waitUntil?: (work: Promise<unknown>) => void;
 };
 
@@ -20,11 +21,13 @@ export async function sendTo({ quota, fetch, apiKey, waitUntil }: RelayOptions, 
   if (signal.aborted) throw new ApiError('ai_failed');
   const call = crypto.randomUUID(), meter = makeMeter(body.model, body.max_tokens, measured);
 
-  /** 立刻開始做，並請平台等它做完。失敗由 quota 自己補做，這裡不讓錯誤流到平台的紀錄 */
-  const job = (work: () => Promise<void>) => {
-    const done = (async () => { try { await work(); } catch { /* 見上 */ } })();
-    waitUntil?.(done);
-  };
+  const jobs: Promise<void>[] = [];
+  /** 立刻開始做。失敗由 quota 自己補做，這裡不讓錯誤流到平台的紀錄 */
+  const job = (work: () => Promise<void>) => { jobs.push((async () => { try { await work(); } catch { /* 見上 */ } })()); };
+  /** 請平台等到這一題的扣場與結帳都做完；App 斷線後才登記可能來不及 */
+  let release!: (work: Promise<unknown>) => void;
+  const settled = new Promise<unknown>((ok) => { release = ok; });
+  const hold = () => { try { waitUntil?.(settled); } catch { /* 等不了也要照樣結帳 */ } };
 
   const stop = new AbortController();
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined, timer: ReturnType<typeof setTimeout> | undefined, texted = false, ended = false;
@@ -35,13 +38,14 @@ export async function sendTo({ quota, fetch, apiKey, waitUntil }: RelayOptions, 
     clearTimeout(timer);
     signal.removeEventListener('abort', leave);
     job(() => quota.settle(g, call, free ? null : meter.usage(), texted));
+    release(Promise.all(jobs));
     stop.abort();
     reader?.cancel().catch(() => {});
   };
   const leave = () => end();
 
   try {
-    await quota.allow(g, call, meter.most());
+    try { await quota.allow(g, call, meter.most()); } finally { hold(); }
     if (signal.aborted) throw new ApiError('ai_failed');
   } catch (e) {
     end(true); // 還沒送出

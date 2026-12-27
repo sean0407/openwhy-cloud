@@ -17,7 +17,7 @@ function errorResponse(e: unknown): Response {
   return Response.json({ error: { code, message } } satisfies ErrorBody, { status, headers });
 }
 
-/** 處理 POST /v1/interviews/<uuid>/messages。有 waitUntil 時要每個請求各做一個（很便宜，沒有共用狀態）。 */
+/** 處理 POST /v1/interviews/<uuid>/messages。每個請求各做一個，waitUntil 傳 (p) => ctx.waitUntil(p)。 */
 export function makeMessages(o: RelayOptions & { auth: Auth }) {
   return async (request: Request, interview: string): Promise<Response> => {
     try {

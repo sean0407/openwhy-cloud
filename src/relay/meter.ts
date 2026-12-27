@@ -1,9 +1,9 @@
-// 一題的用量：從 SSE 事件裡記下 AI 回報的數字，缺的往高估
+// 一題的用量：從 SSE 事件裡記下 AI 回報的數字；沒收到最終用量，輸出就當作 max_tokens 全部用完
 import { costMicros, ESTIMATE_BYTES_PER_TOKEN, ESTIMATE_IMAGE_TOKENS, PRICES, type Usage } from '../contract.ts';
 import type { Measured } from './check.ts';
 
 type AiUsage = { input_tokens?: unknown; output_tokens?: unknown; cache_read_input_tokens?: unknown; cache_creation_input_tokens?: unknown } | null;
-type AiEvent = { type?: string; message?: { usage?: AiUsage } | null; usage?: AiUsage; delta?: { type?: string; text?: unknown; thinking?: unknown; partial_json?: unknown } | null };
+type AiEvent = { type?: string; message?: { usage?: AiUsage } | null; usage?: AiUsage; delta?: { type?: string; text?: unknown } | null };
 
 export function parseEvent(event: string): AiEvent {
   if (/^event: ?error\r?$/m.test(event)) return { type: 'error' };
@@ -14,11 +14,10 @@ export function parseEvent(event: string): AiEvent {
 export const isText = ({ type, delta }: AiEvent) => type === 'content_block_delta' && delta?.type === 'text_delta' && !!delta.text;
 
 const count = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
-const bytes = (v: unknown) => (typeof v === 'string' ? new TextEncoder().encode(v).length : 0);
 
 export function makeMeter(model: string, maxTokens: number, { textBytes, images }: Measured) {
   const estimated = Math.ceil(textBytes / ESTIMATE_BYTES_PER_TOKEN) + images * ESTIMATE_IMAGE_TOKENS;
-  let input: number | undefined, output = 0, cacheRead = 0, cacheWrite = 0, received = 0, outputFinal = false, complete = false;
+  let input: number | undefined, output = 0, cacheRead = 0, cacheWrite = 0, outputFinal = false, complete = false;
 
   const learn = (u: AiUsage | undefined) => {
     input = count(u?.input_tokens) ?? input;
@@ -36,17 +35,15 @@ export function makeMeter(model: string, maxTokens: number, { textBytes, images 
       const n = (price: number) => Math.round(price * 1000); // 和 costMicros 一樣先放大成整數，避免浮點誤差
       return Math.ceil((estimated * n(p.cacheWrite) + maxTokens * n(p.output)) / 1000);
     },
-    see({ type, message, usage, delta }: AiEvent) {
+    see({ type, message, usage }: AiEvent) {
       learn(message?.usage);
       learn(usage); // message_delta 的數字是累計，直接取代
-      if (count(usage?.output_tokens) !== undefined) outputFinal = true;
-      received += bytes(delta?.text) + bytes(delta?.thinking) + bytes(delta?.partial_json);
+      if (type === 'message_delta' && count(usage?.output_tokens) !== undefined) outputFinal = true;
       if (type === 'message_stop') complete = true;
     },
     usage(): Usage {
-      const u = { input: input ?? estimated, output, cacheRead, cacheWrite };
-      // 只封頂估算的部分，AI 回報的照收
-      if (!complete || !outputFinal) u.output = Math.max(output, Math.min(maxTokens, Math.ceil(received / ESTIMATE_BYTES_PER_TOKEN)));
+      // 不用收到的文字推算：App 可以不讀，思考也可能不回傳，那樣會少記
+      const u = { input: input ?? estimated, output: complete && outputFinal ? output : Math.max(output, maxTokens), cacheRead, cacheWrite };
       return { model, ...u, micros: costMicros(model, u) };
     },
   };
