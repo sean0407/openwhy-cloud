@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { AUTH_STATE_MS, REFRESH_MS } from '../../../src/contract.ts';
-import { clock, isError, rejectsWith, within, type AuthHarness, type MakeAuth } from '../harness.ts';
+import { clock, isError, rejectsWith, until, within, type AuthHarness, type MakeAuth } from '../harness.ts';
 import { BASE, getCode, newUser, pkce, post, signIn, startUrl, tokens } from '../signin.ts';
 
 export function authContract(make: MakeAuth) {
@@ -139,7 +139,29 @@ export function authContract(make: MakeAuth) {
     });
   }
 
-  run('HTTP callback：帶對的 state 就 302 到本機位址，換得到憑證',async (h) => {
+  // 資料庫卡住時，刪除／停用排在換碼前面：放開後它先生效，換碼的那筆交易才跑
+  for (const how of ['刪除帳號', '停用'] as const) {
+    run(`HTTP token：換碼進行中（資料庫卡住）被${how}：回 400、沒有建出新帳號`, async (h) => {
+      const user = newUser();
+      await login(h, user);
+      const id = (await h.audit()).find((e) => e.action === 'login')!.account!;
+      const c = await getCode(send(h), h.approveGoogle, user);
+      if (how === '停用') await h.dbDisable(id); // 資料庫已停用，換碼進行中 reload 才生效
+      h.db.mode('hang');
+      const blocking = how === '刪除帳號' ? h.remove(id) : h.auth.reload(id);
+      const before = h.db.calls();
+      const exchanging = exchange(h, c.code, c.verifier);
+      await until(() => h.db.calls() > before, '換碼走到資料庫');
+      h.db.mode('ok');
+      await within(blocking, how);
+      await isError(await within(exchanging, '換碼'), 'bad_request');
+      const logins = (await h.audit()).filter((e) => e.action === 'login');
+      assert.ok(logins.every((e) => e.account === id), '建出了新帳號');
+      assert.equal(logins.length, how === '刪除帳號' ? 0 : 1, '不能多一筆登入');
+    });
+  }
+
+  run('HTTP callback：帶對的 state 就 302 到本機位址，換得到憑證', async (h) => {
     const user = newUser(), s = await begin(h);
     const res = await callback(h, { code: await h.googleCode(user), state: s.google });
     assert.equal(res.status, 302);

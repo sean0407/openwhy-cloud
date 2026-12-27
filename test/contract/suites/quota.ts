@@ -504,6 +504,52 @@ export function quotaContract(make: MakeQuota) {
     await rejectsWith(open(h, a), 'no_interviews_left');
   });
 
+  // A 有一題一直沒 settle：10 分鐘後占用放掉，B 才開得出來；之後 A 的「出過字」才到
+  for (const how of ['settle(texted)', 'firstText'] as const) {
+    const released = async (h: QuotaHarness, time: ReturnType<typeof clock>, credits: number) => {
+      const a = await h.account({ credits }), first = (await open(h, a)).grant;
+      const call = await ask(h, first);
+      await h.quota.end(a, first.interview);
+      time.advance(CALL_MS + 1000);
+      const late = () => how === 'firstText' ? h.quota.firstText(first) : h.quota.settle(first, call, usage(1), true);
+      return { a, first, late };
+    };
+
+    for (const when of ['B 出字之前', 'B 出字之後'] as const) {
+      run(`剩 1 場，A 占用逾時放掉又開了 B，A 的 ${how} 在${when}才到：不扣 A，餘額 0 不是 -1`, async (h, time) => {
+        const { a, first, late } = await released(h, time, 1);
+        const second = (await open(h, a)).grant;
+        if (when === 'B 出字之前') { await late(); await late(); }
+        await h.quota.firstText(second);
+        if (when === 'B 出字之後') { await late(); await late(); }
+        await h.flush();
+        assert.equal(await h.left(a), 0);
+        assert.equal(await charges(h, a), 1);
+        assert.equal(await h.spent(a), how === 'firstText' ? 0 : 1, '不扣場，費用照記');
+        assert.equal((await open(h, a, 'interview', second.interview)).charged, true, '扣的是 B');
+        assert.equal((await h.quota.end(a, first.interview)).charged, false);
+      });
+    }
+
+    run(`剩 2 場，A 占用逾時放掉又開了 B，A 的 ${how} 才到：照扣，兩場都扣到`, async (h, time) => {
+      const { a, late } = await released(h, time, 2);
+      const second = (await open(h, a)).grant;
+      await late();
+      await h.quota.firstText(second);
+      await h.flush();
+      assert.equal(await h.left(a), 0);
+      assert.equal(await charges(h, a), 2);
+    });
+
+    run(`剩 1 場，A 占用逾時放掉、沒開別場，A 的 ${how} 才到：照扣`, async (h, time) => {
+      const { a, late } = await released(h, time, 1);
+      await late();
+      await h.flush();
+      assert.equal(await h.left(a), 0);
+      await rejectsWith(open(h, a), 'no_interviews_left');
+    });
+  }
+
   run('跨午夜才寫進資料庫、帳號已刪除：費用記在 settle 那一天', async (h, time) => {
     time.set(TAIPEI_MIDNIGHT - 60_000);
     const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
