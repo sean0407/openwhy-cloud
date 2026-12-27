@@ -1,0 +1,114 @@
+// 帳號與登入：/v1/auth/*、/v1/me、管理用的 reload。約定見 CONTRACT.md。
+// 狀態都在兩種 Durable Object：Signins（還沒走完的登入，全站一個）、AccountHalf（登入中的裝置，一個帳號一個）。
+import { ApiError, STATE_PATTERN, type Account, type Auth } from '../contract.ts';
+import { AccountHalf } from './account.ts';
+import { UUID, account, bearer, empty, failure, hash, json, readObject, redirect, same, secret, signins, type AuthEnv } from './common.ts';
+import { makeGoogle } from './google.ts';
+import { Signins } from './signins.ts';
+
+export { withAccount } from './db.ts';
+export type { AuthEnv } from './common.ts';
+/** 鍵是綁定名稱。ACCOUNTS 只是登入這一半，外層類別在 src/index.ts */
+export const objects = { ACCOUNTS: AccountHalf, SIGNINS: Signins };
+
+const RELOAD = /^\/v1\/admin\/accounts\/([^/]+)\/reload$/;
+const CALLBACK = '/v1/auth/callback';
+
+/** 憑證前段是帳號編號，用來找到帳號物件；格式不對是 null */
+function parse(token: string): { id: string; hashed: string } | null {
+  const id = token.split('.')[0]!;
+  return UUID.test(id) ? { id, hashed: hash(token) } : null;
+}
+function session(request: Request) {
+  const s = parse(bearer(request));
+  if (!s) throw new ApiError('signed_out');
+  return s;
+}
+
+export function createAuth(env: AuthEnv) {
+  const google = makeGoogle(env);
+
+  async function identify(request: Request): Promise<Account | null> {
+    const s = parse(bearer(request));
+    return s && account(env, s.id, (a) => a.identify(s.hashed));
+  }
+
+  async function reload(accountId: string) {
+    const id = accountId.toLowerCase();
+    if (!UUID.test(id)) throw new ApiError('not_found');
+    await account(env, id, (a) => a.reload(id));
+  }
+
+  async function remove(id: string) { await account(env, id, (a) => a.remove(id)); }
+
+  async function start({ origin, searchParams: q }: URL): Promise<Response> {
+    const challenge = q.get('challenge') ?? '', port = q.get('port') ?? '', state = q.get('state') ?? '';
+    if (!/^[\w-]{43}$/.test(challenge) || !/^[1-9]\d{3,4}$/.test(port) || Number(port) < 1024 || Number(port) > 65535 || !STATE_PATTERN.test(state)) throw new ApiError('bad_request');
+    const id = secret(), nonce = secret(), to = google.authorize(origin + CALLBACK, id, nonce);
+    await signins(env, (s) => s.start(id, { challenge, port: Number(port), state, nonce }));
+    return redirect(to);
+  }
+
+  async function callback({ origin, searchParams: q }: URL): Promise<Response> {
+    const given = q.get('code'), id = q.get('state');
+    if (!given || !id) throw new ApiError('bad_request');
+    const from = await signins(env, (s) => s.begun(id));
+    const user = await google.user(given, origin + CALLBACK, from.nonce);
+    const code = await signins(env, (s) => s.issue(from, user));
+    const back = new URL(`http://127.0.0.1:${from.port}/`);
+    back.search = new URLSearchParams({ code, state: from.state }).toString();
+    return redirect(back);
+  }
+
+  async function token(request: Request): Promise<Response> {
+    const { code, verifier } = await readObject(request);
+    if (typeof code !== 'string') throw new ApiError('bad_request');
+    // verifier 沒帶或型別不對也要送過去，讓那個 code 作廢
+    const ticket = await signins(env, (s) => s.exchange(code, typeof verifier === 'string' ? hash(verifier) : ''));
+    return json(await account(env, ticket.id, (a) => a.enter(ticket)));
+  }
+
+  async function refresh(request: Request): Promise<Response> {
+    const { refresh: old } = await readObject(request);
+    if (typeof old !== 'string') throw new ApiError('bad_request');
+    const s = parse(old);
+    if (!s) throw new ApiError('signed_out');
+    return json(await account(env, s.id, (a) => a.refresh(s.id, s.hashed)));
+  }
+
+  async function removeMe(request: Request): Promise<Response> {
+    const me = await identify(request);
+    if (!me) throw new ApiError('signed_out');
+    if ((await readObject(request)).confirm !== me.email) throw new ApiError('bad_request');
+    await remove(me.id);
+    return empty();
+  }
+
+  async function route(request: Request): Promise<Response> {
+    const url = new URL(request.url), target = request.method === 'POST' && RELOAD.exec(url.pathname)?.[1];
+    if (target) {
+      if (!env.ADMIN_KEY || !same(bearer(request), env.ADMIN_KEY)) throw new ApiError('not_found');
+      await reload(target);
+      return empty();
+    }
+    switch (`${request.method} ${url.pathname}`) {
+      case 'GET /v1/auth/start': return start(url);
+      case `GET ${CALLBACK}`: return callback(url);
+      case 'POST /v1/auth/token': return token(request);
+      case 'POST /v1/auth/refresh': return refresh(request);
+      case 'POST /v1/auth/logout': {
+        const { id, hashed } = session(request);
+        await account(env, id, (a) => a.logout(hashed));
+        return empty();
+      }
+      case 'GET /v1/me': {
+        const { id, hashed } = session(request);
+        return json(await account(env, id, (a) => a.me(hashed)));
+      }
+      case 'DELETE /v1/me': return removeMe(request);
+      default: throw new ApiError('not_found');
+    }
+  }
+
+  return { auth: { identify, reload } satisfies Auth, handle: (request: Request) => route(request).catch(failure), remove };
+}
