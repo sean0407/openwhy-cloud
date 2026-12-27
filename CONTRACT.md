@@ -5,7 +5,7 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 ## 不變的規則
 1. AI 金鑰只在後端。App 拿不到，也不出現在回應、錯誤訊息或紀錄。
 2. 題目、回答、履歷、截圖只經過，不寫進資料庫、紀錄或錯誤回報。資料庫只有帳號、登入、場次、金額與用量數字。
-3. 每題之前不等資料庫：場次開始時一次核准；之後每題只查記憶體中的帳號狀態（每個帳號一個 Durable Object），而且和送往 AI 同時進行，查完才放行第一個字。
+3. 每題之前不等資料庫：場次開始時一次核准；之後每題只查記憶體中的帳號狀態（每個帳號一個 Durable Object），查過才送往 AI；沒過的一律不送。
 4. 登出、停用、刪除帳號後，下一個請求就失效，不等憑證過期。
 5. 一個帳號只看得到自己的資料。資料庫也用 RLS 擋，不只靠程式。
 
@@ -24,8 +24,9 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | `PUT /v1/interviews/<uuid>` | `{kind: "interview"｜"practice"｜"prep"}` | `{id, kind, state: "open", charged}`；同一個 id 重送結果相同，不多扣；kind 不同回 409 |
 | `POST /v1/interviews/<uuid>/messages` | Claude Messages API 的內容 | 成功時逐段原樣轉送 SSE |
 | `POST /v1/interviews/<uuid>/end` | | `{id, state: "ended", charged}`；重送結果相同 |
+| `POST /v1/admin/accounts/<uuid>/reload` | `Authorization: Bearer <管理通道專用密鑰>` | 204；重新從資料庫讀這個帳號的停用與登入狀態，立即生效。只給管理指令用；沒帶或不對回 404，不透露有這條路徑；不會改任何資料，可重複呼叫 |
 
-`messages` 的限制：`stream` 必須是 `true`；`model` 只收允許的清單；允許的模型是 `claude-sonnet-5-6`、`claude-haiku-5-5`；`max_tokens` 從 1 起，`interview` 與 `practice` 最多 4096，`prep` 最多 16000；內容最大 6 MB；只轉送 `model、max_tokens、system、messages、stream、thinking、output_config` 這幾個欄位，其他回 400。
+`messages` 的限制：`stream` 必須是 `true`；`model` 只收允許的清單；允許的模型是 `claude-sonnet-5-6`、`claude-haiku-5-5`；`max_tokens` 從 1 起，`interview` 與 `practice` 最多 4096，`prep` 最多 16000；內容最大 6 MB，扣掉圖片的 base64 之後最大 400 KB，超過回 413；內容區塊只收文字與 base64 圖片（不收網址來源、文件、工具），快取只收 5 分鐘那種（`cache_control` 不可帶 `ttl`），不合回 400，巢狀的內容也要查；只轉送 `model、max_tokens、system、messages、stream、thinking、output_config` 這幾個欄位，其他回 400。
 
 錯誤一律 `{"error": {"code": "…", "message": "給人看的一句話"}}`：
 
@@ -44,17 +45,24 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 
 已經開始轉送後才出錯：送 `event: error`，`data: {"type":"error","error":{"type":"ai_failed"}}`，然後結束。
 
+## 登入規則（App 與後端都要遵守）
+- App 收到本機回呼時，先比對 `state` 和自己送出的一樣，才拿 code 去換；不一樣就丟掉並回到登入畫面。`state` 是 16 到 128 個英數字、`-`、`_`，其他回 400。
+- App 同一時間只能有一個 `refresh` 在進行，其他請求等它的結果。`refresh` 的回應遺失時，下一次會被當成重用而登出，App 請使用者重新登入。
+- `refresh` 從發出起 90 天沒用就失效（回 401）；每次換新重新起算。
+- 管理指令改完資料庫（停用、登出裝置）一定要接著呼叫 `reload`；呼叫失敗就算這次管理動作沒完成，要重試。
+
 ## 扣場規則
 - `interview`：第一次送出文字（`content_block_delta` 的 `text_delta`）時扣 1 場。同一個 id 之後不再扣。沒出現過文字就不扣。場次結束後才出現的第一個字也要扣，所以 `end` 回的 `charged` 之後可能從 false 變 true。
 - `practice`：不扣場。每個帳號每天（台灣時間）最多 3 次，第 4 次開場回 402。
 - `prep`（匯入履歷、整理職缺、事後檢討）：不扣場。每個帳號每天（台灣時間）最多 10 次，第 11 次開場回 402。
 - 一場開場後 4 小時自動結束。同一帳號同時最多 2 場 `interview` 或 `practice` 開著，第 3 場回 409；`prep` 另計，最多 2 個。
 - 新帳號的場數是 0。
-- 費用上限以台灣日期計算、隔天歸零：每個帳號一天 3 美元、全站一天 20 美元（可由設定調整）。帳號的今日費用放在記憶體狀態裡，`allow` 同時檢查。
-- `allow` 沒過時立刻中止已送往 AI 的請求；這樣最多多花一題的錢，換取不必等待。
-- 用完的判斷在開場時：剩下的場數減去「開著還沒扣的 interview」小於 1 就回 402。已結束或到期但還有請求在途（那個 `call` 的 `allow` 過、還沒 `settle`）的也算占用，所以餘額不會變成負數。一題從送出到結束最長 5 分鐘，超過就中止並 `settle`；`allow` 後 10 分鐘還沒 `settle` 就當作 Worker 中斷，釋放占用；之後才到的 `settle` 仍記費用。
+- 費用上限以台灣日期計算、隔天歸零：每個帳號一天 3 美元、全站一天 20 美元（可由設定調整）。`allow` 檢查「已記的費用＋在途各題的預扣＋這一題的預扣」，超過就拒絕；預扣是輸入估算加上 `max_tokens` 全部用完的金額，`settle`（或 10 分鐘釋放）時換成實際金額。所以同時送很多題也不會超過上限。
+- 全站的今日費用與預扣放在一個全站共用的 Durable Object，`allow` 一併檢查；它連不上就回 503，不放行。它重新啟動時從資料庫（`ow.spend_total`）重算。
+- `allow` 沒過的題沒有送出，不記費用，仍要 `settle` 帶 null。
+- 用完的判斷在開場時：剩下的場數減去「開著還沒扣的 interview」小於 1 就回 402。已結束或到期但還有請求在途（那個 `call` 的 `allow` 過、還沒 `settle`）的也算占用，所以餘額不會變成負數。一題從送出到結束最長 5 分鐘（`src/contract.ts` 的 `SEND_MS`），超過就中止並 `settle`；`allow` 後 10 分鐘還沒 `settle` 就當作 Worker 中斷，釋放占用；之後才到的 `settle` 仍記費用。
 
-- 每次送給 AI 都要記費用，包括中途斷線、被 `allow` 中止、AI 沒給完整用量。缺的部分往高估：輸入以送出的位元組數除以 2，輸出取「已知用量」與「已收到的文字位元組數除以 2」較大者；圖片每張算 1600。AI 明確拒絕（4xx、5xx）不記（`settle` 帶 null）；連不上而不知道有沒有送到，照估算記。送往 AI 之前 App 就斷線：不送、不記。輸出估算包含思考與 JSON 片段。
+- 每次送給 AI 都要記費用，包括中途斷線、AI 沒給完整用量。缺的部分往高估：輸入以送出的位元組數除以 2，輸出取「已知用量」與「已收到的文字位元組數除以 2」較大者；圖片每張算 1600。AI 明確拒絕（4xx、5xx）不記（`settle` 帶 null）；連不上而不知道有沒有送到，照估算記。送往 AI 之前 App 就斷線：不送、不記。輸出估算包含思考與 JSON 片段。
 - AI 沒送 `message_stop` 就斷線，算中途出錯。
 - 單價寫在 `src/contract.ts` 的 `PRICES`（每百萬 token 的美元：輸入、輸出、快取讀、快取寫），兩個模型都要有，金額由它計算，不接受呼叫端給的金額。
 - 已知限制：刪除帳號再重新登入，每日次數與個人費用會歸零；全站上限仍然有效（`deleted_spend` 只留每日總數，不含身分；刪除後才到的費用由 `ow.add_deleted_spend(micros)` 直接加進當天）。扣場時帳號已刪除就停止，不重試。
@@ -63,12 +71,15 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 ```ts
 type Kind = 'interview' | 'practice' | 'prep';
 type Account = { id: string; email: string };
-interface Auth { identify(request: Request): Promise<Account | null> }           // 只查記憶體狀態，不查資料庫
+interface Auth {
+  identify(request: Request): Promise<Account | null>; // 只查記憶體狀態，不查資料庫
+  reload(accountId: string): Promise<void>;            // 從資料庫重讀停用與登入狀態
+}
 type Grant = { interview: string; account: string; kind: Kind; expiresAt: number };
 interface Quota {
   open(a: Account, id: string, kind: Kind): Promise<{ grant: Grant; charged: boolean }>; // 可以查資料庫
   grant(a: Account, id: string): Promise<Grant>; // 用 id 找開著的場次；不查資料庫；沒有或不是自己的丟 404，已結束或到期丟 409
-  allow(g: Grant, call: string): Promise<void>; // 每題呼叫，call 是這一題自己的隨機編號；不查資料庫；不行就丟 ApiError
+  allow(g: Grant, call: string, reserve: number): Promise<void>; // 送往 AI 之前呼叫，reserve 是這一題最多花多少（百萬分之一美元）；call 是這一題自己的隨機編號；不查資料庫；不行就丟 ApiError
   firstText(g: Grant): Promise<void>;        // 扣場；可重複呼叫，只算一次；失敗要能補做，不擋住文字
   settle(g: Grant, call: string, usage: Usage | null): Promise<void>; // 每次 allow（包括被拒的）剛好一次；null＝不記費用；同一個 call 重送不重複算
   end(a: Account, id: string): Promise<{ charged: boolean }>;
@@ -83,7 +94,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 `accounts(id, email, google_sub, disabled_at)`、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id)`（其他欄位留給付款）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；`action` 是 `login`、`logout`、`disable`、`delete`、`charge`、`admin`；不含內容；資料庫限定只能是這些值）、`deleted_spend(day, micros)`。各表另有時間欄位。`credits.interview_id` 有值時一定是同一帳號真的場次（外鍵）；`open` 要先寫好場次。
 - 交易裡一律先寫 `credits` 再改 `interviews`，和刪除帳號的順序一致。同一帳號的開場與扣場由它的 Durable Object 排隊。
 - 「只加不改」是對網站帳號而言。刪除帳號由 `ow.delete_account()` 執行：場次帳、登入、場次、費用整列刪除，`orders` 留下依法要留的欄位並清空 `account_id`，`audit` 留一筆不含身分的刪除紀錄。
-- 建帳號、用 Google 識別碼或 refresh 找人、加總全站費用，都走 `security definer` 函式，並固定 `search_path`。
+- 建帳號、用 Google 識別碼或 refresh 找人、加總全站費用，都走 `security definer` 函式，`search_path` 固定為 `pg_catalog, pg_temp`（`pg_temp` 一定在最後），並收回所有人建立暫存物件的權限。刪除帳號時，費用從實際刪掉的列加總，不能先讀再刪。
 角色：`ow_app` 只能經 RLS 存取 `app.me` 那個帳號；`ow_admin` 給管理指令，每個動作都記一筆；停用記 `disable`，其他記 `admin`；網站不能用管理員連線。
 
 ## 範圍
