@@ -1,19 +1,35 @@
-import { ApiError, MAX_TOKENS, MESSAGE_FIELDS, MODELS, type Checked, type Kind } from '../contract.ts';
+import { ApiError, MAX_TEXT_BYTES, MAX_TOKENS, MESSAGE_FIELDS, MODELS, type Checked, type Kind } from '../contract.ts';
 import type { MakeApp } from '../../test/contract/harness.ts';
 import { authOn } from './auth.ts';
 import { makeDb } from './db.ts';
-import { errorResponse, readObject } from './http.ts';
+import { bearer, errorResponse, readObject, sameSecret } from './http.ts';
 import { quotaOn } from './quota.ts';
-import { makeRelay } from './relay.ts';
+import { makeRelay, measure } from './relay.ts';
 
 const INTERVIEW = /^\/v1\/interviews\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})(\/messages|\/end)?$/i;
 
+const RELOAD = /^\/v1\/admin\/accounts\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\/reload$/i;
+
+/** 是物件，而且沒有清單以外的欄位。每一層都這樣查，巢狀的東西就藏不進來。 */
+const only = (v: unknown, ...keys: string[]): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v) && Object.keys(v).every((k) => keys.includes(k));
+
+const cacheOk = (v: unknown) => v === undefined || v === null || (only(v, 'type') && v.type === 'ephemeral');
+const isText = (b: unknown) => only(b, 'type', 'text', 'cache_control') && b.type === 'text' && typeof b.text === 'string' && cacheOk(b.cache_control);
+const isImage = (b: unknown) => only(b, 'type', 'source', 'cache_control') && b.type === 'image' && cacheOk(b.cache_control)
+  && only(b.source, 'type', 'media_type', 'data') && b.source.type === 'base64' && typeof b.source.media_type === 'string' && typeof b.source.data === 'string';
+const isMessage = (m: unknown) => only(m, 'role', 'content') && typeof m.role === 'string'
+  && (typeof m.content === 'string' || (Array.isArray(m.content) && m.content.every((b) => isText(b) || isImage(b))));
+
 function check(body: Record<string, unknown>, kind: Kind): Checked {
-  const max = body.max_tokens;
-  const ok = Object.keys(body).every((k) => (MESSAGE_FIELDS as readonly string[]).includes(k))
-    && body.stream === true && MODELS.includes(body.model as string) && Array.isArray(body.messages)
-    && Number.isInteger(max) && (max as number) >= 1 && (max as number) <= MAX_TOKENS[kind];
+  const { max_tokens: max, system } = body;
+  const ok = only(body, ...MESSAGE_FIELDS)
+    && body.stream === true && MODELS.includes(body.model as string)
+    && Number.isInteger(max) && (max as number) >= 1 && (max as number) <= MAX_TOKENS[kind]
+    && Array.isArray(body.messages) && body.messages.every(isMessage)
+    && (system === undefined || typeof system === 'string' || (Array.isArray(system) && system.every(isText)));
   if (!ok) throw new ApiError('bad_request');
+  if (measure(body as Checked).textBytes > MAX_TEXT_BYTES) throw new ApiError('too_large');
   return body as Checked;
 }
 
@@ -24,6 +40,13 @@ export const makeApp: MakeApp = async (o) => {
   async function route(request: Request): Promise<Response> {
     const { pathname } = new URL(request.url), { method } = request;
     if (pathname.startsWith('/v1/auth/')) return login.handle(request);
+
+    const target = method === 'POST' && RELOAD.exec(pathname)?.[1];
+    if (target) {
+      if (!o.adminKey || !sameSecret(bearer(request), o.adminKey)) throw new ApiError('not_found');
+      await login.auth.reload(target.toLowerCase());
+      return new Response(null, { status: 204 });
+    }
 
     const [, rawId, tail = ''] = INTERVIEW.exec(pathname) ?? [], id = rawId?.toLowerCase();
     const action = `${method} ${id ? `interview${tail}` : pathname}`;
@@ -56,7 +79,7 @@ export const makeApp: MakeApp = async (o) => {
       db.tables.credits.push({ account, delta, interview: null });
       db.tables.audit.push({ account, action: 'admin' });
     }),
-    disable: db.disable,
+    disable: db.disable, dbDisable: db.dbDisable,
     spent: async (account) => db.spent(account),
     audit: db.audit,
     dump: async () => JSON.stringify({ tables: db.tables, memory: db.memory, login: login.held, quota: held }, (_, v) => (v instanceof Map || v instanceof Set ? [...v] : v)),

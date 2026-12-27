@@ -1,5 +1,15 @@
 // 替身共用的 HTTP 小工具
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { ApiError, MAX_BODY_BYTES, type ErrorBody } from '../contract.ts';
+
+/** Authorization: Bearer 後面那一段，沒有就是空字串 */
+export const bearer = (request: Request) => /^Bearer (\S+)$/i.exec(request.headers.get('authorization') ?? '')?.[1] ?? '';
+
+/** 比對密鑰，花的時間和差在第幾個字無關；先雜湊是為了長度不同也能比 */
+export function sameSecret(a: string, b: string): boolean {
+  const digest = (s: string) => createHash('sha256').update(s).digest();
+  return timingSafeEqual(digest(a), digest(b));
+}
 
 export function errorResponse(e: unknown): Response {
   const known = e instanceof ApiError ? e : new ApiError('unavailable');

@@ -4,17 +4,18 @@ import {
   SPEND_GLOBAL_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS, type Account, type Grant, type Quota,
 } from '../contract.ts';
 import type { MakeQuota, QuotaOptions } from '../../test/contract/harness.ts';
-import { dayOf, makeDb, type DaySpend, type Db, type Interview } from './db.ts';
+import { dayOf, makeDb, type Db, type Interview } from './db.ts';
+import { addTo, makeSite, reservedIn, todayOf } from './site.ts';
 
 export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_MICROS, globalMicros = SPEND_GLOBAL_DAY_MICROS }: QuotaOptions) {
-  const site: DaySpend = { day: '', micros: 0 };
-  /** 算過的請求。存雜湊：帳號刪除後還要擋重送，但不能留下帳號 id */
+  const site = makeSite(db, now, globalMicros);
+  /** 算過的請求 */
   const settled = new Set<string>();
+  /** 用雜湊：帳號刪除後還要擋重送，但不能留下帳號 id */
+  const keyOf = (g: Grant, call: string) => createHash('sha256').update(JSON.stringify([g.account, g.interview, call])).digest('base64url');
 
   const isOpen = (i: Interview) => !i.ended && now() < i.startedAt + INTERVIEW_MS;
-  const isUnderway = (i: Interview) => [...i.underway.values()].some((at) => now() < at + CALL_MS);
-  const today = (s: DaySpend) => (s.day === dayOf(now()) ? s.micros : 0);
-  const add = (s: DaySpend, micros: number) => { s.micros = today(s) + micros; s.day = dayOf(now()); };
+  const isUnderway = (i: Interview) => [...i.underway.values()].some((r) => now() < r.at + CALL_MS);
   const grantOf = (account: string, id: string, i: Interview): Grant => ({ interview: id, account, kind: i.kind, expiresAt: i.startedAt + INTERVIEW_MS });
 
   function active(account: string) {
@@ -35,6 +36,8 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
       active(a.id);
       return db.query(() => {
         const { interviews } = active(a.id), old = interviews.get(id);
+        // 剛停用、記憶體還沒 reload 時，資料庫說了算
+        if (db.tables.accounts.get(a.id)!.disabledAt !== null) throw new ApiError('signed_out');
         if (old) {
           if (old.kind !== kind || !isOpen(old)) throw new ApiError('conflict');
           return { grant: grantOf(a.id, id, old), charged: old.charged };
@@ -62,16 +65,25 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
       return grantOf(a.id, id, opened(a.id, id));
     },
 
-    async allow(g, call) {
+    async allow(g, call, reserve) {
       const m = active(g.account), i = opened(g.account, g.interview);
       if (i.kind !== g.kind) throw new ApiError('conflict');
-      if (today(m.spend) >= perAccountMicros || today(site) >= globalMicros) throw new ApiError('spend_limit');
+      if (!(reserve >= 0)) throw new Error('reserve 要是 0 以上的數字');
+      const underway = [...m.interviews.values()].flatMap((x) => [...x.underway.values()]);
+      if (todayOf(m.spend, now()) + reservedIn(underway, now()) + reserve > perAccountMicros) throw new ApiError('spend_limit');
       m.asked = m.asked.filter((t) => t > now() - QUESTION_WINDOW_MS);
       if (m.asked.length >= QUESTIONS_PER_WINDOW) {
         throw new ApiError('too_fast', undefined, Math.ceil((m.asked[0]! + QUESTION_WINDOW_MS - now()) / 1000));
       }
-      m.asked.push(now());
-      i.underway.set(call, now());
+      // 先占住再問全站：等待時同一帳號的別題才看得到這一筆
+      const at = now();
+      m.asked.push(at);
+      i.underway.set(call, { at, micros: reserve });
+      try { await site.reserve(keyOf(g, call), reserve); } catch (e) {
+        i.underway.delete(call);
+        m.asked.splice(m.asked.indexOf(at), 1);
+        throw e;
+      }
     },
 
     async firstText(g) {
@@ -87,14 +99,14 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
     },
 
     async settle(g, call, usage) {
-      const key = createHash('sha256').update(JSON.stringify([g.account, g.interview, call])).digest('base64url');
+      const key = keyOf(g, call);
       if (settled.has(key)) return;
       const micros = usage ? costMicros(usage.model, usage) : 0, day = dayOf(now()), m = db.memory.get(g.account);
       settled.add(key);
       m?.interviews.get(g.interview)?.underway.delete(call);
+      site.settle(key, micros);
       if (!micros) return;
-      add(site, micros);
-      if (m) add(m.spend, micros);
+      if (m) addTo(m.spend, now(), micros);
       await db.write(g.account, () => {
         const row = db.tables.spend.find((s) => s.account === g.account && s.day === day);
         if (row) row.micros += micros; else db.tables.spend.push({ account: g.account, day, micros });
@@ -112,11 +124,11 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
     },
   };
 
-  return { quota, held: { site, settled } };
+  return { quota, site, held: { site: site.held, settled } };
 }
 
 export const makeQuota: MakeQuota = async (o) => {
-  const db = makeDb(o.now), { quota } = quotaOn(db, o);
+  const db = makeDb(o.now), { quota, site } = quotaOn(db, o);
   return {
     quota,
     async account({ credits = 0 } = {}): Promise<Account> {
@@ -127,6 +139,7 @@ export const makeQuota: MakeQuota = async (o) => {
     left: async (a) => db.left(a.id),
     spent: async (a) => db.spent(a.id),
     siteSpent: async () => db.siteSpent(dayOf(o.now())),
+    siteDown: site.setDown, siteRestart: site.restart,
     disable: db.disable, remove: db.remove, audit: db.audit, flush: db.flush, db: db.control,
   };
 };

@@ -3,8 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { ApiError, DAY_UTC_OFFSET_MS, type AuditEntry, type Kind } from '../contract.ts';
 import type { DbControl, Now } from '../../test/contract/harness.ts';
 
-/** underway：allow 過、還沒 settle 的請求（編號 → 放行時間） */
-export type Interview = { kind: Kind; startedAt: number; ended: boolean; charged: boolean; underway: Map<string, number> };
+/** 一題 allow 過、還沒 settle：放行時間與預扣的金額 */
+export type Reserved = { at: number; micros: number };
+/** underway：在途的題，用請求編號找 */
+export type Interview = { kind: Kind; startedAt: number; ended: boolean; charged: boolean; underway: Map<string, Reserved> };
 
 export type Memory = {
   email: string;
@@ -26,7 +28,7 @@ export const dayOf = (ms: number) => new Date(ms + DAY_UTC_OFFSET_MS).toISOStrin
 export function makeDb(now: Now) {
   const tables = {
     accounts: new Map<string, { email: string; googleSub: string; disabledAt: number | null }>(),
-    logins: [] as { account: string; refreshHash: string; family: string; revokedAt: number | null }[],
+    logins: [] as { account: string; refreshHash: string; family: string; createdAt: number; revokedAt: number | null }[],
     interviews: [] as { account: string; id: string; kind: Kind; startedAt: number; endedAt: number | null; chargedAt: number | null }[],
     credits: [] as { account: string; delta: number; interview: string | null }[],
     spend: [] as { account: string; day: string; micros: number }[],
@@ -86,16 +88,34 @@ export function makeDb(now: Now) {
   /** 在 query 裡呼叫 */
   const addDeletedSpend = (day: string, micros: number) => tables.deletedSpend.set(day, (tables.deletedSpend.get(day) ?? 0) + micros);
 
+  const revokeLogins = (id: string) => { for (const l of tables.logins) if (l.account === id) l.revokedAt ??= now(); };
+
+  // 管理指令只碰得到資料庫；記憶體要等 reload 才會跟上
+  const dbDisable = (id: string) => query(() => {
+    const row = tables.accounts.get(id);
+    if (!row || row.disabledAt !== null) return;
+    row.disabledAt = now();
+    revokeLogins(id);
+    tables.audit.push({ account: id, action: 'disable' });
+  });
+  const dbSignOut = (id: string) => query(() => {
+    if (!tables.accounts.has(id)) return;
+    revokeLogins(id);
+    tables.audit.push({ account: id, action: 'admin' });
+  });
+
+  const reload = (id: string) => query(() => {
+    const row = tables.accounts.get(id), m = memory.get(id);
+    if (!m) return;
+    if (!row) { memory.delete(id); return; }
+    m.disabled = row.disabledAt !== null;
+    const live = new Set(tables.logins.filter((l) => l.account === id && l.revokedAt === null).map((l) => l.family));
+    for (const family of m.devices.keys()) if (!live.has(family)) m.devices.delete(family);
+  });
+
   async function disable(id: string) {
-    const m = memory.get(id);
-    if (!m || m.disabled) return;
-    m.disabled = true;
-    m.devices.clear();
-    await write(id, () => {
-      tables.accounts.get(id)!.disabledAt = now();
-      for (const l of tables.logins) if (l.account === id) l.revokedAt ??= now();
-      tables.audit.push({ account: id, action: 'disable' });
-    });
+    await dbDisable(id);
+    await reload(id);
   }
 
   const remove = (id: string) => query(() => {
@@ -111,7 +131,7 @@ export function makeDb(now: Now) {
 
   const sum = (rows: number[]) => rows.reduce((a, b) => a + b, 0);
   return {
-    tables, memory, query, write, flush, control, createAccount, addDeletedSpend, disable, remove,
+    tables, memory, query, write, flush, control, createAccount, addDeletedSpend, dbDisable, dbSignOut, reload, disable, remove,
     left: (id: string) => sum(tables.credits.filter((c) => c.account === id).map((c) => c.delta)),
     spent: (id: string) => sum(tables.spend.filter((s) => s.account === id).map((s) => s.micros)),
     siteSpent: (day: string) => sum(tables.spend.filter((s) => s.day === day).map((s) => s.micros)) + (tables.deletedSpend.get(day) ?? 0),
