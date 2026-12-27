@@ -114,7 +114,32 @@ export function authContract(make: MakeAuth) {
     await isError(res, 'bad_request');
   };
 
-  run('HTTP callback：帶對的 state 就 302 到本機位址，換得到憑證', async (h) => {
+  for (const [how, block] of [
+    ['刪除帳號', (h: AuthHarness, id: string) => h.remove(id)],
+    ['停用', (h: AuthHarness, id: string) => h.disable(id)],
+    ['管理指令停用＋reload', async (h: AuthHarness, id: string) => { await h.dbDisable(id); await h.auth.reload(id); }],
+  ] as const) {
+    run(`${how}之前就開始的登入，之後走到 callback 回 400；別人的照常`, async (h, time) => {
+      const user = newUser(), other = newUser();
+      const t = await tokens(await (async () => {
+        const c = await getCode(send(h), h.approveGoogle, user);
+        return exchange(h, c.code, c.verifier);
+      })());
+      const id = (await who(h, t.access))!.id;
+      const mine = await begin(h), theirs = await begin(h);
+      time.advance(1000);
+      await block(h, id);
+      time.advance(1000);
+      await refused(await callback(h, { code: await h.googleCode(user), state: mine.google }));
+      const ok = await callback(h, { code: await h.googleCode(other), state: theirs.google });
+      assert.equal(ok.status, 302, await ok.clone().text());
+      if (how !== '刪除帳號') return;
+      const again = await signIn(send(h), h.approveGoogle, user); // 重新登入就可以，是新帳號
+      assert.notEqual((await who(h, again.access))!.id, id);
+    });
+  }
+
+  run('HTTP callback：帶對的 state 就 302 到本機位址，換得到憑證',async (h) => {
     const user = newUser(), s = await begin(h);
     const res = await callback(h, { code: await h.googleCode(user), state: s.google });
     assert.equal(res.status, 302);

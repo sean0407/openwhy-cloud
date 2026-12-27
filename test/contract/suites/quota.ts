@@ -795,6 +795,31 @@ export function quotaContract(make: MakeQuota) {
     }, { globalMicros: 1000 });
   }
 
+  run('隔天才補到的 settle 屬於原本那天，不占今天的額度', async (h, time) => {
+    time.set(TAIPEI_MIDNIGHT - 60_000);
+    const a = await opened(h), b = await opened(h);
+    const call = await ask(h, a, 900);
+    h.siteDown(true);
+    await within(h.quota.settle(a, call, usage(1000), false), '連不上時 settle 也要返回');
+    time.set(TAIPEI_MIDNIGHT + 60_000);
+    h.siteDown(false);
+    await h.flush();
+    await askWhenReady(h, b, 1000);
+    assert.equal(await h.siteSpent(), 0);
+    time.set(TAIPEI_MIDNIGHT - 60_000);
+    assert.equal(await h.siteSpent(), 1000);
+  }, { globalMicros: 1000 });
+
+  run('429 too_fast：被拒的題不算進 30 題', async (h, time) => {
+    const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
+    await askMany(h, g, 30);
+    time.advance(30_000);
+    for (let i = 0; i < 40; i++) await rejectsWith(ask(h, g), 'too_fast');
+    time.advance(31_000);
+    await askMany(h, g, 30);
+    await rejectsWith(ask(h, g), 'too_fast');
+  });
+
   run('費用上限以台灣日期計：台北 00:00 歸零，UTC 00:00 不歸零', async (h, time) => {
     time.set(Date.parse('2027-01-05T15:59:00Z'));
     const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;

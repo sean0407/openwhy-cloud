@@ -339,6 +339,8 @@ export function appContract(make: MakeApp) {
       two(images(11), images(10)),
       content(...images(20), { ...text, content: [image(4)] }),
       two(images(10), images(10), { system: [image(4)] }),
+      message({ system: [image(4)] }), // 圖片只能放在 messages 裡，一張也不行
+      message({ system: [{ ...text, content: [image(4)] }] }),
     ]) await isError(await say(h, u.access, id, b), 'bad_request');
     assert.equal(sent().length, 0);
     for (const b of [content(...images(20)), two(images(10), images(10))]) {
