@@ -1,6 +1,6 @@
 // App 開付款頁、付款頁知道是誰、付完 App 怎麼知道；付款頁的內容與安全規則。寫功能的人不能改 test/pay。
 import assert from 'node:assert/strict';
-import { ecpay } from './ecpay.ts';
+import { PATH, ecpay } from './ecpay.ts';
 import { BASE, DAY, ENV, MIN, PRICE, alertIn, browser, formTo, forms, orderIn, overlap, suite, value, words } from './kit.ts';
 
 const check = suite();
@@ -150,6 +150,17 @@ check('App 查狀態：付款前後看得到訂單與場次的變化；只有自
   assert.ok(Math.abs(after.orders[0].paid_at - o.t.at) < 1000 && Number.isInteger(after.orders[0].created_at), '時間是 epoch 毫秒');
   assert.deepEqual((await w.api('GET', '/v1/pay', other)).body.orders, []);
 }, { credits: 2 });
+check('已付款、退款處理中的一定列出來，不管多舊；其他的只列最近 20 筆', async (w) => {
+  const [a, b] = [await w.paid(), await w.paid()];
+  w.ec.trouble(PATH.act, 'down');
+  await w.refund(b);
+  for (let i = 1; i <= 25; i++) await w.root`insert into ow.orders (account_id, status, created_at) values (${w.a.id}, 'failed', ${new Date(w.now() + i * 1000)})`;
+  const { orders } = (await w.api('GET', '/v1/pay')).body, { html } = await w.visit();
+  assert.equal(orders.length, 22);
+  assert.deepEqual(orders.slice(-2).map((o: { trade_no: string }) => o.trade_no).sort(), [a.t.no, b.t.no].sort());
+  assert.ok(forms(orderIn(html, a.t.no)!).some((f) => f.action === '/pay/refund'), '看得到就退得了');
+  assert.match(words(orderIn(html, b.t.no)!), /退款處理中/);
+});
 check('App 查狀態：新的在前面，最多 20 筆', async (w) => {
   for (let i = 0; i < 23; i++) await w.root`insert into ow.orders (account_id, status, created_at) values (${w.a.id}, 'failed', ${new Date(w.now() - i * DAY - 8 * DAY)})`;
   const { orders } = (await w.api('GET', '/v1/pay')).body, at = orders.map((o: { created_at: number }) => o.created_at);
@@ -258,7 +269,7 @@ check('下單時按了兩次：最多兩張待付款，各自有自己的編號�
 });
 
 // ── 還沒開放 ──
-check('還沒設定金鑰：App 知道沒開放，要不到連結，不收通知，排程不出錯；已經有的訂單還看得到', async (w) => {
+check('還沒設定金鑰：App 知道沒開放，要不到連結，不收通知，已經有的訂單還看得到；還有沒做完的，排程就不能說做完', async (w) => {
   const o = await w.paid(), off = w.make(Object.fromEntries(Object.keys(ENV).filter((k) => k.startsWith('ECPAY_')).map((k) => [k, undefined])));
   const r = await w.api('GET', '/v1/pay', w.a, undefined, off);
   assert.deepEqual([r.status, r.body.open, r.body.interviews_left, r.body.orders[0].status], [200, false, 1, 'paid']);
@@ -267,7 +278,13 @@ check('還沒設定金鑰：App 知道沒開放，要不到連結，不收通知
   assert.match(link.body.error.message, /還沒開放/);
   const said = await off.handle(new Request(`${BASE}/pay/notify`, { method: 'POST', body: w.ec.notice(o.t) }));
   assert.ok(!(await said.text()).includes('1|OK'));
-  assert.deepEqual(await off.sweep(), { done: true, stuck: [] });
+  assert.equal((await off.sweep()).done, false, '發票還沒開');
+  await w.sweep();
+  assert.equal((await off.sweep()).done, true, '都做完了');
+  const waiting = await w.order();
+  assert.equal((await off.sweep()).done, false, '還有人在付款');
+  await w.notify(w.ec.notice(w.ec.decline(waiting.t)));
+  assert.equal((await off.sweep()).done, true);
   const { b } = await w.visit(), page = await (await off.handle(new Request(`${BASE}/pay`, { headers: { cookie: b.cookie() } }))).text();
   assert.match(words(page), /還沒開放/);
   assert.ok(orderIn(page, o.t.no));

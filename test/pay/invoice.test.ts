@@ -1,7 +1,7 @@
 // 個人發票：綠界載具或手機條碼；一張訂單最多一張；退款時作廢或折讓。寫功能的人不能改 test/pay。
 import assert from 'node:assert/strict';
 import { PATH, type Trouble } from './ecpay.ts';
-import { HOUR, MIN, PRICE, orderIn, suite, words, type Order, type World } from './kit.ts';
+import { DAY, HOUR, MIN, PRICE, orderIn, raises, suite, words, type Order, type World } from './kit.ts';
 
 const check = suite();
 const issues = (w: World) => w.ec.invoices.size;
@@ -159,3 +159,128 @@ check('發票的自訂編號就是訂單編號，重試不變', async (w) => {
   for (let i = 0; i < 4; i++) { await w.sweep(); w.later(HOUR); }
   assert.deepEqual([...new Set(w.ec.calls.filter((c) => c.path === PATH.issue).map((c) => c.ref))], [o.t.no]);
 });
+
+// ── 手機條碼開不成 ──
+const CODE = '/ZZZZZZZ';
+/** 下單時財政部維護中，所以收下了其實不存在的條碼 */
+async function wrongCode(w: World) {
+  w.ec.noBarcode(CODE);
+  w.ec.treasury('down');
+  const o = await w.paid({ carrier: 'mobile', barcode: CODE });
+  w.ec.treasury('ok');
+  return o;
+}
+check('條碼其實不存在：連續 3 次開不成就改存綠界載具，剛好一張；頁面說得清楚，下單時選的不改', async (w) => {
+  const o = await wrongCode(w);
+  for (let i = 0; i < 2; i++) { await w.sweep(); w.later(HOUR); }
+  assert.equal(issues(w), 0);
+  assert.doesNotMatch(words(orderIn((await w.visit()).html, o.t.no)!), /綠界載具/);
+  for (let i = 0; i < 2; i++) { await w.sweep(); w.later(HOUR); }
+  const x = w.ec.invoice(o.t)!;
+  assert.deepEqual([issues(w), x.data.CarrierType, x.data.CarrierNum, x.data.CustomerEmail], [1, '1', '', w.a.email]);
+  assert.deepEqual([...await row(w, o), (await w.row(o)).carrier], ['issued', x.number, 'mobile']);
+  assert.match(words(orderIn((await w.visit()).html, o.t.no)!), /手機條碼.*改存綠界載具.*Email/);
+  assert.match(words(orderIn((await w.visit(w.a, 'en')).html, o.t.no)!), /mobile barcode.*ECPay carrier/);
+});
+check('一直被拒，也問不到條碼在不在：一樣改存綠界載具', async (w) => {
+  const o = await wrongCode(w);
+  w.ec.treasury('down');
+  for (let i = 0; i < 4; i++) { await w.sweep(); w.later(HOUR); }
+  assert.equal(w.ec.invoice(o.t)?.data.CarrierType, '1');
+});
+check('條碼確定存在、被拒是別的原因（例如字軌用完）；或只是連不上：都不換，最後還是存進手機條碼', async (w) => {
+  const a = await w.paid({ carrier: 'mobile', barcode: '/AB+1-.9' }), b = await w.paid({ carrier: 'mobile', barcode: '/CD+1-.9' });
+  w.ec.trouble(`${PATH.issue}#${a.t.no}`, 'refuse', 4);
+  w.ec.trouble(`${PATH.issue}#${b.t.no}`, 'down', 4);
+  for (let i = 0; i < 9; i++) { await w.sweep(); w.later(3 * HOUR); }
+  assert.deepEqual([a, b].map((o) => w.ec.invoice(o.t)?.data.CarrierNum), ['/AB+1-.9', '/CD+1-.9']);
+  assert.doesNotMatch(words(orderIn((await w.visit()).html, a.t.no)!), /綠界載具/);
+});
+
+// ── 人工處理發票 ──
+check('營運改用綠界載具重開：排程馬上重開，剛好一張；剛送出的 5 分鐘內不能動；理由留紀錄', async (w) => {
+  const o = await w.paid({ carrier: 'mobile', barcode: '/AB+1-.9' }), go = (why = '客人說條碼停用了') => w.ops((c, at) => c`select ow.pay_invoice_ecpay(${o.t.no}, ${why}, ${at})`);
+  w.ec.trouble(PATH.issue, 'refuse', 1);
+  await w.sweep();
+  await raises(go(), 'invoice_busy');
+  w.later(6 * MIN);
+  await raises(go(''), 'bad_reason');
+  await go();
+  await w.sweep();
+  assert.deepEqual([issues(w), w.ec.invoice(o.t)!.data.CarrierType], [1, '1']);
+  w.later(6 * MIN);
+  await raises(go(), 'invoice_state');
+  const { closings } = await w.row(o);
+  assert.deepEqual(closings.map((x: { by: string; result: string; reason: string }) => [x.by, x.result, x.reason]), [['ow_test_ops', 'invoice_ecpay', '客人說條碼停用了']]);
+});
+check('營運在後台自己開好：記下號碼，排程不再開；之後退款，也由人記下已作廢，排程不再送', async (w) => {
+  const o = await w.paid(), hand = (status: string, number: string | null, why = '後台手動處理') => w.ops((c, at) => c`select ow.pay_invoice_by_hand(${o.t.no}, ${status}, ${number}, ${number ? at : null}, ${why}, ${at})`);
+  w.ec.trouble(PATH.issue, 'refuse', 99);
+  await w.sweep();
+  await raises(hand('issued', 'AB12345678'), 'invoice_busy');
+  w.later(6 * MIN);
+  await raises(hand('issued', null), 'pay_mismatch');
+  await raises(hand('void', null), 'invoice_state');
+  await raises(hand('none', null), 'pay_mismatch');
+  await raises(hand('issued', 'AB12345678', '  '), 'bad_reason');
+  assert.equal((await w.row(o)).closings.length, 0, '沒做成的不能留下紀錄');
+  await hand('issued', 'AB12345678');
+  assert.deepEqual(await row(w, o), ['issued', 'AB12345678']);
+  const n = w.ec.count(PATH.issue);
+  w.later(DAY);
+  await w.sweep();
+  assert.equal(w.ec.count(PATH.issue), n);
+  await raises(hand('void', null), 'invoice_state');
+  await w.refund(o);
+  await hand('void', null);
+  w.later(DAY);
+  await w.sweep();
+  assert.deepEqual([(await row(w, o))[0], w.ec.count(PATH.void)], ['void', 0]);
+  assert.deepEqual((await w.row(o)).closings.map((x: { result: string }) => x.result), ['invoice_issued', 'invoice_void']);
+});
+
+// ── 用不到的個資 ──
+const personal = async (w: World, o: Order) => { const r = await w.row(o); return [r.email, r.barcode]; };
+check('發票開好而且過了 7 天退款期：手機條碼與 Email 副本清掉，帳號不受影響；還沒過的不清', async (w) => {
+  const o = await w.paid({ carrier: 'mobile', barcode: '/AB+1-.9' });
+  await w.sweep();
+  w.later(7 * DAY - HOUR);
+  await w.sweep();
+  assert.deepEqual(await personal(w, o), [w.a.email, '/AB+1-.9']);
+  w.later(2 * HOUR);
+  await w.sweep();
+  assert.deepEqual(await personal(w, o), [null, null]);
+  assert.equal((await row(w, o))[0], 'issued');
+  assert.equal((await w.root`select email from ow.accounts where id = ${w.a.id}`)[0]!.email, w.a.email);
+  assert.ok((await w.visit()).html.includes(w.a.email));
+});
+check('過了 7 天但發票還沒開好：留著，開好了下一次才清', async (w) => {
+  const o = await w.paid({ carrier: 'mobile', barcode: '/AB+1-.9' });
+  w.ec.trouble(PATH.issue, 'down', 1);
+  await w.sweep();
+  w.ec.trouble(PATH.issue, 'down', 1);
+  w.later(8 * DAY);
+  await w.sweep();
+  assert.deepEqual(await personal(w, o), [w.a.email, '/AB+1-.9']);
+  for (let i = 0; i < 3; i++) { w.later(DAY); await w.sweep(); }
+  assert.equal(w.ec.invoice(o.t)!.data.CarrierNum, '/AB+1-.9');
+  assert.deepEqual(await personal(w, o), [null, null]);
+});
+check('退款、折讓還沒處理完：Email 留到處理完，折讓通知寄得到；處理完就清', async (w) => {
+  const o = await w.paid();
+  await w.sweep();
+  w.until('2027-02-28T11:00:00+08:00');
+  w.ec.settle(o.t, '已關帳');
+  w.ec.trouble(PATH.detail, 'down', 99);
+  await w.refund(o);
+  w.until('2027-03-14T00:30:00+08:00');
+  await w.sweep();
+  assert.deepEqual([(await w.row(o)).status, (await personal(w, o))[0]], ['refunding', w.a.email]);
+  w.ec.calm();
+  w.later(11 * MIN);
+  w.ec.trouble(PATH.allow, 'refuse', 1);
+  await w.sweep();
+  assert.deepEqual([(await w.row(o)).status, (await personal(w, o))[0]], ['refunded', w.a.email]);
+  for (let i = 0; i < 2; i++) { w.later(HOUR); await w.sweep(); }
+  assert.deepEqual([(await row(w, o))[0], (await personal(w, o))[0]], ['allowance', null]);
+}, { at: '2027-02-28T10:00:00+08:00' });

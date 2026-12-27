@@ -2,16 +2,19 @@
 // 用掉的（含還沒扣的）先算贈送的，再照付款先後算買的；輪到那一筆就算用過。
 import assert from 'node:assert/strict';
 import { PATH, type Trouble } from './ecpay.ts';
-import { DAY, HOUR, MIN, alertIn, forms, isApi, orderIn, overlap, suite, value, words, type World } from './kit.ts';
+import { DAY, HOUR, MIN, alertIn, forms, isApi, orderIn, overlap, raises, suite, value, words, type World } from './kit.ts';
 
 const check = suite();
 const ok = (p: { status: number; html: string }) => assert.equal(p.status, 200, alertIn(p.html) ?? words(p.html).slice(0, 200));
+/** 授權隔天早上 06:01（台灣）：這之後才能取消自動關帳 */
+const morning = (at: number) => new Date(Math.floor((at + 8 * HOUR) / DAY + 1) * DAY - 2 * HOUR + MIN).toISOString();
 const refused = (p: { status: number; html: string }, say: RegExp) => { assert.equal(p.status, 409); assert.match(alertIn(p.html) ?? '', say); };
 
 for (const [state, want] of [['已授權', 'N'], ['要關帳', 'EN'], ['已關帳', 'R']] as const)
   check(`綠界那邊是「${state}」：全額退回，場次收回`, async (w) => {
     const o = await w.paid();
     w.ec.settle(o.t, state);
+    if (state === '要關帳') w.until(morning(o.t.at));
     assert.equal(await w.block(o), null);
     ok(await w.refund(o));
     assert.equal(w.ec.acts(), want);
@@ -132,6 +135,36 @@ check('扣場還沒寫進資料庫（資料庫剛剛斷過）：退款前先補�
   assert.ok(w.flushed.includes(w.a.id));
   await w.books(0, [[o, 'paid']]);
 });
+check('扣場一直寫不進資料庫：flush 說沒清光，不能退、錢和場次都不動；寫得進去之後才知道是用過的', async (w) => {
+  const o = await w.paid(), g = await w.open();
+  w.bench.db.mode('error');
+  try {
+    await w.quota.firstText(g.grant);
+    // 拖到資料庫自己看不出來：超過 4 小時 10 分
+    w.later(4 * HOUR + 15 * MIN);
+    const p = await w.refund(o);
+    assert.equal(p.status, 503);
+    assert.match(alertIn(p.html)!, /錢和場次都沒有變動/);
+    await w.books(1, [[o, 'paid']]);
+    assert.equal(w.ec.calls.length, 0);
+    assert.equal(await w.bench.object(w.a.id).flush(), false);
+  } finally { w.bench.db.mode('ok'); }
+  assert.equal(await w.bench.object(w.a.id).flush(), true);
+  refused(await w.refund(o), /用過/);
+  await w.books(0, [[o, 'paid']]);
+});
+check('只有費用還沒寫進資料庫，扣場都寫好了：照樣可以退', async (w) => {
+  const o = await w.paid();
+  assert.equal(await w.bench.object(w.a.id).flush(), true);
+  const g = await w.quota.open(w.a, crypto.randomUUID(), 'practice');
+  await w.quota.allow(g.grant, 'p1', 1000);
+  w.bench.db.mode('error');
+  try {
+    await w.quota.settle(g.grant, 'p1', { model: 'claude-sonnet-5-6', input: 0, output: 0, cacheRead: 5000, cacheWrite: 0, micros: 0 }, true);
+    ok(await w.refund(o));
+  } finally { w.bench.db.mode('ok'); }
+  await w.books(0, [[o, 'refunded']]);
+});
 check('叫不到帳號物件：先不退，場次與錢都不動', async (w) => {
   const o = await w.paid();
   w.flushing('down');
@@ -250,6 +283,7 @@ check('明確被拒：場次加回來、能用，訂單還是已付款，說得�
 check('取消關帳成功、下一步被拒：場次不加回來，排程做完', async (w) => {
   const o = await w.paid();
   w.ec.settle(o.t, '要關帳');
+  w.until(morning(o.t.at));
   w.ec.trouble(`${PATH.act}:N`, 'refuse');
   ok(await w.refund(o));
   assert.deepEqual([(await w.row(o)).status, await w.left()], ['refunding', 0]);
@@ -276,7 +310,7 @@ check('舊的一次晚回來說被拒，新的一次已經在做：不理舊的'
   await w.refund(o);
   const { id, tries } = await w.row(o);
   w.later(11 * MIN);
-  await w.sys((tx) => tx`select * from ow.pay_next(${new Date(w.now())})`);
+  await w.sys((tx) => tx`select * from ow.pay_next(${new Date(w.now())}, 'refund')`);
   assert.equal((await w.sys((tx) => tx`select ow.pay_refund_failed(${id}, ${tries}) as yes`))[0]!.yes, false);
   assert.deepEqual([(await w.row(o)).status, await w.left()], ['refunding', 0]);
 });
@@ -290,12 +324,108 @@ check('20:15 到 20:30 綠界不收退款：先記下來，過了再送', async 
   await w.sweep();
   await w.books(0, [[o, 'refunded']]);
 }, { at: '2027-01-05T11:50:00Z' });
-check('通知裡沒有授權單號：不能自動退，場次還在，請對方聯絡我們', async (w) => {
+check('自動關帳後、授權隔天 06:00 前：不送 E，停在處理中；時間到由排程退完', async (w) => {
+  const o = await w.paid();
+  w.until('2027-01-05T21:00:00+08:00');
+  w.ec.settle(o.t, '要關帳');
+  ok(await w.refund(o));
+  w.until('2027-01-06T05:50:00+08:00');
+  await w.sweep();
+  assert.equal(w.ec.acts(), '');
+  assert.deepEqual([(await w.row(o)).status, await w.left()], ['refunding', 0]);
+  w.until('2027-01-06T06:05:00+08:00');
+  await w.sweep();
+  assert.equal(w.ec.acts(), 'EN');
+  await w.books(0, [[o, 'refunded']]);
+}, { at: '2027-01-05T15:00:00+08:00' });
+check('明細的授權單號前面補零（文件的範例就是）：認得是同一筆', async (w) => {
+  const o = await w.paid();
+  w.ec.zeros();
+  ok(await w.refund(o));
+  await w.books(0, [[o, 'refunded']]);
+});
+for (const sign of ['負', '正'])
+  for (const later of ['要關帳', '已關帳'])
+    check(`退刷送到了但沒收到回覆，明細裡是${sign}的金額、狀態「${later}」：看得出已經退了，不再送任何動作`, async (w) => {
+      const o = await w.paid();
+      if (sign === '正') w.ec.plus();
+      w.ec.settle(o.t, '已關帳');
+      w.ec.trouble(PATH.act, 'lost');
+      ok(await w.refund(o));
+      o.t.close.at(-1)!.status = later;
+      w.later(DAY);
+      for (let i = 0; i < 3; i++) { w.later(11 * MIN); await w.sweep(); }
+      assert.equal(w.ec.acts(), 'R');
+      await w.books(0, [[o, 'refunded']]);
+    });
+
+// ── 沒有授權單號 ──
+/** 靠查詢成立、綠界沒給授權單號 */
+async function noAuth(w: World) {
   const o = await w.order();
-  await w.notify(w.ec.notice(w.ec.pay(o.t), { gwsr: '' }));
-  refused(await w.refund(o), /聯絡我們/);
-  await w.books(1, [[o, 'paid']]);
-  assert.equal(w.ec.count(PATH.act), 0);
+  w.ec.pay(o.t);
+  w.later(11 * MIN);
+  await w.sweep();
+  assert.deepEqual([(await w.row(o)).status, (await w.row(o)).auth_no], ['paid', null]);
+  return o;
+}
+check('只靠查詢成立的訂單：退款時用訂單編號向綠界要授權單號，照樣全額退回', async (w) => {
+  const o = await noAuth(w);
+  ok(await w.refund(o));
+  assert.equal(w.ec.count(PATH.more), 1);
+  assert.equal((await w.row(o)).auth_no, String(o.t.auth));
+  await w.books(0, [[o, 'refunded']]);
+});
+check('一時要不到授權單號：收下退款、停在處理中，沒送過任何動作；之後要到就由排程退完', async (w) => {
+  const o = await noAuth(w);
+  w.ec.trouble(PATH.more, 'refuse', 2);
+  const p = await w.refund(o);
+  ok(p);
+  assert.match(words(orderIn(p.html, o.t.no)!), /退款處理中/);
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual([(await w.row(o)).status, await w.left(), w.ec.acts()], ['refunding', 0, '']);
+    w.later(11 * MIN);
+    await w.sweep();
+  }
+  await w.books(0, [[o, 'refunded']]);
+});
+check('退款處理中才到的通知：補上授權單號，不必再向綠界要', async (w) => {
+  const o = await noAuth(w);
+  w.ec.trouble(PATH.more, 'refuse');
+  await w.refund(o);
+  assert.equal(await w.notify(w.ec.notice(o.t)), '1|OK');
+  w.later(11 * MIN);
+  await w.sweep();
+  assert.equal(w.ec.count(PATH.more), 1);
+  await w.books(0, [[o, 'refunded']]);
+});
+check('一直要不到：1 小時後列進清單通知人；人補上授權單號，排程就退完；誰補的、理由留紀錄', async (w) => {
+  const o = await noAuth(w);
+  w.ec.trouble(PATH.more, 'refuse', 99);
+  await w.refund(o);
+  w.later(50 * MIN);
+  assert.deepEqual((await w.sweep()).stuck, []);
+  w.later(11 * MIN);
+  assert.deepEqual((await w.sweep()).stuck.map((s) => [s.kind, s.trade_no]), [['auth', o.t.no]]);
+  for (const bad of ['', 'abc', '1234567890123']) await raises(w.setAuth(o, bad), 'pay_mismatch');
+  await raises(w.setAuth(o, String(o.t.auth), ' '), 'bad_reason');
+  await w.setAuth(o, String(o.t.auth));
+  await raises(w.setAuth(o, '777'), 'auth_state');
+  const { closings } = await w.row(o);
+  assert.deepEqual([closings.length, closings[0].by, closings[0].result, closings[0].reason], [1, 'ow_test_ops', 'auth_no', '後台查到的']);
+  w.later(11 * MIN);
+  await w.sweep();
+  await w.books(0, [[o, 'refunded']]);
+});
+check('一直要不到，人在後台直接退了：結案就好，之後不再送', async (w) => {
+  const o = await noAuth(w);
+  w.ec.trouble(PATH.more, 'refuse', 99);
+  await w.refund(o);
+  w.later(6 * MIN);
+  await w.close(o, true);
+  w.later(11 * MIN);
+  await w.sweep();
+  assert.deepEqual([w.ec.acts(), (await w.row(o)).status, await w.left()], ['', 'refunded', 0]);
 });
 check('退款按鈕：先說清楚會怎樣再確定；沒有腳本也能用', async (w: World) => {
   const o = await w.paid(), { html } = await w.visit(), mine = orderIn(html, o.t.no)!;

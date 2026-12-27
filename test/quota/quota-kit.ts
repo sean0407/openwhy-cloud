@@ -33,7 +33,8 @@ export type Store = {
  * 這裡沒寫的方法由模組自己決定。
  */
 export type AccountObject = {
-  flush(): Promise<void>;
+  /** 回 true＝扣場都寫進資料庫了；還有扣場沒寫進去就是 false，這時不能退款 */
+  flush(): Promise<boolean>;
   /** 登入模組停用、刪除帳號之後呼叫；重開後也要記得 */
   setState(state: 'active' | 'disabled' | 'deleted'): Promise<void>;
 };
@@ -350,6 +351,8 @@ export async function openPostgres() {
       /** 兩個儲存各有幾個鍵 */
       storedKeys: (a: Account) => [datas.get(a.id)?.map.size ?? 0, siteData.map.size],
       siteCalls: () => siteCalls,
+      /** 帳號物件的遠端代理。付款退款前會直接叫它 flush() */
+      object: at,
       clockAhead: (a: Account, ms: number) => { ahead.set(a.id, ms); },
       /** 鬧鐘響：平台先清掉鬧鐘，再叫物件補做 */
       async ring(a: Account) { tick(); datas.get(a.id)!.alarm = null; await running(a.id).target.flush(); },

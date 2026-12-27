@@ -28,6 +28,35 @@ check('發票存到哪裡只收兩種；手機條碼格式不對不成立訂單'
   }
   assert.equal((await w.root`select 1 from ow.orders where account_id = ${w.a.id}`).length, 0);
 });
+check('手機條碼不存在：付款前就擋，說得清楚，填的留著，不成立訂單；改對了就能買', async (w) => {
+  await w.alive();
+  w.ec.noBarcode('/ZZZZZZZ');
+  const p = await w.buy({ carrier: 'mobile', barcode: '/ZZZZZZZ' });
+  assert.equal(p.status, 400);
+  assert.match(alertIn(p.html)!, /查不到這個手機條碼/);
+  assert.equal(formTo(p.html, '/pay/buy').fields.barcode, '/ZZZZZZZ');
+  assert.equal((await w.root`select 1 from ow.orders where account_id = ${w.a.id}`).length, 0);
+  const o = await w.order({ carrier: 'mobile', barcode: '/AB+1-.9' });
+  assert.equal((await w.row(o)).barcode, '/AB+1-.9');
+  assert.equal(w.ec.count(PATH.code), 2);
+});
+check('驗證條碼的服務連不上、財政部維護中、回得看不懂：照格式收下', async (w) => {
+  w.ec.treasury('down');
+  await w.order({ carrier: 'mobile', barcode: '/AB+1-.9' });
+  w.ec.treasury('ok');
+  for (const how of ['down', 'garbage', 'refuse'] as const) { w.ec.trouble(PATH.code, how); await w.order({ carrier: 'mobile', barcode: '/AB+1-.9' }); }
+  assert.equal(w.ec.count(PATH.code), 4);
+});
+check('格式不對、選綠界載具、綠界要求暫停時：不去問條碼；暫停時照格式收下', async (w) => {
+  await w.alive();
+  assert.equal((await w.buy({ carrier: 'mobile', barcode: '/abc' })).status, 400);
+  await w.order({ carrier: 'ecpay', barcode: '/AB+1-.9' });
+  assert.equal(w.ec.count(PATH.code), 0);
+  w.ec.trouble(PATH.code, '403');
+  await w.order({ carrier: 'mobile', barcode: '/AB+1-.9' });
+  await w.order({ carrier: 'mobile', barcode: '/AB+1-.9' });
+  assert.equal(w.ec.count(PATH.code), 1, '被 403 之後 30 分鐘內不能再問');
+});
 check('Email 超過 80 字：下單時就擋，不會付了錢才開不出發票', async (w) => {
   await w.alive();
   const p = await w.buy();
@@ -35,8 +64,8 @@ check('Email 超過 80 字：下單時就擋，不會付了錢才開不出發票
   assert.match(alertIn(p.html)!, /Email/);
 }, { email: `${'a'.repeat(69)}@example.com` });
 check('Email 剛好 80 字可以', async (w) => { await w.order(); }, { email: `${'b'.repeat(68)}@example.com` });
-check('一個帳號最多 20 筆待付款；別人不受影響；逾時之後又可以買', async (w) => {
-  for (let i = 0; i < 20; i++) await w.order();
+check('一個帳號同時最多 5 張待付款；別人不受影響；逾時之後又可以買', async (w) => {
+  for (let i = 0; i < 5; i++) await w.order();
   const p = await w.buy();
   assert.equal(p.status, 409);
   assert.match(alertIn(p.html)!, /待付款/);
@@ -157,6 +186,12 @@ check('付款加的場次真的能開場；用完就不能再開', async (w) => 
 });
 
 // ── 沒收到通知 ──
+check('待付款愈久查得愈慢：下單一小時內每 10 分鐘，之後每小時', async (w) => {
+  await w.order();
+  for (let i = 0; i < 24; i++) { w.later(11 * MIN); await w.sweep(); }
+  const n = w.ec.count(PATH.query);
+  assert.ok(n >= 7 && n <= 10, `4 個多小時問了 ${n} 次`);
+});
 check('通知沒收到：10 分鐘內不查；之後查到已付款就加場次，付款時間用綠界的；通知再到也不重複加', async (w) => {
   const o = await w.order();
   w.ec.pay(o.t);
@@ -216,6 +251,32 @@ check('回頭查失敗的，排在退款與待付款後面', async (w) => {
   await w.sweep();
   assert.deepEqual([...new Set(w.ec.calls.slice(from).filter((c) => !c.path.startsWith('/B2C')).map((c) => (c.path === PATH.query ? c.ref : 'refund')))], ['refund', fresh.t.no, old.t.no]);
 });
+// ── 授權單號（退款要用）：文件對「查詢訂單會不會回」的說法不一，兩種都要能用 ──
+check('查詢的回覆有授權單號就存起來', async (w) => {
+  const o = await w.order();
+  w.ec.extra();
+  w.ec.pay(o.t);
+  w.later(11 * MIN);
+  await w.sweep();
+  assert.equal((await w.row(o)).auth_no, String(o.t.auth));
+  await w.books(1, [[o, 'paid']]);
+});
+check('靠查詢成立的沒有授權單號：晚到的通知要補上，不多加場次；補過就不能再被改掉', async (w) => {
+  const o = await w.order();
+  w.ec.pay(o.t);
+  w.later(11 * MIN);
+  await w.sweep();
+  assert.deepEqual([(await w.row(o)).status, (await w.row(o)).auth_no], ['paid', null]);
+  // 沒有驗證過的不能拿來補
+  assert.equal(await w.notify(form({ ...signed(w.ec.news(o.t)), gwsr: '777' })), '0|Error');
+  assert.equal((await w.row(o)).auth_no, null);
+  assert.equal(await w.notify(w.ec.notice(o.t)), '1|OK');
+  assert.equal((await w.row(o)).auth_no, String(o.t.auth));
+  assert.equal(await w.notify(w.ec.notice(o.t, { gwsr: '777' })), '1|OK');
+  assert.equal((await w.row(o)).auth_no, String(o.t.auth));
+  await w.books(1, [[o, 'paid']]);
+});
+
 check('查到沒有成立：算失敗，不加場次', async (w) => {
   const o = await w.order();
   w.ec.decline(o.t);
@@ -228,12 +289,12 @@ check('查詢的回覆被改過、金額或訂單不符、狀態看不懂：不�
   w.ec.pay(o.t);
   for (const [f, forged] of [[{ TradeAmt: '1' }, true], [{ TradeAmt: '1' }, false], [{ MerchantTradeNo: 'OTHER1' }, false], [{ MerchantID: '9999999' }, false], [{ TradeStatus: '99' }, false], [{ PaymentDate: '' }, false]] as const) {
     w.ec.twist(f as unknown as Fields, forged);
-    w.later(11 * MIN);
+    w.later(HOUR + MIN);
     assert.equal((await w.sweep()).done, true, '一筆對不起來，不能讓所有人都不能買');
     await w.books(0, [[o, 'pending']]);
   }
   w.ec.twist({});
-  w.later(11 * MIN);
+  w.later(HOUR + MIN);
   await w.sweep();
   await w.books(1, [[o, 'paid']]);
 });
@@ -289,22 +350,29 @@ check('網站身分加不了場次、改不了訂單與發票，也不能執行�
   await no('改排程狀態', (tx) => tx`update ow.pay_state set swept_at = now()`);
   for (const [what, f] of [
     ['pay_paid', (tx) => tx`select ow.pay_paid(${o.t.no}, 129, 'X1', '1', ${at}, ${at})`], ['pay_unpaid', (tx) => tx`select ow.pay_unpaid(${o.t.no}, 'failed', ${at})`],
-    ['pay_next', (tx) => tx`select ow.pay_next(${at})`], ['pay_refunded', (tx) => tx`select ow.pay_refunded(${id}, ${at})`], ['pay_refund_failed', (tx) => tx`select ow.pay_refund_failed(${id}, 1)`],
+    ['pay_next', (tx) => tx`select ow.pay_next(${at}, 'pending')`], ['pay_refunded', (tx) => tx`select ow.pay_refunded(${id}, ${at})`], ['pay_refund_failed', (tx) => tx`select ow.pay_refund_failed(${id}, 1)`],
     ['pay_invoice_next', (tx) => tx`select ow.pay_invoice_next(${at})`], ['pay_invoice_done', (tx) => tx`select ow.pay_invoice_done(${id}, 1, 'none', null, null)`],
     ['pay_swept', (tx) => tx`select ow.pay_swept(${at})`], ['pay_pause', (tx) => tx`select ow.pay_pause(${at})`], ['pay_stuck', (tx) => tx`select ow.pay_stuck(${at})`],
     ['pay_close_refund', (tx) => tx`select ow.pay_close_refund(${o.t.no}, true, 'x', ${at})`], ['pay_held', (tx) => tx`select ow.pay_held(${w.a.id}, ${at})`], ['pay_forget', (tx) => tx`select ow.pay_forget(${id})`],
+    ['pay_paused', (tx) => tx`select ow.pay_paused(${at})`], ['pay_invoice_to_ecpay', (tx) => tx`select ow.pay_invoice_to_ecpay(${id}, 0, ${at})`], ['pay_note', (tx) => tx`select ow.pay_note(${id}, 'x', 'x', ${at})`],
+    ['pay_set_auth', (tx) => tx`select ow.pay_set_auth(${o.t.no}, '1', 'x', ${at})`], ['pay_invoice_ecpay', (tx) => tx`select ow.pay_invoice_ecpay(${o.t.no}, 'x', ${at})`],
+    ['pay_invoice_by_hand', (tx) => tx`select ow.pay_invoice_by_hand(${o.t.no}, 'issued', 'AB12345678', ${at}, 'x', ${at})`],
   ] as [string, Parameters<typeof w.as>[1]][]) await no(what, f);
   await denied(w.root.begin(async (tx) => { await tx`set local session authorization ow_app`; await tx`set local role ow_pay`; }), '換成收款身分');
 });
 check('收款身分只能執行函式：沒有任何一張表的權限，下不了單、退不了款、發不了連結', async (w) => {
   const o = await w.paid(), { id } = await w.row(o), at = new Date(w.now());
+  await w.order();
   for (const { relname } of await w.root`select relname from pg_class where relnamespace = 'ow'::regnamespace and relkind = 'r'`)
     for (const right of ['select', 'insert', 'update', 'delete']) assert.equal((await w.root`select has_table_privilege('ow_pay', ${`ow.${relname}`}, ${right}) or has_any_column_privilege('ow_pay', ${`ow.${relname}`}, ${right === 'delete' ? 'select' : right}) as yes`)[0]!.yes, false, `${relname} ${right}`);
   for (const [what, f] of [
     ['pay_start', (tx) => tx`select ow.pay_start('ecpay', null, ${at})`], ['pay_refund', (tx) => tx`select ow.pay_refund(${id}, ${at})`], ['pay_link', (tx) => tx`select ow.pay_link('x', ${at})`],
     ['pay_who', (tx) => tx`select ow.pay_who('x', ${at})`], ['delete_account', (tx) => tx`select ow.delete_account()`], ['pay_close_refund', (tx) => tx`select ow.pay_close_refund(${o.t.no}, true, 'x', ${at})`],
+    ['pay_set_auth', (tx) => tx`select ow.pay_set_auth(${o.t.no}, '1', 'x', ${at})`], ['pay_invoice_by_hand', (tx) => tx`select ow.pay_invoice_by_hand(${o.t.no}, 'issued', 'AB12345678', ${at}, 'x', ${at})`],
+    ['pay_invoice_ecpay', (tx) => tx`select ow.pay_invoice_ecpay(${o.t.no}, 'x', ${at})`],
   ] as [string, Parameters<typeof w.sys>[0]][]) await denied(w.sys(f), what);
-  const next = await w.sys((tx) => tx`select * from ow.pay_next(${new Date(w.now() + DAY)})`);
+  const next = await w.sys((tx) => tx`select * from ow.pay_next(${new Date(w.now() + DAY)}, 'pending')`);
+  assert.equal(next.length, 1);
   for (const r of next) for (const k of ['account_id', 'email', 'barcode']) assert.ok(!(k in r));
 });
 check('只看得到自己的訂單與發票；退不了別人的', async (w) => {

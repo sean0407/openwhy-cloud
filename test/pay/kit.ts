@@ -12,9 +12,9 @@ import { BILL, CARD, RAW, SHOP, ecpay, taipei, type Ecpay, type Fields, type Tra
 
 export type Env = Record<string, string | undefined>;
 export type Config = { mode: 'test' | 'live'; base: string; seller: { name: string; tax_id: string } | null };
-export type Swept = { done: boolean; stuck: { kind: 'refund' | 'invoice'; trade_no: string; since: Date }[] };
+export type Swept = { done: boolean; stuck: { kind: 'refund' | 'auth' | 'invoice'; trade_no: string; since: Date }[] };
 export type Pay = { handle(request: Request): Promise<Response>; sweep(): Promise<Swept> };
-type Deps = { identify(r: Request): Promise<Account | null>; quota(id: string): { flush(): Promise<void> }; deps: { now: () => number; fetch: typeof fetch } };
+type Deps = { identify(r: Request): Promise<Account | null>; quota(id: string): { flush(): Promise<boolean> }; deps: { now: () => number; fetch: typeof fetch } };
 export type PayModule = { payConfig(env: Env): Config | null; createPay(env: object): Pay };
 // 路徑放變數：檔案還沒有時是各條檢查失敗，不是整個檔案載入失敗
 const MODULE: string = new URL('../../src/pay/index.ts', import.meta.url).href;
@@ -168,7 +168,7 @@ export async function world(pg: Pg, { credits = 0, at, live = false, env = {}, e
   const a = await person(credits), signedOut = new Set<string>();
   const deps: Deps = {
     identify: async (r) => { const id = /^Bearer (\S+)$/.exec(r.headers.get('authorization') ?? '')?.[1] ?? ''; const [x] = /^[\da-f-]{36}$/.test(id) && !signedOut.has(id) ? await root`select id, email from ow.accounts where id = ${id} and disabled_at is null` : []; return x ? (x as unknown as Account) : null; },
-    quota: (id) => ({ flush: async () => { flushed.push(id); if (flushing === 'down') throw new Error('Network connection lost.'); await bench.flush(); } }),
+    quota: (id) => ({ flush: async () => { flushed.push(id); if (flushing === 'down') throw new Error('Network connection lost.'); return bench.object(id).flush(); } }),
     deps: { now, fetch: ec.fetch },
   };
   const settings: Env = { ...(live ? LIVE : ENV), DATABASE_URL: pg.url('ow_app'), PAY_DATABASE_URL: pg.url('ow_pay'), ...env };
@@ -249,14 +249,19 @@ export async function world(pg: Pg, { credits = 0, at, live = false, env = {}, e
     /** 在付款頁按退款再按確定。頁面上沒有退款按鈕的話，直接把表單送過去，看後端擋不擋 */
     async refund(o: Order, who: Account = a): Promise<Page> {
       const { b, html } = await w.visit(who), mine = forms(orderIn(html, o.t.no) ?? '').find((f) => f.action === '/pay/refund');
+      if (mine) return b.submit(mine);
       const { form, lang } = formTo(html, '/pay/buy').fields;
-      return b.submit(mine ?? { action: '/pay/refund', method: 'post', names: [], html: '', fields: { form: form!, lang: lang!, order: (await w.row(o)).id } });
+      return b.submit({ action: '/pay/refund', method: 'post', names: [], html: '', fields: { form: form!, lang: lang!, order: (await w.row(o)).id } });
+    },
+    /** 以營運人員的帳號執行 */
+    async ops(f: (c: postgres.Sql, at: Date) => PromiseLike<unknown>) {
+      const c = postgres(pg.url(OPS), { max: 1, onnotice: () => {} });
+      try { await f(c, new Date(now())); } finally { await c.end({ timeout: 1 }); }
     },
     /** 營運人員結案 */
-    async close(o: Order, done: boolean | null, reason: string | null = '後台查過了') {
-      const c = postgres(pg.url(OPS), { max: 1, onnotice: () => {} });
-      try { await c`select ow.pay_close_refund(${o.t.no}, ${done}, ${reason}, ${new Date(now())})`; } finally { await c.end({ timeout: 1 }); }
-    },
+    close: (o: Order, done: boolean | null, reason: string | null = '後台查過了') => w.ops((c, at) => c`select ow.pay_close_refund(${o.t.no}, ${done}, ${reason}, ${at})`),
+    /** 營運人員補授權單號 */
+    setAuth: (o: Order, no: string, reason = '後台查到的') => w.ops((c, at) => c`select ow.pay_set_auth(${o.t.no}, ${no}, ${reason}, ${at})`),
     left: (who: Account = a) => bench.left(who),
     /** 用掉一場：開場、第一個字、結束 */
     async use(who: Account = a) { const g = await w.open(who); await bench.quota.firstText(g.grant); await bench.quota.end(who, g.id); await bench.flush(); },

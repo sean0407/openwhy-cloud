@@ -28,7 +28,13 @@ async function look(w: World, chrome: any) {
   w.ec.trouble('/CreditDetail/DoAction', 'down');
   await w.refund(stuck);
   await w.paid();
-  for (let i = 0; i < 8; i++) await w.order();
+  // 條碼不存在、下單時又驗證不了：開不成，改存綠界載具
+  w.ec.noBarcode('/ZZZZZZZ');
+  w.ec.treasury('down');
+  await w.paid({ carrier: 'mobile', barcode: '/ZZZZZZZ' });
+  w.ec.treasury('ok');
+  for (let i = 0; i < 5; i++) { await w.sweep(); w.later(HOUR); }
+  for (let i = 0; i < 3; i++) await w.order();
   void old;
   for (const lang of ['zh', 'en']) {
     const { b, html } = await w.visit(w.a, lang), f = formTo(html, '/pay/buy');
@@ -37,6 +43,8 @@ async function look(w: World, chrome: any) {
       error: (await b.submit(f, { carrier: 'mobile', barcode: 'ABC' })).html,
       expired: (await reader(w.pay).page(lang)).html,
       go: (await b.submit(f)).html,
+      nocode: (await b.submit(f, { carrier: 'mobile', barcode: '/ZZZZZZZ' })).html,
+      paused: (await w.visit(w.a, lang, w.make({ PAY_SALES: 'off' }))).html,
     };
     for (const width of [320, 375, 1366]) for (const [name, page] of Object.entries(all)) {
       const where = `${name} ${lang} ${width}`, context = await chrome.newContext({ viewport: { width, height: 740 }, javaScriptEnabled: false });
@@ -53,7 +61,7 @@ async function look(w: World, chrome: any) {
         assert.equal(await code.isVisible(), true, `${where}：選了手機條碼，欄位沒有出現`);
         await tab.locator('details > summary').first().click();
       }
-      if (name === 'error') assert.equal(await tab.locator('input[name=barcode]').isVisible(), true, `${where}：填錯回來欄位不見了`);
+      if (name === 'error' || name === 'nocode') assert.equal(await tab.locator('input[name=barcode]').isVisible(), true, `${where}：填錯回來欄位不見了`);
       for (const box of await tab.locator('button:visible, summary:visible, label:visible, input[type=text]:visible').all()) {
         const { height, width: across } = await box.boundingBox();
         assert.ok(height >= 40 && across >= 40, `${where}：按的地方太小（${Math.round(across)}×${Math.round(height)}）`);

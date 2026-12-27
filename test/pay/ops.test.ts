@@ -1,7 +1,7 @@
 // 排程跑完的定義、綠界要求暫停、卡住清單、人工結案、記錄。寫功能的人不能改 test/pay。
 import assert from 'node:assert/strict';
 import { PATH } from './ecpay.ts';
-import { BASE, DAY, HOUR, MIN, denied, overlap, raises, suite, value, words, orderIn, type Order, type World } from './kit.ts';
+import { BASE, DAY, HOUR, MIN, alertIn, browser, denied, formTo, forms, overlap, raises, suite, value, words, orderIn, type Order, type World } from './kit.ts';
 
 const check = suite();
 /** 退款送出去就斷線：停在處理中 */
@@ -43,10 +43,11 @@ check('一次排程送給綠界的要求不超過 50 個（Workers 免費方案�
   const bill = await w.paid();
   for (let i = 0; i < 60; i++) await w.root`insert into ow.orders (account_id, email, created_at) values (${w.a.id}, ${w.a.email}, ${new Date(w.now() - HOUR)})`;
   let from = w.ec.calls.length, all = 0;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 7; i++) {
     assert.equal((await w.sweep()).done, true);
     const n = w.ec.calls.length - from;
     assert.ok(n <= 50, `一次送了 ${n} 個`);
+    assert.ok(w.ec.calls.slice(from).filter((c) => c.path === PATH.query).length <= 10, '待付款一次最多查 10 筆');
     if (i === 0) assert.equal((await w.row(bill)).invoice, 'issued', '查訂單不能把開發票的份用光');
     from = w.ec.calls.length;
     all += n;
@@ -68,20 +69,88 @@ check('做滿 45 秒就停手，也算跑完', async (w) => {
   void a; void b;
 });
 
+check('待付款再多：退款、發票、回頭查失敗的，每次排程都輪得到，退款與發票先做', async (w) => {
+  const late = await w.order();
+  await w.notify(w.ec.notice(w.ec.decline(late.t)));
+  w.ec.pay(late.t);
+  w.later(13 * HOUR);
+  const back = await stuck(w), bill = await w.paid();
+  for (let i = 0; i < 80; i++) await w.root`insert into ow.orders (account_id, email, created_at) values (${w.a.id}, ${w.a.email}, ${new Date(w.now() - HOUR)})`;
+  w.later(11 * MIN);
+  const from = w.ec.calls.length;
+  await w.sweep();
+  assert.deepEqual([(await w.row(back)).status, (await w.row(bill)).invoice, (await w.row(late)).status], ['refunded', 'issued', 'paid']);
+  const order = w.ec.calls.slice(from).map((c) => (c.path === PATH.query ? 'query' : 'first'));
+  assert.ok(order.lastIndexOf('first') < order.indexOf('query'), order.join());
+});
+check('查待付款一直被綠界擋（403）：退款與發票照樣每次先輪到', async (w) => {
+  for (let i = 0; i < 3; i++) await w.order();
+  w.ec.trouble(PATH.query, '403', 99);
+  w.later(11 * MIN);
+  await w.sweep();
+  for (let i = 0; i < 2; i++) {
+    // 這時正在暫停：退款先記下來，等排程送
+    const back = await w.paid(), bill = await w.paid();
+    await w.refund(back);
+    assert.equal((await w.row(back)).status, 'refunding');
+    w.later(31 * MIN);
+    await w.sweep();
+    assert.deepEqual([(await w.row(back)).status, (await w.row(bill)).invoice], ['refunded', 'issued']);
+  }
+});
+
+// ── 只停止下單 ──
+check('暫停購買：不能下單、說得清楚；看紀錄、退款、通知、發票、排程照常', async (w) => {
+  const a = await w.paid(), b = await w.order(), off = w.make({ PAY_SALES: 'off' });
+  assert.deepEqual([(await w.api('GET', '/v1/pay')).body.open, (await w.api('GET', '/v1/pay', w.a, undefined, off)).body.open], [true, false]);
+  // 停賣前就打開的分頁按付款
+  const old = await w.visit(), late = browser(off);
+  late.setCookie(old.b.cookie());
+  const p = await late.submit(formTo(old.html, '/pay/buy'));
+  assert.equal(p.status, 503);
+  assert.match(alertIn(p.html)!, /暫停購買.*沒有扣款/);
+  const { b: tab, html } = await w.visit(w.a, 'zh', off);
+  assert.equal(forms(html).filter((f) => f.action === '/pay/buy').length, 0);
+  assert.match(words(html), /暫停購買/);
+  assert.equal((await tab.submit(formTo(orderIn(html, a.t.no)!, '/pay/refund'))).status, 200);
+  const r = await off.handle(new Request(`${BASE}/pay/notify`, { method: 'POST', body: w.ec.notice(w.ec.pay(b.t)) }));
+  assert.equal(await r.text(), '1|OK');
+  assert.equal((await off.sweep()).done, true);
+  assert.equal((await w.row(b)).invoice, 'issued');
+  await w.books(1, [[a, 'refunded'], [b, 'paid']]);
+  assert.equal((await w.root`select 1 from ow.orders where account_id = ${w.a.id}`).length, 2);
+});
+check('暫停購買的設定寫錯：先當作暫停，其他照做，但排程不能說做完；記下變數名稱', async (w) => {
+  const o = await w.paid();
+  for (const v of ['OFF', 'off ', 'false', '1']) {
+    let bad: ReturnType<typeof w.make> | undefined;
+    const lines = await w.said(async () => { bad = w.make({ PAY_SALES: v }); });
+    assert.ok(lines.some((l) => l.includes('[pay]') && l.includes('PAY_SALES')), v);
+    assert.equal((await w.api('GET', '/v1/pay', w.a, undefined, bad)).body.open, false, v);
+    assert.equal((await bad!.sweep()).done, false, v);
+  }
+  assert.equal((await w.row(o)).invoice, 'issued');
+  for (const v of [undefined, '', 'on']) assert.equal((await w.make({ PAY_SALES: v }).sweep()).done, true);
+});
+
 // ── 暫停 ──
 check('綠界回 403：馬上停手，發票也不送；30 分鐘內怎麼跑都不問，時間到就全部補上', async (w) => {
-  const a = await w.paid(), b = await w.order(), c = await w.order();
+  const a = await w.paid();
+  await w.sweep();
+  const b = await w.order(), c = await w.order(), before = w.ec.calls.length;
   w.ec.pay(b.t);
   w.ec.pay(c.t);
   w.later(11 * MIN);
   w.ec.trouble(PATH.query, '403');
   assert.equal((await w.sweep()).done, true);
-  assert.equal(w.ec.calls.length, 1);
+  assert.equal(w.ec.calls.length, before + 1);
+  assert.equal(await w.notify(w.ec.notice(b.t)), '1|OK');
   for (let i = 0; i < 2; i++) { w.later(13 * MIN); assert.equal((await w.sweep()).done, true); }
-  assert.equal(w.ec.calls.length, 1);
+  assert.equal(w.ec.calls.length, before + 1);
   w.later(5 * MIN);
   await w.sweep();
   await w.books(3, [[a, 'paid'], [b, 'paid'], [c, 'paid']]);
+  await w.sweep(); // 先開發票才查訂單，所以剛查到的下一次才開
   assert.equal(w.ec.invoices.size, 3);
 });
 check('開發票遇到 403：一樣全部停；時間到再開，剛好一張', async (w) => {
@@ -211,11 +280,11 @@ check('兩個人同時結案、答案不同：只有先到的算', async (w) => 
   assert.ok(!y.ok && (y.error as Error).message === 'refund_state');
   await w.books(1, [[o, 'paid']]);
 });
-check('營運身分只有卡住清單與結案兩個函式；網站與收款身分不能結案', async (w) => {
+check('營運身分只有卡住清單與人工處理的函式；網站與收款身分不能結案', async (w) => {
   const o = await stuck(w);
   w.later(6 * MIN);
   const fns = await w.root`select p.proname from pg_proc p where p.pronamespace = 'ow'::regnamespace and has_function_privilege('ow_ops', p.oid, 'execute') order by 1`;
-  assert.deepEqual(fns.map((f) => f.proname), ['pay_close_refund', 'pay_stuck']);
+  assert.deepEqual(fns.map((f) => f.proname), ['pay_close_refund', 'pay_invoice_by_hand', 'pay_invoice_ecpay', 'pay_set_auth', 'pay_stuck']);
   for (const { relname } of await w.root`select relname from pg_class where relnamespace = 'ow'::regnamespace and relkind = 'r'`)
     assert.equal((await w.root`select has_any_column_privilege('ow_ops', ${`ow.${relname}`}, 'select,insert,update') as yes`)[0]!.yes, false, relname);
   await denied(w.sys((tx) => tx`select ow.pay_close_refund(${o.t.no}, true, 'x', ${new Date(w.now())})`), '收款身分');
@@ -232,7 +301,7 @@ check('查詢、退款、開發票、作廢失敗：記錄都寫得出是哪一�
   const lines = await w.said(async () => {
     await w.refund(c);
     await w.refund(d);
-    w.ec.trouble(PATH.void, 'refuse');
+    w.ec.trouble(PATH.void, 'refuse', 2); // 兩張都要作廢，誰先不一定
     w.later(11 * MIN);
     await w.sweep();
   });
