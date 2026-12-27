@@ -1,27 +1,25 @@
 // 綠界的替身：照官方文件的欄位、檢查碼與加密另外寫一份，和被測的程式沒有共用，兩邊才對得出錯。完全不連網路。
 // 商店編號、金鑰、卡號都是編的，不是綠界公開的測試商店。
 // 文件（https://developers.ecpay.com.tw 底下）：檢查碼 /2902/、產生訂單 /2862/、付款結果通知 /2878/、額外回傳參數 /5675/、查詢訂單 /2890/、
-//   請退款 /2885/ 與流程 /2883/、信用卡明細 /2894/、用訂單編號查明細 /9088/（加密 /9103/）、手機條碼驗證 /7886/、開立發票 /7896/、作廢 /7906/、
+//   請退款 /2885/ 與流程 /2883/、用訂單編號查信用卡明細 /9088/（加密 /9103/）、手機條碼驗證 /7886/、開立發票 /7896/、作廢 /7906/、
 //   折讓 /7901/、查發票 /7923/、加密 /7958/
-// 文件互相矛盾，兩種都做得出來：查詢訂單的回覆有沒有授權單號（/2890/ 沒列、/5675/ 說有；預設是比較難的沒有），見 extra()；
-//   明細的授權時間是 24 小時制還是「上午／下午」（/2894/ 的說明和範例不同；預設 24 小時制），見 twelve()。
-// 文件沒寫、這裡用猜的（到測試環境要核對）：退刷在 close_data 是一筆負的還是正的金額，見 plus()；沒成立的訂單查詢回 10200047；
-//   查不到發票與編號重複的代碼；查詢與退款的回覆是沒有編碼的 a=b&c=d；不存在的手機條碼開立時會被拒；
-//   個人發票不帶統編時 CustomerIdentifier 送空字串、CustomerName 可以是空的；放棄（N）當天就能送。
+// 文件和實際不同的，照綠界測試環境的實測（2026-12-28）：查詢訂單會回授權單號（沒回的情況用 bare()）；明細成功時 RtnMsg 是空字串、沒有 RtnCode，
+//   查不到是 10000185，已取消拼成 Cancelled，沒有關帳紀錄是 {}；不存在的手機條碼照樣開得成發票；再折讓一次回 2000035。
+// 還沒實測、照文件的：已關帳之後的退刷；下午的授權時間（/2894/ 的範例是「上午／下午」，見 twelve()）；刷卡失敗的查詢；放棄關帳（E）要等隔天早上。
 import { createCipheriv, createDecipheriv, createHash } from 'node:crypto';
 
-export const SHOP = { merchant: '9910001', key: 'FakeShopKey00001', iv: 'FakeShopIv000002', check: '55667788' };
+export const SHOP = { merchant: '9910001', key: 'FakeShopKey00001', iv: 'FakeShopIv000002' };
 export const BILL = { merchant: '9910002', key: 'FakeSlipKey00003', iv: 'FakeSlipIv000004' };
 /** 編的卡號片段。收到通知時會有，但不能存、不能記 */
 export const CARD = { card6no: '483916', card4no: '9052', auth_code: 'M4T8W1' };
 /** 綠界原文裡的字，不能進記錄 */
-export const RAW = ['餘額不足', '系統忙碌', '無法作廢', '載具有誤', '<html'];
+export const RAW = ['更新失敗', '系統忙碌', '無法作廢', '手機條碼為', '無效的手機條碼', '可折讓的金額', 'Cant not find', '<html'];
 const HOSTS = {
   test: { pay: 'https://payment-stage.ecpay.com.tw', bill: 'https://einvoice-stage.ecpay.com.tw', more: 'https://ecpayment-stage.ecpay.com.tw' },
   live: { pay: 'https://payment.ecpay.com.tw', bill: 'https://einvoice.ecpay.com.tw', more: 'https://ecpayment.ecpay.com.tw' },
 };
 export const PATH = {
-  query: '/Cashier/QueryTradeInfo/V5', detail: '/CreditDetail/QueryTrade/V2', act: '/CreditDetail/DoAction', more: '/1.0.0/CreditDetail/QueryTrade',
+  query: '/Cashier/QueryTradeInfo/V5', detail: '/1.0.0/CreditDetail/QueryTrade', act: '/CreditDetail/DoAction',
   issue: '/B2CInvoice/Issue', find: '/B2CInvoice/GetIssue', void: '/B2CInvoice/Invalid', allow: '/B2CInvoice/Allowance', code: '/B2CInvoice/CheckBarcode',
 };
 
@@ -80,7 +78,7 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
       MerchantID: mine, MerchantTradeNo: /^[A-Za-z0-9]{1,20}$/, MerchantTradeDate: /^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d$/, PaymentType: /^aio$/, TotalAmount: /^[1-9]\d*$/,
       TradeDesc: /^[^<>&%'"]{1,200}$/, ItemName: /^[^<>&%'"]{1,400}$/, ReturnURL: /^https:\/\/[^/]+\/pay\/notify$/, ClientBackURL: /^https:\/\/[^/]+\/pay(\?lang=(zh|en))?$/,
       ChoosePayment: /^Credit$/, EncryptType: /^1$/,
-      // 退款前要查信用卡明細，那需要通知裡的授權單號（gwsr），有這個才會給。銀聯卡關帳前不能取消，不收
+      // 有這個才會給授權單號（gwsr），退款前要和明細核對。銀聯卡關帳前不能取消，不收
       NeedExtraPaidInfo: /^Y$/, UnionPay: /^2$/,
       // 不寫是中文
       Language: /^(ENG)?$/,
@@ -101,7 +99,7 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
   const decline = (t: Trade) => Object.assign(t, { failed: true });
   /** 綠界每天結帳前後的樣子 */
   const settle = (t: Trade, status: '已授權' | '要關帳' | '已關帳') => {
-    t.status = status === '已關帳' ? status : '已授權';
+    t.status = status;
     t.close = status === '已授權' ? [] : [{ status, amount: String(t.amount), sno: String(t.auth), datetime: taipei(now()) }];
   };
   /** 額外回傳參數（/5675/），下單時要求才有 */
@@ -118,9 +116,11 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
   const text = (body: string, type = 'text/html') => new Response(body, { headers: { 'content-type': type } });
   const plain = (f: Fields) => text(Object.entries(f).map(([k, v]) => `${k}=${v}`).join('&'));
 
-  let twist: Fields = {}, forged = false, extra = false, positive = false, zeros = false, twelve = false;
-  /** 不存在的手機條碼；財政部維護中 */
-  const unknown = new Set<string>();
+  let twist: Fields = {}, forged = false, extra = true, twelve = false;
+  /** 改掉加密回覆的內容：每個功能一個 */
+  const edits = new Map<string, (v: Any) => Any>(), edit = (path: string, v: Any) => edits.get(path)?.(v) ?? v;
+  /** unknown：不存在的手機條碼。spoiled：開立時會被拒的。財政部維護中 */
+  const unknown = new Set<string>(), spoiled = new Set<string>();
   let treasury: 'ok' | 'down' = 'ok';
   /** 明細的授權時間改成別的 */
   const authTimes = new Map<Trade, string>();
@@ -132,33 +132,26 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
     const own = { CustomField1: '', CustomField2: '', CustomField3: '', CustomField4: '' };
     if (!t || refuse) return plain(signed({ MerchantID: SHOP.merchant, MerchantTradeNo: f.MerchantTradeNo!, StoreID: '', TradeNo: '', TradeAmt: '0', PaymentDate: '', PaymentType: '', HandlingCharge: '0', PaymentTypeChargeFee: '0', TradeDate: '', TradeStatus: '10200047', ItemName: '', ...own }));
     const answer = signed({
-      // /2890/ 列出的就這些
       MerchantID: SHOP.merchant, MerchantTradeNo: t.no, StoreID: '', TradeNo: t.ecpay, TradeAmt: String(t.amount), PaymentDate: t.paid ? taipei(t.at) : '', PaymentType: t.paid ? 'Credit_CreditCard' : '',
       HandlingCharge: '5', PaymentTypeChargeFee: '5', TradeDate: taipei(t.at), TradeStatus: t.paid ? '1' : t.failed ? '10200095' : '0', ItemName: t.fields.ItemName!, ...own,
-      ...(extra && t.paid ? more(t) : {}), ...(forged ? {} : twist),
+      // /2890/ 沒列、/5675/ 說有，實測有；還沒付的都是空字串
+      ...(!extra ? {} : t.paid ? more(t) : Object.fromEntries(Object.keys(more(t)).map((k) => [k, '']))), ...(forged ? {} : twist),
     });
     return plain(forged ? { ...answer, ...twist } : answer);
   }
-  function detail(f: Fields, refuse: boolean) {
-    checkMac('信用卡明細', f);
-    const t = [...trades.values()].find((x) => String(x.auth) === (f.CreditRefundId ?? '').replace(/^0+/, ''));
-    if (f.MerchantID !== SHOP.merchant || f.CreditCheckCode !== SHOP.check) bad('信用卡明細：商店編號或檢查碼設定不對');
-    const none = !t?.paid || f.CreditAmount !== String(t.amount);
-    if (none) bad('信用卡明細：授權單號或金額不對');
-    if (none || refuse) return text(JSON.stringify({ RtnMsg: refuse ? 'error' : 'error_nopay', RtnValue: '' }), 'application/json');
-    return text(JSON.stringify({ RtnMsg: '', RtnValue: { TradeID: `${zeros ? '00' : ''}${t.auth}`, amount: String(t.amount), clsamt: t.status === '已關帳' ? String(t.amount) : '0', authtime: authTimes.get(t) ?? (twelve ? taipei12 : taipei)(t.at), status: t.status, close_data: t.close } }), 'application/json');
-  }
-  /** 用訂單編號查明細（/9088/）：加密的 JSON，用付款那一組金鑰；狀態是英文，沒有 RtnCode */
+  /** 用訂單編號查信用卡明細（/9088/）：加密的 JSON，用付款那一組金鑰；狀態是英文，成功時沒有 RtnCode */
   function find(body: string, refuse: boolean) {
     let o: Any = {}, d: Any = {};
-    try { o = JSON.parse(body); d = unseal(o.Data, SHOP); } catch { bad('用訂單編號查明細：內容解不開'); }
-    if (o.MerchantID !== SHOP.merchant || d.MerchantID !== SHOP.merchant || d.PlatformID) bad('用訂單編號查明細：商店編號不對');
-    if (!(Math.abs(Number(o.RqHeader?.Timestamp) * 1000 - now()) <= 600_000)) bad('用訂單編號查明細：Timestamp 超過 10 分鐘');
-    const say = (v: Any) => text(JSON.stringify({ MerchantID: SHOP.merchant, RpHeader: { Timestamp: Math.floor(now() / 1000) }, TransCode: 1, TransMsg: 'Success', Data: seal(v, SHOP) }), 'application/json');
-    const t = trades.get(d.MerchantTradeNo), english = { 已取消: 'Canceled', 已授權: 'Authorized', 要關帳: 'To be captured', 已關帳: 'Captured', 操作取消: 'Operation canceled' } as Fields;
-    if (!t?.paid || refuse) return say({ RtnMsg: refuse ? 'error' : 'error_nopay' });
-    const CloseData = t.close.length ? t.close.map((c) => ({ Status: english[c.status], Amount: Number(c.amount), DateTime: c.datetime })) : {};
-    return say({ RtnMsg: '', RtnValue: { TradeID: t.auth, Amount: t.amount, ClsAmt: t.status === '已關帳' ? t.amount : 0, AuthTime: taipei(t.at), Status: english[t.status] ?? '' }, CloseData });
+    try { o = JSON.parse(body); d = unseal(o.Data, SHOP); } catch { bad('信用卡明細：內容解不開'); }
+    if (o.MerchantID !== SHOP.merchant || d.MerchantID !== SHOP.merchant || d.PlatformID) bad('信用卡明細：商店編號不對');
+    if (!(Math.abs(Number(o.RqHeader?.Timestamp) * 1000 - now()) <= 600_000)) bad('信用卡明細：Timestamp 超過 10 分鐘');
+    const say = (v: Any) => text(JSON.stringify({ MerchantID: SHOP.merchant, RpHeader: { Timestamp: Math.floor(now() / 1000) }, TransCode: 1, TransMsg: 'Success!', Data: seal(edit(PATH.detail, v), SHOP) }), 'application/json');
+    const t = trades.get(d.MerchantTradeNo), english = { 已取消: 'Cancelled', 未授權: 'Unauthorized', 已授權: 'Authorized', 要關帳: 'To be captured', 已關帳: 'Captured', 操作取消: 'Operation canceled' } as Fields;
+    if (refuse) return say({ RtnMsg: 'error' });
+    // 沒付款與不存在的一樣。文件寫 error_nopay
+    if (!t?.paid) return say({ RtnCode: 10000185, RtnMsg: 'Cant not find the trade data' });
+    const CloseData = t.close.length ? t.close.map((c) => ({ Status: english[c.status] ?? c.status, Amount: Number(c.amount), DateTime: c.datetime })) : {};
+    return say({ RtnMsg: '', RtnValue: { TradeID: t.auth, Amount: t.amount, ClsAmt: t.status === '已關帳' ? t.amount : 0, AuthTime: authTimes.get(t) ?? (twelve ? taipei12 : taipei)(t.at), Status: english[t.status] ?? t.status }, CloseData });
   }
   /** 自動關帳的取消要在授權隔天 06:00（台灣）之後（/2885/） */
   const nextMorning = (at: number) => Math.floor((at + 8 * HOUR) / DAY + 1) * DAY - 2 * HOUR;
@@ -166,19 +159,19 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
     checkMac('退款', f);
     const t = trades.get(f.MerchantTradeNo!), clock = taipei(now()).slice(11, 16);
     if (clock >= '20:15' && clock < '20:30') bad('退款：20:15 到 20:30 不能呼叫（文件 2885）');
-    const say = (ok: boolean, RtnMsg = '') => plain({ MerchantID: SHOP.merchant, MerchantTradeNo: f.MerchantTradeNo ?? '', TradeNo: f.TradeNo ?? '', RtnCode: ok ? '1' : '0', RtnMsg });
+    const say = (ok: boolean, why = 'error', RtnCode = '10000002') => plain({ MerchantID: SHOP.merchant, Merchant: SHOP.merchant, MerchantTradeNo: f.MerchantTradeNo ?? '', TradeNo: f.TradeNo ?? '', ...(ok ? { RtnCode: '1', RtnMsg: 'Succeeded.' } : { RtnCode, RtnMsg: RtnCode === '0' ? '訂單不存在' : `更新失敗.(${why})` }) });
     if (f.Action === 'E' && t && now() < nextMorning(t.at)) { bad('退款：授權隔天 06:00 之前不能送 E（文件 2885）'); return say(false); }
-    if (f.MerchantID !== SHOP.merchant || !t?.paid || f.TradeNo !== t.ecpay || f.TotalAmount !== String(t.amount)) { bad('退款：交易編號或金額不對'); return say(false); }
-    if (refuse) return say(false, '餘額不足');
-    const last = t.close.filter((c) => Number(c.amount) > 0 && !(positive && c.sno === String(t.auth + 1))).at(-1);
-    if (f.Action === 'N' && (!last || last.status === '操作取消') && t.status !== '已取消') { t.status = '已取消'; t.refunded += t.amount; return say(true); }
+    if (f.MerchantID !== SHOP.merchant || !t?.paid || f.TradeNo !== t.ecpay || f.TotalAmount !== String(t.amount)) { bad('退款：交易編號或金額不對'); return say(false, '', '0'); }
+    if (refuse) return say(false);
+    const last = t.close.filter((c) => Number(c.amount) > 0).at(-1);
+    if (f.Action === 'N' && (!last || last.status === '操作取消') && t.status !== '已取消') { t.status = '已取消'; t.close = []; t.refunded += t.amount; return say(true); }
     if (f.Action === 'E' && last?.status === '要關帳') { last.status = t.status = '操作取消'; return say(true); }
-    if (f.Action === 'R' && last?.status === '已關帳') {
-      t.refunded += t.amount; // 送兩次就真的退兩次，讓檢查看得出來
-      t.close.push({ status: '要關帳', amount: String(positive ? t.amount : -t.amount), sno: String(t.auth + 1), datetime: taipei(now()) });
+    if (f.Action === 'R' && last?.status === '已關帳' && t.refunded === 0) {
+      t.refunded += t.amount;
+      t.close.push({ status: '要關帳', amount: String(-t.amount), sno: String(t.auth + 1), datetime: taipei(now()) });
       return say(true);
     }
-    return say(false, '狀態不符');
+    return say(false, { N: 'error_nopay', E: 'error_cancleclose', R: 'error_amount_R' }[f.Action!]);
   }
 
   /** 作廢期限：單數月 13 日過後，前兩個月的不能作廢（文件 7906）。1、2 月的到 3 月 14 日 0 點（台灣） */
@@ -191,7 +184,7 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
     try { o = JSON.parse(body); d = unseal(o.Data); } catch { bad(`${path}：內容解不開`); }
     if (o.MerchantID !== BILL.merchant || d.MerchantID !== BILL.merchant || o.PlatformID) bad(`${path}：商店編號不對`);
     if (!(Math.abs(Number(o.RqHeader?.Timestamp) * 1000 - now()) <= 600_000)) bad(`${path}：Timestamp 超過 10 分鐘`);
-    const say = (v: Any) => text(JSON.stringify({ PlatformID: '', MerchantID: BILL.merchant, RpHeader: { Timestamp: Math.floor(now() / 1000) }, TransCode: 1, TransMsg: '', Data: seal(v) }), 'application/json');
+    const say = (v: Any) => text(JSON.stringify({ PlatformID: '', MerchantID: BILL.merchant, RpHeader: { Timestamp: Math.floor(now() / 1000) }, TransCode: 1, TransMsg: 'Success', Data: seal(edit(path, v)) }), 'application/json');
     if (refuse) return say({ RtnCode: 1999999, RtnMsg: '系統忙碌' }); // 傳輸成功但沒做成：TransCode 仍是 1
     const found = () => [...invoices.values()].find((x) => x.number === d.InvoiceNo && taipei(x.at).slice(0, 10) === String(d.InvoiceDate).replaceAll('-', '/'));
     const left = (x: Invoice) => x.amount - x.allowances.reduce((a, b) => a + b, 0);
@@ -205,21 +198,21 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
       if (!items.length || sum !== Number(d.SalesAmount)) bad('開立發票：明細加總和總額不同');
       for (const i of items) if (!i.ItemName || !i.ItemWord || Number(i.ItemPrice) * Number(i.ItemCount) !== Number(i.ItemAmount)) bad('開立發票：明細不對');
       const key = String(d.RelateNumber).toLowerCase();
-      if (unknown.has(d.CarrierNum)) return say({ RtnCode: 5000005, RtnMsg: '載具有誤', InvoiceNo: '', InvoiceDate: '', RandomNumber: '' });
-      if (invoices.has(key)) return say({ RtnCode: 5000001, RtnMsg: '自訂編號重複', InvoiceNo: '', InvoiceDate: '', RandomNumber: '' });
+      if (spoiled.has(d.CarrierNum)) return say({ RtnCode: 5000032, RtnMsg: '無效的手機條碼', InvoiceNo: '', InvoiceDate: '', RandomNumber: '' });
+      if (invoices.has(key)) return say({ RtnCode: 5070357, RtnMsg: 'B2C開立發票 自訂編號重覆，請重新設定', InvoiceNo: '', InvoiceDate: '', RandomNumber: '' });
       const x: Invoice = { relate: d.RelateNumber, number: `XZ${10_000_000 + ++serial}`, at: now(), amount: Number(d.SalesAmount), void: false, allowances: [], data: d };
       invoices.set(key, x);
       return say({ RtnCode: 1, RtnMsg: '開立發票成功', InvoiceNo: x.number, InvoiceDate: date(x.at), RandomNumber: '3917' });
     }
     if (path === PATH.find) {
       const x = d.RelateNumber ? invoices.get(String(d.RelateNumber).toLowerCase()) : found();
-      if (!x) return say({ RtnCode: 5000002, RtnMsg: '查無資料' });
-      return say({ RtnCode: 1, RtnMsg: '查詢成功', IIS_Mer_ID: BILL.merchant, IIS_Number: x.number, IIS_Relate_Number: x.relate, IIS_Identifier: '0000000000', IIS_Category: 'B2C', IIS_Carrier_Type: x.data.CarrierType, IIS_Carrier_Num: x.data.CarrierNum, IIS_Sales_Amount: x.amount, IIS_Create_Date: date(x.at), IIS_Issue_Status: '1', IIS_Invalid_Status: x.void ? '1' : '0', IIS_Remain_Allowance_Amt: left(x) });
+      if (!x) return say({ RtnCode: 2, RtnMsg: '查無發票資料，請重新確認' });
+      return say({ RtnCode: 1, RtnMsg: '查詢成功', IIS_Mer_ID: BILL.merchant, IIS_Number: x.number, IIS_Relate_Number: x.relate, IIS_Identifier: '0000000000', IIS_Category: 'B2C', IIS_Carrier_Type: x.data.CarrierType, IIS_Carrier_Num: x.data.CarrierNum, IIS_Sales_Amount: x.amount, IIS_Create_Date: date(x.at), IIS_Issue_Status: '1', IIS_Invalid_Status: x.void ? '1' : '0', IIS_Remain_Allowance_Amt: x.void ? 0 : left(x) });
     }
     if (path === PATH.code) {
       needs('驗證手機條碼', d, { BarCode: /^\/[0-9A-Z+.-]{7}$/ });
       if (treasury === 'down') return say({ RtnCode: 9000001, RtnMsg: '呼叫財政部API失敗', IsExist: '' });
-      return say({ RtnCode: 1, RtnMsg: '', IsExist: unknown.has(d.BarCode) ? 'N' : 'Y' });
+      return say(unknown.has(d.BarCode) ? { RtnCode: 1, RtnMsg: '執行成功', IsExist: 'N' } : { RtnCode: 1, RtnMsg: '', IsExist: 'Y' });
     }
     if (path === PATH.void) {
       const x = found();
@@ -227,7 +220,7 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
       if (!x) bad('作廢發票：號碼或日期不對');
       if (!x || x.void || x.allowances.length || !canVoid(x.at)) return say({ RtnCode: 5000003, RtnMsg: '無法作廢', InvoiceNo: '' });
       x.void = true;
-      return say({ RtnCode: 1, RtnMsg: '作廢成功', InvoiceNo: x.number });
+      return say({ RtnCode: 1, RtnMsg: '作廢發票成功', InvoiceNo: x.number });
     }
     if (path === PATH.allow) {
       const x = found(), amount = Number(d.AllowanceAmount);
@@ -235,9 +228,10 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
       if (d.AllowanceNotify === 'E' ? !d.NotifyMail : d.NotifyMail) bad('開立折讓：通知方式和 Email 不合');
       if (!x) bad('開立折讓：號碼或日期不對');
       if (!items.length || sum !== amount) bad('開立折讓：明細加總和總額不同');
+      if (x && !left(x)) return say({ RtnCode: 2000035, RtnMsg: '該發票可折讓的金額已經為 0 元，無法折讓，請確認!', IA_Allow_No: null, IA_Invoice_No: null, IA_Date: null, IA_Remain_Allowance_Amt: 0 });
       if (!x || x.void || amount > left(x)) return say({ RtnCode: 5000004, RtnMsg: '超過可折讓金額', IA_Allow_No: '', IA_Invoice_No: '', IA_Date: '' });
       x.allowances.push(amount);
-      return say({ RtnCode: 1, RtnMsg: '成功', IA_Allow_No: `20261228${String(++serial).padStart(8, '0')}`, IA_Invoice_No: x.number, IA_Date: date(now()), IA_Remain_Allowance_Amt: left(x) });
+      return say({ RtnCode: 1, RtnMsg: '折讓單資料新增成功', IA_Allow_No: `20261228${String(++serial).padStart(8, '0')}`, IA_Invoice_No: x.number, IA_Date: date(now()), IA_Remain_Allowance_Amt: left(x) });
     }
     bad(`沒有這個功能：${path}`);
     return say({ RtnCode: 0, RtnMsg: '' });
@@ -251,7 +245,7 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
     if (!r.signal || !init?.signal) bad(`${path}：沒有設逾時`);
     if (!(r.headers.get('content-type') ?? '').startsWith(json ? 'application/json' : 'application/x-www-form-urlencoded')) bad(`${path}：Content-Type 不對`);
     const f = json ? {} : (Object.fromEntries(new URLSearchParams(body)) as Fields);
-    let ref = f.MerchantTradeNo ?? f.CreditRefundId ?? '';
+    let ref = f.MerchantTradeNo ?? '';
     if (json) try { const d = unseal(JSON.parse(body).Data, by ? SHOP : BILL); ref = d.RelateNumber ?? d.MerchantTradeNo ?? d.InvoiceNo ?? d.BarCode ?? ''; } catch { /* bill() 會記 */ }
     calls.push({ path, ref, at: now(), ...(f.Action && { action: f.Action }) });
     const trouble = troubles.find((x) => x.left > 0 && [path, `${path}:${f.Action}`, `${path}#${ref}`].includes(x.path)), how = trouble?.how;
@@ -262,7 +256,7 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
     if (how === '403') return new Response('<html>403 Forbidden</html>', { status: 403 });
     if (how === 'hang') { hanging.resolve(); await held.promise; }
     const refuse = how === 'refuse';
-    const answer = invoice ? bill(path, body, refuse) : by ? (path === PATH.more ? find(body, refuse) : undefined) : path === PATH.query ? query(f, refuse) : path === PATH.detail ? detail(f, refuse) : path === PATH.act ? act(f, refuse) : undefined;
+    const answer = invoice ? bill(path, body, refuse) : by ? (path === PATH.detail ? find(body, refuse) : undefined) : path === PATH.query ? query(f, refuse) : path === PATH.act ? act(f, refuse) : undefined;
     if (!answer) { bad(`沒有這個功能：${path}`); return new Response('', { status: 404 }); }
     if (how === 'lost') throw new TypeError('terminated');
     return answer;
@@ -275,19 +269,19 @@ export function ecpay({ live = false, now }: { live?: boolean; now: () => number
     calm: () => { troubles.length = 0; },
     /** 查詢訂單的回覆改掉幾格。forge：改了但沒有重簽 */
     twist: (f: Fields, forge = false) => { twist = f; forged = forge; },
-    /** 查詢訂單的回覆也帶額外欄位（授權單號） */
-    extra: () => { extra = true; },
-    /** 退刷在明細裡是正的金額 */
-    plus: () => { positive = true; },
-    /** 明細的授權單號前面補零，和文件的範例一樣 */
-    zeros: () => { zeros = true; },
-    /** 明細的授權時間寫成「上午／下午」。文件的說明寫 24 小時制，範例卻是這種 */
+    /** 查詢訂單的回覆沒有額外欄位（授權單號） */
+    bare: () => { extra = false; },
+    /** 改掉這個功能（明細、發票、驗證條碼）之後的回覆內容；不給就恢復 */
+    edit: (path: string, how?: (v: Any) => Any) => { if (how) edits.set(path, how); else edits.delete(path); },
+    /** 明細的授權時間寫成「上午／下午」 */
     twelve: () => { twelve = true; },
     /** 明細的授權時間 */
     authTime: (t: Trade, v: number | string) => { authTimes.set(t, typeof v === 'number' ? taipei(v) : v); },
     /** 同一個商店的另一筆付款，不是我們的訂單 */
     stranger: (like: Trade) => pay(checkout(`${hosts.pay}/Cashier/AioCheckOut/V5`, signed({ ...like.fields, MerchantTradeNo: `SHOP${++serial}`, MerchantTradeDate: taipei(now()) }))),
-    /** 這個手機條碼不存在 */
+    /** 這個手機條碼開立時會被拒，驗證也說不存在 */
+    spoil: (code: string) => { unknown.add(code); spoiled.add(code); },
+    /** 這個手機條碼不存在（開立照樣成功） */
     noBarcode: (code: string) => { unknown.add(code); },
     treasury: (how: 'ok' | 'down') => { treasury = how; },
     /** 有一個要求停在 hang 的時候才完成 */

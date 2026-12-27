@@ -2,7 +2,7 @@
 // 用掉的（含還沒扣的）先算贈送的，再照付款先後算買的；輪到那一筆就算用過。
 import assert from 'node:assert/strict';
 import { PATH, type Trouble } from './ecpay.ts';
-import { DAY, HOUR, MIN, alertIn, forms, isApi, orderIn, overlap, raises, suite, value, words, type World } from './kit.ts';
+import { DAY, HOUR, MIN, PRICE, alertIn, forms, isApi, orderIn, overlap, raises, suite, value, words, type World } from './kit.ts';
 
 const check = suite();
 const ok = (p: { status: number; html: string }) => assert.equal(p.status, 200, alertIn(p.html) ?? words(p.html).slice(0, 200));
@@ -260,17 +260,6 @@ for (const how of ['down', 'lost', 'garbage', 'moved'] as Trouble[])
     for (let i = 0; i < 2; i++) { w.later(11 * MIN); await w.sweep(); }
     await w.books(0, [[o, 'refunded']]);
   });
-check('明細看不懂：不送退款，停在處理中；看得懂了再做', async (w) => {
-  const o = await w.paid();
-  o.t.status = '沒看過的狀態';
-  ok(await w.refund(o));
-  assert.equal(w.ec.acts(), '');
-  assert.equal((await w.row(o)).status, 'refunding');
-  o.t.status = '已授權';
-  w.later(11 * MIN);
-  await w.sweep();
-  await w.books(0, [[o, 'refunded']]);
-});
 check('明確被拒：場次加回來、能用，訂單還是已付款，說得清楚；之後可以再退', async (w) => {
   const o = await w.paid();
   w.ec.trouble(PATH.act, 'refuse');
@@ -338,47 +327,128 @@ check('自動關帳後、授權隔天 06:00 前：不送 E，停在處理中；�
   assert.equal(w.ec.acts(), 'EN');
   await w.books(0, [[o, 'refunded']]);
 }, { at: '2027-01-05T15:00:00+08:00' });
-check('明細的授權單號前面補零（文件的範例就是）：認得是同一筆', async (w) => {
-  const o = await w.paid();
-  w.ec.zeros();
-  ok(await w.refund(o));
-  await w.books(0, [[o, 'refunded']]);
-});
-for (const sign of ['負', '正'])
-  for (const later of ['要關帳', '已關帳'])
-    check(`退刷送到了但沒收到回覆，明細裡是${sign}的金額、狀態「${later}」：看得出已經退了，不再送任何動作`, async (w) => {
+// 已關帳的退刷還沒實測，三種都是照文件的字樣加上實測看過的「多一筆負的」
+for (const [then, whole] of [['要關帳', '已關帳'], ['要關帳', '要關帳'], ['已關帳', '已關帳']] as const)
+  check(`退刷送到了但沒收到回覆，明細多一筆負的「${then}」、交易是「${whole}」：看得出已經退了，不再送任何動作`, async (w) => {
+    const o = await w.paid();
+    w.ec.settle(o.t, '已關帳');
+    w.ec.trouble(PATH.act, 'lost');
+    ok(await w.refund(o));
+    o.t.close.at(-1)!.status = then;
+    o.t.status = whole;
+    w.later(DAY);
+    for (let i = 0; i < 3; i++) { w.later(11 * MIN); await w.sweep(); }
+    assert.equal(w.ec.acts(), 'R');
+    await w.books(0, [[o, 'refunded']]);
+  });
+for (const word of ['Cancelled', 'Canceled'])
+  check(`放棄送到了但沒收到回覆，明細寫 ${word}（實測與文件的拼法不同，兩種都認）：已經退了`, async (w) => {
+    const o = await w.paid();
+    w.ec.trouble(PATH.act, 'lost');
+    ok(await w.refund(o));
+    w.ec.edit(PATH.detail, (v) => ({ ...v, RtnValue: { ...v.RtnValue, Status: word } }));
+    w.later(11 * MIN);
+    await w.sweep();
+    assert.equal(w.ec.acts(), 'N');
+    await w.books(0, [[o, 'refunded']]);
+  });
+
+// ── 明細認不得、對不上 ──
+type Reply = Record<string, any>;
+/** 明細的樣子：交易狀態，加上每一筆關帳紀錄（金額是全額的幾倍） */
+const looks = (Status: unknown, ...rows: [string, number][]) => (v: Reply): Reply => ({ ...v, RtnValue: { ...v.RtnValue, Status }, CloseData: rows.length ? rows.map(([s, n]) => ({ Status: s, Amount: n * v.RtnValue.Amount, DateTime: '2027/03/03 21:00:00' })) : {} });
+const cancelled = looks('Cancelled'), T = 'To be captured', C = 'Captured', X = 'Operation canceled';
+const inside = (change: Reply) => (v: Reply) => ({ ...cancelled(v), RtnValue: { ...cancelled(v).RtnValue, ...change } });
+const odd: [string, (v: Reply) => Reply][] = [
+  // 有錯誤就不能看其他欄位，所以都帶著「已取消」
+  ['還沒付成（實測的 10000185）', () => ({ RtnCode: 10000185, RtnMsg: 'Cant not find the trade data' })],
+  ['10000185，又帶著已取消', (v) => ({ ...cancelled(v), RtnCode: 10000185, RtnMsg: 'Cant not find the trade data' })],
+  ['10000185，沒有說明', (v) => ({ ...cancelled(v), RtnCode: 10000185 })],
+  ...['error_nopay', 'error_Stop', 'error', null, undefined].map((m): [string, (v: Reply) => Reply] => [`錯誤訊息是 ${m}`, (v) => ({ ...cancelled(v), RtnMsg: m })]),
+  ['沒有交易內容', () => ({ RtnMsg: '', RtnValue: null, CloseData: {} })],
+  ['沒有授權單號', inside({ TradeID: 0 })], ['沒有金額', inside({ Amount: null })], ['金額是字串', inside({ Amount: String(PRICE) })],
+  ...([['是 null', null], ['沒有這一欄', undefined], ['是空字串', ''], ['是有內容的物件', { Status: T, Amount: PRICE }], ['裡面是 null', [null]], ['裡面沒有金額', [{ Status: T }]], ['裡面的金額是字串', [{ Status: T, Amount: String(PRICE) }]]] as const).map(([name, CloseData]): [string, (v: Reply) => Reply] => [`關帳紀錄${name}`, (v) => ({ ...cancelled(v), CloseData })]),
+  ['銀行未授權完成', looks('Unauthorized')], ['沒看過的狀態', looks('Refunded')], ['沒有狀態', looks(undefined)], ['大小寫不同', looks('cancelled')], ['舊明細的中文狀態', looks('已取消')],
+  ['已關帳，沒有紀錄', looks(C)], ['已取消，還有關帳紀錄', looks('Cancelled', [C, 1])], ['已授權，還有要關帳的紀錄', looks('Authorized', [T, 1])], ['交易與紀錄不一致', looks(C, [T, 1])], ['紀錄是沒看過的字', looks(C, ['Settled', 1])],
+  ['已關帳兩筆都是正的', looks(C, [C, 1], [C, 1])], ['退刷兩筆', looks(C, [C, 1], [T, -1], [T, -1])], ['只有負的', looks(C, [C, -1])], ['負的在前面', looks(C, [C, -1], [C, 1])], ['退刷那一筆被取消', looks(C, [C, 1], [X, -1])],
+  // 實測看過，是有人在後台退刷；結帳後會變怎樣還不知道，先給人看
+  ['還沒關帳就被退刷', looks(T, [T, 1], [T, -1])],
+];
+for (const [name, how] of odd)
+  check(`明細認不得（${name}）：不猜，不送任何動作，不當成已退也不當成沒退；看得懂了再退`, async (w) => {
+    const o = await w.paid();
+    w.ec.edit(PATH.detail, how);
+    const lines = await w.said(async () => ok(await w.refund(o)));
+    assert.ok(lines.some((l) => l.includes(o.t.no) && /detail_(missing|unreadable|unknown_state)/.test(l)), lines.join('\n'));
+    w.later(11 * MIN);
+    assert.deepEqual((await w.sweep()).stuck, []);
+    assert.equal(w.ec.acts(), '');
+    await w.books(0, [[o, 'refunding']]);
+    w.ec.edit(PATH.detail);
+    w.later(11 * MIN);
+    await w.sweep();
+    assert.equal(w.ec.acts(), 'N');
+    await w.books(0, [[o, 'refunded']]);
+  });
+const wrong: [string, string, (v: Reply) => Reply][] = [
+  ['授權單號', 'detail_auth_no_differs', (v) => ({ ...v, RtnValue: { ...v.RtnValue, TradeID: v.RtnValue.TradeID + 1 } })],
+  ['金額', 'detail_amount_differs', (v) => ({ ...v, RtnValue: { ...v.RtnValue, Amount: PRICE + 1 } })],
+  ['授權時間', 'detail_auth_time_differs', (v) => ({ ...v, RtnValue: { ...v.RtnValue, AuthTime: '2020/01/02 06:52:00' } })],
+  ['關帳紀錄的金額', 'detail_amount_differs', (v) => ({ ...looks(C, [C, 1], [T, -1])(v), CloseData: [{ Status: C, Amount: PRICE }, { Status: T, Amount: -100 }] })],
+];
+for (const [name, code, how] of wrong)
+  for (const state of ['已授權', '已取消'])
+    check(`明細的${name}和訂單對不上（${state}）：不送任何動作、不當成退完，馬上列進清單；人確認後結案`, async (w) => {
       const o = await w.paid();
-      if (sign === '正') w.ec.plus();
-      w.ec.settle(o.t, '已關帳');
-      w.ec.trouble(PATH.act, 'lost');
-      ok(await w.refund(o));
-      o.t.close.at(-1)!.status = later;
-      w.later(DAY);
-      for (let i = 0; i < 3; i++) { w.later(11 * MIN); await w.sweep(); }
-      assert.equal(w.ec.acts(), 'R');
-      await w.books(0, [[o, 'refunded']]);
+      o.t.status = state;
+      w.ec.edit(PATH.detail, how);
+      const lines = await w.said(async () => ok(await w.refund(o)));
+      assert.ok(lines.some((l) => l.includes(o.t.no) && l.includes(code)), lines.join('\n'));
+      assert.deepEqual((await w.sweep()).stuck.map((s) => [s.kind, s.trade_no]), [['auth', o.t.no]]);
+      w.later(11 * MIN);
+      await w.sweep();
+      assert.equal(w.ec.acts(), '');
+      await w.books(0, [[o, 'refunding']]);
+      w.later(6 * MIN);
+      await w.close(o, true);
+      assert.equal((await w.row(o)).status, 'refunded');
     });
+for (const [name, , how] of [...wrong.slice(1), ['授權時間看不懂', '', (v: Reply) => ({ ...v, RtnValue: { ...v.RtnValue, AuthTime: '' } })] as const])
+  check(`訂單沒有授權單號，明細的${name}不對：不能把明細的單號存起來；對得上之後才補、才退`, async (w) => {
+    const o = await noAuth(w);
+    w.ec.edit(PATH.detail, how);
+    ok(await w.refund(o));
+    w.later(11 * MIN);
+    await w.sweep();
+    assert.deepEqual([(await w.row(o)).auth_no, (await w.row(o)).status, w.ec.acts()], [null, 'refunding', '']);
+    w.ec.edit(PATH.detail);
+    w.later(11 * MIN);
+    await w.sweep();
+    assert.equal((await w.row(o)).auth_no, String(o.t.auth));
+    await w.books(0, [[o, 'refunded']]);
+  });
 
 // ── 沒有授權單號 ──
 /** 靠查詢成立、綠界沒給授權單號 */
 async function noAuth(w: World) {
   const o = await w.order();
+  w.ec.bare();
   w.ec.pay(o.t);
   w.later(11 * MIN);
   await w.sweep();
   assert.deepEqual([(await w.row(o)).status, (await w.row(o)).auth_no], ['paid', null]);
   return o;
 }
-check('只靠查詢成立的訂單：退款時用訂單編號向綠界要授權單號，照樣全額退回', async (w) => {
+check('沒有授權單號的訂單：退款看明細時補上，照樣全額退回', async (w) => {
   const o = await noAuth(w);
   ok(await w.refund(o));
-  assert.equal(w.ec.count(PATH.more), 1);
+  assert.equal(w.ec.count(PATH.detail), 1);
   assert.equal((await w.row(o)).auth_no, String(o.t.auth));
   await w.books(0, [[o, 'refunded']]);
 });
 check('一時要不到授權單號：收下退款、停在處理中，沒送過任何動作；之後要到就由排程退完', async (w) => {
   const o = await noAuth(w);
-  w.ec.trouble(PATH.more, 'refuse', 2);
+  w.ec.trouble(PATH.detail, 'refuse', 2);
   const p = await w.refund(o);
   ok(p);
   assert.match(words(orderIn(p.html, o.t.no)!), /退款處理中/);
@@ -389,19 +459,19 @@ check('一時要不到授權單號：收下退款、停在處理中，沒送過�
   }
   await w.books(0, [[o, 'refunded']]);
 });
-check('退款處理中才到的通知：補上授權單號，不必再向綠界要', async (w) => {
+check('退款處理中才到的通知：先補上授權單號，排程照樣退完', async (w) => {
   const o = await noAuth(w);
-  w.ec.trouble(PATH.more, 'refuse');
+  w.ec.trouble(PATH.detail, 'refuse');
   await w.refund(o);
   assert.equal(await w.notify(w.ec.notice(o.t)), '1|OK');
+  assert.equal((await w.row(o)).auth_no, String(o.t.auth));
   w.later(11 * MIN);
   await w.sweep();
-  assert.equal(w.ec.count(PATH.more), 1);
   await w.books(0, [[o, 'refunded']]);
 });
-check('一直要不到：1 小時後列進清單通知人；人補上授權單號，排程就退完；誰補的、理由留紀錄', async (w) => {
+check('一直要不到：1 小時後列進清單通知人；人補上授權單號，查得到明細時排程就退完；誰補的、理由留紀錄', async (w) => {
   const o = await noAuth(w);
-  w.ec.trouble(PATH.more, 'refuse', 99);
+  w.ec.trouble(PATH.detail, 'refuse', 99);
   await w.refund(o);
   w.later(50 * MIN);
   assert.deepEqual((await w.sweep()).stuck, []);
@@ -412,13 +482,14 @@ check('一直要不到：1 小時後列進清單通知人；人補上授權單�
   await w.setAuth(o, String(o.t.auth));
   const { closings } = await w.row(o);
   assert.deepEqual([closings.length, closings[0].by, closings[0].result, closings[0].reason], [1, 'ow_test_ops', 'auth_no', '後台查到的']);
+  w.ec.calm();
   w.later(11 * MIN);
   await w.sweep();
   await w.books(0, [[o, 'refunded']]);
 });
 check('一直要不到，人在後台直接退了：結案就好，之後不再送', async (w) => {
   const o = await noAuth(w);
-  w.ec.trouble(PATH.more, 'refuse', 99);
+  w.ec.trouble(PATH.detail, 'refuse', 99);
   await w.refund(o);
   w.later(6 * MIN);
   await w.close(o, true);

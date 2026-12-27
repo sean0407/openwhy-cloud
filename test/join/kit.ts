@@ -26,7 +26,7 @@ const load = async () => await import(ENTRY) as Entry;
 export const AI_KEY = 'test-ai-key-not-real-97531', ADMIN_KEY = 'test-admin-key-not-real-13579', ALERT_URL = 'https://alerts.example.com/hook/not-a-real-path';
 /** 付款全部的設定，都是編的 */
 export const PAY = {
-  PUBLIC_BASE_URL: 'https://pay.example.com', ECPAY_MODE: 'test', ECPAY_MERCHANT_ID: SHOP.merchant, ECPAY_HASH_KEY: SHOP.key, ECPAY_HASH_IV: SHOP.iv, ECPAY_CREDIT_CHECK: SHOP.check,
+  PUBLIC_BASE_URL: 'https://pay.example.com', ECPAY_MODE: 'test', ECPAY_MERCHANT_ID: SHOP.merchant, ECPAY_HASH_KEY: SHOP.key, ECPAY_HASH_IV: SHOP.iv,
   ECPAY_INVOICE_MERCHANT_ID: BILL.merchant, ECPAY_INVOICE_HASH_KEY: BILL.key, ECPAY_INVOICE_HASH_IV: BILL.iv,
 };
 /** 收款身分的連線字串：同一台，換帳號 */

@@ -4,6 +4,7 @@ import { PATH, type Trouble } from './ecpay.ts';
 import { DAY, HOUR, MIN, PRICE, orderIn, raises, suite, words, type Order, type World } from './kit.ts';
 
 const check = suite();
+type Any = Record<string, any>;
 const issues = (w: World) => w.ec.invoices.size;
 const row = async (w: World, o: Order) => { const r = await w.row(o); return [r.invoice, r.number]; };
 
@@ -144,6 +145,30 @@ check('過了作廢期限（單數月 13 日）才退款：改開全額折讓，
   assert.deepEqual([w.ec.count(PATH.void), w.ec.invoice(o.t)!.allowances], [0, [PRICE]]);
   assert.equal((await row(w, o))[0], 'allowance');
 }, { at: '2027-02-28T10:00:00+08:00' });
+// 實測：已經折讓完的再折讓，回 2000035；沒折讓過的發票，剩餘可折讓是全額
+for (const [name, path, how, sent] of [
+  ['回 2000035，但剩餘不是 0', PATH.find, (v) => ({ ...v, IIS_Remain_Allowance_Amt: PRICE }), true],
+  ...[null, undefined, '', ' ', false, []].map((x) => [`回 2000035，但剩餘是 ${JSON.stringify(x)}`, PATH.find, (v: Any) => ({ ...v, IIS_Remain_Allowance_Amt: x }), true]),
+  ['剩餘是 0，但回的是別的錯誤', PATH.allow, () => ({ RtnCode: 5000004, RtnMsg: '超過可折讓金額，無法折讓' }), true],
+  ['剩餘是全額，回的是別的錯誤', PATH.allow, () => ({ RtnCode: 1999999, RtnMsg: '該發票可折讓的金額已經為 0 元' }), false],
+] as [string, string, (v: Any) => Any, boolean][])
+  check(`折讓沒收到成功的回覆（${name}）：不當成折讓好了；看得出做成了才算，只折讓一次`, async (w) => {
+    const o = await w.paid();
+    await w.sweep();
+    w.until('2027-03-14T00:30:00+08:00');
+    await w.root`update ow.orders set status = 'refunded', refund_at = ${new Date(w.now())}, refunded_at = ${new Date(w.now())} where trade_no = ${o.t.no}`;
+    if (sent) { w.ec.trouble(PATH.allow, 'lost'); await w.sweep(); w.later(4 * HOUR); }
+    assert.deepEqual(w.ec.invoice(o.t)!.allowances, sent ? [PRICE] : []);
+    w.ec.edit(path, how);
+    const n = w.ec.count(PATH.allow);
+    for (let i = 0; i < 2; i++) { await w.sweep(); w.later(4 * HOUR); }
+    assert.ok(w.ec.count(PATH.allow) > n, '要真的再送過');
+    assert.equal((await row(w, o))[0], 'issued');
+    w.ec.edit(path);
+    w.later(DAY);
+    await w.sweep();
+    assert.deepEqual([(await row(w, o))[0], w.ec.invoice(o.t)!.allowances, w.ec.count(PATH.void)], ['allowance', [PRICE], 0]);
+  }, { at: '2027-02-28T10:00:00+08:00' });
 check('期限前一刻還是作廢；11、12 月的跨年算到 1 月 13 日', async (w) => {
   const o = await w.paid();
   await w.sweep();
@@ -162,15 +187,13 @@ check('發票的自訂編號就是訂單編號，重試不變', async (w) => {
 
 // ── 手機條碼開不成 ──
 const CODE = '/ZZZZZZZ';
-/** 下單時財政部維護中，所以收下了其實不存在的條碼 */
+/** 發票因為條碼被拒。實測只有格式錯才會拒，不存在的照開；這是萬一遇到時的退路 */
 async function wrongCode(w: World) {
-  w.ec.noBarcode(CODE);
-  w.ec.treasury('down');
   const o = await w.paid({ carrier: 'mobile', barcode: CODE });
-  w.ec.treasury('ok');
+  w.ec.spoil(CODE);
   return o;
 }
-check('條碼其實不存在：連續 3 次開不成就改存綠界載具，剛好一張；頁面說得清楚，下單時選的不改', async (w) => {
+check('條碼被拒、再驗證也說不存在：連續 3 次開不成就改存綠界載具，剛好一張；頁面說得清楚，下單時選的不改', async (w) => {
   const o = await wrongCode(w);
   for (let i = 0; i < 2; i++) { await w.sweep(); w.later(HOUR); }
   assert.equal(issues(w), 0);

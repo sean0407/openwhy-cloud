@@ -40,22 +40,49 @@ check('手機條碼不存在：付款前就擋，說得清楚，填的留著，�
   assert.equal((await w.row(o)).barcode, '/AB+1-.9');
   assert.equal(w.ec.count(PATH.code), 2);
 });
-check('驗證條碼的服務連不上、財政部維護中、回得看不懂：照格式收下', async (w) => {
-  w.ec.treasury('down');
-  await w.order({ carrier: 'mobile', barcode: '/AB+1-.9' });
-  w.ec.treasury('ok');
-  for (const how of ['down', 'garbage', 'refuse'] as const) { w.ec.trouble(PATH.code, how); await w.order({ carrier: 'mobile', barcode: '/AB+1-.9' }); }
-  assert.equal(w.ec.count(PATH.code), 4);
+check('手機條碼確認不了（連不上、財政部維護、看不懂）：先擋下，中英文都說稍後再試或改選綠界載具，填的留著，不成立訂單；改選綠界載具馬上能買', async (w) => {
+  await w.alive();
+  const code = '/QW+1-.9', mobile = { carrier: 'mobile', barcode: code }, odd = (v: Record<string, unknown>) => () => w.ec.edit(PATH.code, () => v);
+  const cases: [string, () => unknown][] = [
+    ['財政部維護', () => w.ec.treasury('down')], ...(['down', 'garbage', 'refuse', 'lost'] as const).map((how): [string, () => unknown] => [how, () => w.ec.trouble(PATH.code, how, 2)]),
+    ['格式錯的代碼', odd({ RtnCode: 2019001, RtnMsg: `手機條碼為8碼 ${code}`, IsExist: null })], ['沒有 IsExist', odd({ RtnCode: 1, RtnMsg: '' })], ['IsExist 是別的字', odd({ RtnCode: 1, RtnMsg: '', IsExist: code })],
+    ['沒做成又說存在', odd({ RtnCode: 9000001, RtnMsg: '', IsExist: 'Y' })], ['沒做成又說不存在', odd({ RtnCode: 9000001, RtnMsg: '', IsExist: 'N' })],
+  ];
+  for (const [name, start] of cases) {
+    const who = await w.person();
+    start();
+    const lines = await w.said(async () => {
+      const p = await w.buy(mobile, who), en = await w.buy(mobile, who, 'en');
+      assert.deepEqual([p.status, en.status], [503, 503], name);
+      assert.match(alertIn(p.html)!, /沒辦法確認這個手機條碼.*沒有扣款.*稍後再試.*綠界載具/, name);
+      assert.doesNotMatch(alertIn(p.html)!, /查不到/, '不是說條碼不存在');
+      assert.match(alertIn(en.html)!, /cannot check this mobile barcode.*not been charged.*try again later.*ECPay carrier/i, name);
+      for (const x of [p, en]) assert.equal(formTo(x.html, '/pay/buy').fields.barcode, code, '填的要留著');
+    });
+    // 記得出原因，只有固定的代碼
+    assert.equal(lines.filter((l) => /^\[pay\] buy .*手機條碼 [a-z_0-9]+$/.test(l)).length, 2, `${name}：${lines.join('\n')}`);
+    assert.ok(!lines.join('\n').includes(code), `${name}：記錄裡有手機條碼`);
+    assert.equal((await w.root`select 1 from ow.orders where account_id = ${who.id}`).length, 0, name);
+    await w.order({ carrier: 'ecpay' }, who);
+    w.ec.treasury('ok');
+    w.ec.calm();
+    w.ec.edit(PATH.code);
+  }
+  assert.deepEqual(await w.said(() => w.order(mobile)), [], '查得到就不用記');
 });
-check('格式不對、選綠界載具、綠界要求暫停時：不去問條碼；暫停時照格式收下', async (w) => {
+check('驗證條碼時自己的資料庫出錯：一樣先擋下，不成立訂單', async (w) => {
+  await w.alive();
+  w.ec.trouble(PATH.code, '403');
+  const { b, html } = await w.visit(w.a, 'zh', w.make({ PAY_DATABASE_URL: w.pg.url('ow_nobody') })), p = await b.submit(formTo(html, '/pay/buy'), { carrier: 'mobile', barcode: '/AB+1-.9' });
+  assert.equal(p.status, 503);
+  assert.match(alertIn(p.html)!, /沒辦法確認這個手機條碼/);
+  assert.equal((await w.root`select 1 from ow.orders where account_id = ${w.a.id}`).length, 0);
+});
+check('格式不對、選綠界載具：不去問條碼', async (w) => {
   await w.alive();
   assert.equal((await w.buy({ carrier: 'mobile', barcode: '/abc' })).status, 400);
   await w.order({ carrier: 'ecpay', barcode: '/AB+1-.9' });
   assert.equal(w.ec.count(PATH.code), 0);
-  w.ec.trouble(PATH.code, '403');
-  await w.order({ carrier: 'mobile', barcode: '/AB+1-.9' });
-  await w.order({ carrier: 'mobile', barcode: '/AB+1-.9' });
-  assert.equal(w.ec.count(PATH.code), 1, '被 403 之後 30 分鐘內不能再問');
 });
 check('Email 超過 80 字：下單時就擋，不會付了錢才開不出發票', async (w) => {
   await w.alive();
@@ -272,18 +299,18 @@ check('已刪除的帳號合起來算一個，輪流時不會占滿', async (w) 
   const got = await turns(w, 7, owner);
   assert.deepEqual([[...got.slice(0, 2)].sort(), [...got.slice(2, 4)].sort(), got.slice(4)], [['a', 'x'], ['a', 'x'], 'xx-']);
 });
-// ── 授權單號（退款要用）：文件對「查詢訂單會不會回」的說法不一，兩種都要能用 ──
+// ── 授權單號（退款時和明細核對）：查詢訂單實測會回，沒回也要能用 ──
 check('查詢的回覆有授權單號就存起來', async (w) => {
   const o = await w.order();
-  w.ec.extra();
   w.ec.pay(o.t);
   w.later(11 * MIN);
   await w.sweep();
   assert.equal((await w.row(o)).auth_no, String(o.t.auth));
   await w.books(1, [[o, 'paid']]);
 });
-check('靠查詢成立的沒有授權單號：晚到的通知要補上，不多加場次；補過就不能再被改掉', async (w) => {
+check('查詢的回覆沒有授權單號：晚到的通知要補上，不多加場次；補過就不能再被改掉', async (w) => {
   const o = await w.order();
+  w.ec.bare();
   w.ec.pay(o.t);
   w.later(11 * MIN);
   await w.sweep();
