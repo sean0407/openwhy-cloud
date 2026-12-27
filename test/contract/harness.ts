@@ -24,6 +24,10 @@ export type AuthHarness = {
   /** 停用／刪除帳號（管理指令、DELETE /v1/me 走到的那條路） */
   disable(accountId: string): Promise<void>;
   remove(accountId: string): Promise<void>;
+  /** 管理指令「只改資料庫」的那一半：不可以動到記憶體狀態，之後要靠 auth.reload 才生效 */
+  dbDisable(accountId: string): Promise<void>;
+  /** 同上：只在資料庫把這個帳號所有裝置的登入作廢 */
+  dbSignOut(accountId: string): Promise<void>;
   /** 目前所有的 audit 紀錄 */
   audit(): Promise<AuditEntry[]>;
   db: DbControl;
@@ -43,6 +47,10 @@ export type QuotaHarness = {
   spent(a: Account): Promise<number>;
   /** 資料庫裡全站「今天（台灣，照 now）」的費用：spend＋deleted_spend */
   siteSpent(): Promise<number>;
+  /** 全站共用的那個 Durable Object 連不上（true）／恢復（false） */
+  siteDown(down: boolean): void;
+  /** 全站那個物件重新啟動：記憶體清掉，之後從資料庫（ow.spend_total）重算 */
+  siteRestart(): Promise<void>;
   disable(accountId: string): Promise<void>;
   /** 刪除帳號（DELETE /v1/me 走到的那條路） */
   remove(accountId: string): Promise<void>;
@@ -58,13 +66,16 @@ export type MakeQuota = (o: QuotaOptions) => Promise<QuotaHarness>;
 export type AiFetch = (request: Request) => Promise<Response>;
 export type MakeRelay = (o: { now: Now; quota: Quota; fetch: AiFetch; apiKey: string }) => Promise<Relay>;
 
-export type AppOptions = QuotaOptions & { fetch: AiFetch; apiKey: string };
+/** adminKey：管理通道專用密鑰 */
+export type AppOptions = QuotaOptions & { fetch: AiFetch; apiKey: string; adminKey: string };
 export type AppHarness = {
   /** 整個後端的 HTTP 入口 */
   fetch(request: Request): Promise<Response>;
   approveGoogle: ApproveGoogle;
   addCredits(accountId: string, n: number): Promise<void>;
   disable(accountId: string): Promise<void>;
+  /** 只改資料庫的停用（見 AuthHarness.dbDisable） */
+  dbDisable(accountId: string): Promise<void>;
   spent(accountId: string): Promise<number>;
   audit(): Promise<AuditEntry[]>;
   /** 把後端保存的所有東西（資料表、Durable Object storage、紀錄）倒成一個字串 */
@@ -90,14 +101,17 @@ export function deferred<T = void>() {
   return { promise, resolve, reject };
 }
 
+// 留住真的計時器：有些案例用 t.mock.timers 把 setTimeout 換成假時鐘，等待用的不能跟著停
+const realTimeout = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+
 export async function within<T>(promise: Promise<T>, what: string, ms = 1000): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
-    return await Promise.race([promise, new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error(`等太久：${what}`)), ms); })]);
-  } finally { clearTimeout(timer); }
+    return await Promise.race([promise, new Promise<never>((_, no) => { timer = realTimeout(() => no(new Error(`等太久：${what}`)), ms); })]);
+  } finally { realClear(timer); }
 }
 
-export const sleep = (ms: number) => new Promise<void>((ok) => setTimeout(ok, ms));
+export const sleep = (ms: number) => new Promise<void>((ok) => { realTimeout(ok, ms); });
 
 export async function until(check: () => boolean | Promise<boolean>, what: string, ms = 1000) {
   const end = Date.now() + ms;

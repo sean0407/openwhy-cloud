@@ -23,6 +23,8 @@ export type Checked = {
 export interface Auth {
   /** 只查記憶體狀態，不查資料庫 */
   identify(request: Request): Promise<Account | null>;
+  /** 從資料庫重讀停用與登入狀態；資料庫連不上丟 ApiError('unavailable') */
+  reload(accountId: string): Promise<void>;
 }
 
 export interface Quota {
@@ -30,8 +32,8 @@ export interface Quota {
   open(a: Account, id: string, kind: Kind): Promise<{ grant: Grant; charged: boolean }>;
   /** 用 id 找開著的場次；不查資料庫；沒有或不是自己的丟 404，已結束或到期丟 409 */
   grant(a: Account, id: string): Promise<Grant>;
-  /** 每題呼叫，call 是這一題自己的隨機編號；不查資料庫；不行就丟 ApiError */
-  allow(g: Grant, call: string): Promise<void>;
+  /** 送往 AI 之前呼叫；call 是這一題自己的隨機編號，reserve 是這一題最多花多少（micros）；不查資料庫；不行就丟 ApiError */
+  allow(g: Grant, call: string, reserve: number): Promise<void>;
   /** 扣場；可重複呼叫，只算一次；失敗要能補做，不擋住文字 */
   firstText(g: Grant): Promise<void>;
   /** 每次 allow（包括被拒的）剛好一次；null＝不記費用；同一個 call 重送不重複算 */
@@ -127,4 +129,12 @@ export const DAY_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
 export const INTERVIEW_MS = 4 * 60 * 60 * 1000;
 /** allow 後這麼久還沒 settle，就當作 Worker 中斷，不再占用場次 */
 export const CALL_MS = 10 * 60 * 1000;
+/** 一題從送出到結束最長多久，超過就中止並 settle */
+export const SEND_MS = 5 * 60 * 1000;
+/** messages 扣掉圖片的 base64 之後最大多少位元組 */
+export const MAX_TEXT_BYTES = 400 * 1024;
+/** refresh 從發出起多久沒用就失效 */
+export const REFRESH_MS = 90 * 24 * 60 * 60 * 1000;
+/** App 帶來的 state */
+export const STATE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 export const CODE_MS = 60 * 1000;
