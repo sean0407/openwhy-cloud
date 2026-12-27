@@ -40,7 +40,7 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | 413 | `too_large` | 太大 |
 | 429 | `daily_limit` | 今天的次數用完（`interview` 20 場、`practice` 3 次、`prep` 10 次），明天就能再開；不帶 `retry-after` |
 | 429 | `spend_limit` | 到達個人或全站費用上限；AI 停止，App 其他功能照常 |
-| 429 | `too_fast` | 同一帳號任意 60 秒內超過 30 題（`prep` 也算，被拒的題不算）；帶 `retry-after`（秒），等完就能再問 |
+| 429 | `too_fast` | 同一帳號任意 60 秒內超過 30 題（`prep` 也算，被拒的題不算）；帶 `retry-after`（秒），等完就能再問。`GET /v1/auth/start` 同一個 IP 太頻繁也回這個，等 60 秒 |
 | 502 | `ai_failed` | AI 沒回應或拒絕；不含對方的原始錯誤 |
 | 503 | `unavailable` | 後端自己暫時不行，例如資料庫連不上；不含內部訊息 |
 
@@ -64,12 +64,12 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 
 ### 上限與時限
 - 全站同時最多 5000 個還沒換的登入碼（Google 驗證成功之後才有，換掉或過期就空出，過期最多晚 30 秒）。滿了 callback 回 503 `unavailable`、不轉址、什麼都不存：`state` 沒過期的話，回 Google 再同意一次就能繼續。開始登入、已經拿到登入碼的、登入中的人、登出、停用、刪除都不受影響。
-- 用過的 `state` 只留雜湊，到它過期為止，不算在名額裡。清理的鬧鐘兩次至少隔 30 秒，分批讀，不一次載入全部；沒有東西要清就不排。同一個 IP 的次數由 Cloudflare 的設定限制，不在程式裡。
+- 用過的 `state` 只留雜湊，到它過期為止，不算在名額裡。清理的鬧鐘兩次至少隔 30 秒，分批讀，不一次載入全部；沒有東西要清就不排。同一個 IP 的次數由入口限制（見「接線」），不在登入模組裡。
 - `/v1/auth/*`、`/v1/me`、管理的 `reload` 每個請求 15 秒內一定有回應，含排隊、跨物件呼叫、等 Google；超過回 503。時限到了還沒開始的工作不再做。提交已經送出、結果不明的 `refresh` 照「回應遺失」處理。
 - 資料庫連線不足時，等一下自己再試一次，還是不行才回 503。每個帳號物件最多 1 條連線；一筆交易逾時，只關它自己的連線，不影響別人正在做的。
 - 換碼要先讓 code 作廢，才把憑證交出去。同一個 code 正在換的時候，另一個請求回 400。code 或舊 `refresh` 剛作廢而回應超時或遺失，或原本的請求還在跑就重送，憑證都救不回來：App 請使用者重新登入。
 - 刪除帳號的交易最晚在時限前 3 秒放棄，留時間再查一次。提交的回應遺失或一直不來時：查到真的刪掉了就回 204 並立即失效；連查也查不到才回 503，這時舊憑證先一律不認（401），由鬧鐘或下一次 `refresh` 查清楚；其實沒刪掉的話，原本的登入恢復，不會被登出。
-- 不是開發環境時，`DATABASE_URL` 必須是 Neon 的連線池網址（主機第一段以 `-pooler` 結尾），或這台電腦；不合的話登入一律 503。
+- 不是開發環境時，`DATABASE_URL` 必須是 Neon 的連線池網址（主機第一段以 `-pooler` 結尾），或這台電腦；不合的話登入一律 503。入口更嚴，不收這台電腦（見「接線」）。
 
 ## 扣場規則
 - `interview`：第一次送出文字（`content_block_delta` 的 `text_delta`）時扣 1 場。同一個 id 之後不再扣。沒出現過文字就不扣。場次結束後才出現的第一個字也要扣，所以 `end` 回的 `charged` 之後可能從 false 變 true。
@@ -257,6 +257,59 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - 「只加不改」是對網站帳號而言。刪除帳號由 `ow.delete_account()` 執行：場次帳、登入、場次、費用整列刪除，`orders` 留下依法要留的欄位並清空 `account_id`，`audit` 留一筆不含身分的刪除紀錄。
 - 建帳號、用 Google 識別碼或 refresh 找人、加總全站費用，都走 `security definer` 函式，`search_path` 固定為 `pg_catalog, pg_temp`（`pg_temp` 一定在最後），並收回所有人建立暫存物件的權限。刪除帳號時，費用從實際刪掉的列加總，不能先讀再刪。
 角色：`ow_app` 只能經 RLS 存取 `app.me` 那個帳號；`ow_admin` 給管理指令，每個動作都記一筆；停用記 `disable`，其他記 `admin`；網站不能用管理員連線。
+
+## 接線
+四個模組接成同一個 Worker。入口是 `src/index.ts`，設定是 `wrangler.jsonc`，檢查在 `test/join/`。入口只負責分路、建物件、檢查設定與通知；規則都在各模組裡，不重寫一份。
+
+### 分路
+| 路徑 | 交給 |
+|---|---|
+| `/v1/auth/*`、`/v1/me`、`POST /v1/admin/accounts/<uuid>/reload` | 登入 `createAuth(env).handle` |
+| `PUT /v1/interviews/<uuid>`、`POST /v1/interviews/<uuid>/end` | 入口自己認人、讀內容，呼叫場次的 `open`、`end` |
+| `POST /v1/interviews/<uuid>/messages` | 轉送 `makeMessages(…)`，每個請求各建一個，傳 `waitUntil: (p) => ctx.waitUntil(p)` |
+| `/v1/pay`、`/v1/pay/*`、`/pay`、`/pay/*` | 付款 `createPay(env).handle` |
+
+- 其他路徑或方法一律 404 `not_found`，不說明原因；`/v1/payments`、`/payment` 這種只是開頭像的也是。
+- 沒接住的錯誤回 503 `unavailable`，紀錄只寫錯誤種類，不寫 `message`（可能帶連線字串或內容）。
+- 紀錄裡不能有查詢字串、cookie、`code`、`state`、付款代碼、Email、憑證、題目與回答。
+- `GET /v1/auth/start` 先用 `START_LIMIT.limit({ key: <cf-connecting-ip> })` 限制每個 IP，超過回 429 `too_fast`、`retry-after: 60`，不碰登入物件；只限這一條路。限制器自己壞掉時照常放行，登入模組還有自己的名額。Cloudflare 的計數是各機房分開的大概值，擋得住狂送就好。
+
+### 持久物件
+| 綁定 | 類別 | 名稱 | 裡面 |
+|---|---|---|---|
+| `ACCOUNTS` | `Accounts` | 帳號編號 | 登入 `objects.ACCOUNTS` 與場次 `makeAccount` |
+| `SIGNINS` | `Signins` | `all` | 登入 `objects.SIGNINS` |
+| `SITE` | `Site` | `all` | 全站費用 `makeSite` |
+
+- 三個都從 `src/index.ts` 匯出、`extends DurableObject`、方法在類別的原型上（跨物件只叫得到原型上的方法），照 `test/workerd/outer.ts`。
+- `Accounts` 的儲存兩邊共用：登入的鍵 `a:`、場次的鍵 `q:`。不可以 `deleteAll()`、不可以刪鬧鐘或往後延。
+- `alarm()`：登入的 `alarm()` 與場次的 `flush()` 同時跑，各自接住錯誤，一邊出錯或很慢都不擋另一邊；兩邊都做完才結束。有一邊出錯時，入口補設 60 秒內的鬧鐘再做一次，`alarm()` 本身不丟錯（平台只重試 6 次，之後就不再響）。`Site` 也一樣。
+- 登入模組改變帳號狀態時，會在自己的佇列裡等場次的 `setState`。所以 `setState` 直接交給場次，不可以排登入的隊，也不可以放進 `blockConcurrencyWhile`，不然兩邊互等。
+- 停用、刪除帳號後，下一個請求就被拒；正在轉送的那一題也立刻中止，當作 App 斷線（費用照記、該扣的場照扣）。做法由入口決定，例如帳號物件讓轉送中的題等在那裡，`setState` 收到停用或刪除時叫醒。等待不可以拖慢送往 AI；等待本身出錯（物件重開）不能中止回答；題做完就放掉，不能越積越多。登出一台裝置不中止正在轉送的那一題。另外組一個 `Request` 帶中止訊號時，做完之前要握著它：Node 會回收沒人握著的，中止就傳不到。
+- 跨物件的代理出過錯就不能再用：每次都重新 `get`，不存起來跨請求用。場次物件拿到的 `site` 也是。
+- 每個物件給場次與全站費用用的資料庫連線最多 1 條，`prepare: false`、`fetch_types: false`，閒置就關。
+- 付款用的 `quota(id)` 就是帳號物件的代理；退款前的 `flush()` 是真的跨物件呼叫。
+
+### 排程
+每 10 分鐘（`*/10 * * * *`）呼叫一次 `sweep()`。`done` 是 false、`stuck` 有東西、或設定不對，就通知：`console.error` 一行，開頭是 `[alert]`；有設 `ALERT_URL` 再送一次 `POST`，內容是 `{"text": "…"}`（只有種類、訂單編號、時間、設定名稱），逾時 10 秒、不跟轉址。送不到只記 `[alert] not delivered`，不影響排程，也不寫網址。付款關閉、也沒有沒做完的訂單時不通知。一次都沒跑成功過就不能下單（見「付款」）。
+
+### 設定
+| 名稱 | 沒有或不對時 |
+|---|---|
+| `ENVIRONMENT`（`development`、`staging`、`production`）、`DATABASE_URL`、`GOOGLE_CLIENT_ID`、`GOOGLE_CLIENT_SECRET`、`ANTHROPIC_API_KEY`、`ADMIN_KEY`、綁定 `ACCOUNTS`、`SIGNINS`、`SITE`、`START_LIMIT` | 所有路徑都回 503 `unavailable` |
+| `SPEND_PER_ACCOUNT_DAY_MICROS`、`SPEND_GLOBAL_DAY_MICROS`（選填，正整數，百萬分之一美元） | 沒有就用 `src/contract.ts` 的預設；寫錯同上，不能當成沒有上限 |
+| `PAY_DATABASE_URL`、`PUBLIC_BASE_URL`、`ECPAY_*`、`PAY_SALES` | `ECPAY_*` 全空＝付款關閉；寫錯只關付款，其他照常 |
+| `ALERT_URL`（選填，https） | 沒有就只寫紀錄；不是 https 就不送，紀錄寫名稱 |
+
+- 缺什麼寫在紀錄：`[config] ` 加上全部有問題的名稱，一次列完，不寫值。給外面的 503 內容和平常一樣，不寫名稱。全是空白的也算沒有。
+- 不是 `development` 時，`DATABASE_URL` 與 `PAY_DATABASE_URL` 只收 Neon 的連線池（主機第一段以 `-pooler` 結尾、在 `neon.tech` 底下），而且要有剛好一個 `sslmode=require`；`host` 參數一律不收。
+- `env.deps`（`{now, fetch}`）只給檢查用：正式的設定只有文字和綁定，給不了函式。
+
+### `wrangler.jsonc`
+- `main` 是 `src/index.ts`；相容日期在 2026-11-17 以後（App 斷線才停得掉；本機的 miniflare 要到下一段資料送不出去才知道斷了，馬上知道與否要在測試環境實測）；`nodejs_compat`；每 10 分鐘的排程；三個類別用 `new_sqlite_classes` 建立（免費方案只有這種）。
+- 有 `staging` 與 `production` 兩個環境，沒有不分環境的正式設定。綁定、變數、必要密鑰的名稱兩邊都要寫（wrangler 不會從上層帶下來），`START_LIMIT` 的 `namespace_id` 兩邊不同，每 60 秒最多 20 次。
+- 密鑰只在 `secrets.required` 列名稱，值用 `wrangler secret put` 設定。檔案裡沒有帳號代碼、金鑰、連線字串。
+- 平台自己的紀錄會帶完整網址：`observability` 要關掉 `invocation_logs` 與 `traces`，並開 `redact_query_string`；不開 `logpush`、不接其他紀錄服務。
 
 ## 範圍
 `src/contract.ts`、`src/fake/`、`test/contract/`、`db/`、`src/index.ts`、設定檔只由總控改。`cloud:auth`→`src/auth/`、`cloud:relay`→`src/relay/`、`cloud:quota`→`src/quota/`、`cloud:pay`→`src/pay/`、`cloud:ops`→`src/ops/`，各自的測試在 `test/<名稱>/`。
