@@ -32,15 +32,16 @@ export type SiteObject = {
 
 /** 帳號物件的遠端呼叫 */
 export type AccountObject = {
-  /** 補做待辦。true＝扣場都寫進資料庫了；false 時不能退款 */
-  flush(): Promise<boolean>;
+  /** 補做待辦。true＝扣場都寫進資料庫了；false 時不能退款。
+   * 這裡和下面的 by：最晚什麼時候要回答（真的時間）。到了就回，沒做完的由鬧鐘接；flush 沒給就做完一輪才回 */
+  flush(by?: number): Promise<boolean>;
   setState(state: State): Promise<void>;
-  open(interview: string, kind: Kind): Promise<Reply<{ grant: Grant; charged: boolean }>>;
+  open(interview: string, kind: Kind, by?: number): Promise<Reply<{ grant: Grant; charged: boolean }>>;
   grant(interview: string): Promise<Reply<Grant>>;
-  allow(interview: string, kind: Kind, call: string, reserve: number): Promise<Reply<null>>;
+  allow(interview: string, kind: Kind, call: string, reserve: number, by?: number): Promise<Reply<null>>;
   firstText(interview: string): Promise<void>;
   settle(interview: string, call: string, usage: Usage | null, texted: boolean): Promise<void>;
-  end(interview: string): Promise<Reply<{ charged: boolean }>>;
+  end(interview: string, by?: number): Promise<Reply<{ charged: boolean }>>;
 };
 export type State = 'active' | 'disabled' | 'deleted';
 
@@ -61,6 +62,8 @@ export const dayStart = (ms: number) => Date.parse(dayOf(ms)) - DAY_UTC_OFFSET_M
 /** 資料庫一次最多等多久；要比交易自己的逾時長 */
 export const DB_WAIT_MS = 15_000;
 export const SITE_WAIT_MS = 10_000;
+/** 有人在等、又沒說等到什麼時候的，最多等這麼久 */
+export const USER_WAIT_MS = 6500;
 /** 沒做完的事多久後由鬧鐘補做；一直失敗就加倍，最久 5 分鐘 */
 export const RETRY_MS = 10_000;
 export const RETRY_MAX_MS = 5 * 60 * 1000;
@@ -71,6 +74,13 @@ export async function within<T>(ms: number, work: Promise<T>): Promise<T> {
   try {
     return await Promise.race([work, new Promise<never>((_, fail) => { timer = setTimeout(() => fail(new Error('timed out')), ms); })]);
   } finally { clearTimeout(timer); }
+}
+
+/** 最多等到 by，到了就先往下走；work 會自己做完。work 的錯照樣丟 */
+export async function upTo(by: number, work: Promise<void>): Promise<void> {
+  if (by === Infinity) return work;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { await Promise.race([work, new Promise<void>((late) => { timer = setTimeout(late, by - Date.now()); })]); } finally { clearTimeout(timer); }
 }
 
 /** 一次做一件，照順序 */

@@ -36,7 +36,7 @@ export class Db {
     try {
       if (Date.now() >= by) throw new ApiError('unavailable');
       // prepare: false 才能走 Neon 的連線池；連不上或連線不足時，驅動程式會在 connect_timeout 秒內自己再試
-      const sql = this.#idle.pop() ?? postgres(this.#env.DATABASE_URL, { max: 1, idle_timeout: this.#idleSeconds, prepare: false, fetch_types: false, connect_timeout: 3, onnotice: () => {} });
+      const sql = this.#idle.pop() ?? postgres(this.#env.DATABASE_URL, { max: 1, idle_timeout: this.#idleSeconds, prepare: false, fetch_types: false, connect_timeout: 3, backoff: 0.5, onnotice: () => {} });
       let intact = false; // 只有交易好好結束（提交或退回）的連線才留著用
       try {
         return await limit(by, sql.begin(async (tx) => {

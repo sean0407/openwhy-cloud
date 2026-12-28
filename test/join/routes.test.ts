@@ -69,7 +69,8 @@ check('沒接住的錯誤回 503，紀錄只有種類，沒有原文', async (w)
   w.env.ACCOUNTS = real;
   assert.doesNotMatch(w.logs(), /LEAK/);
 });
-check('登入、付款、轉送全部出錯一輪：紀錄裡沒有網址參數、代碼、cookie、Email、題目', async (w) => {
+for (const [what, how] of [['直接切斷', 'reset'], ['好好道別', 'polite']] as const) check(`登入、付款、轉送全部出錯一輪（資料庫${what}）：紀錄裡沒有網址參數、代碼、cookie、Email、題目`, async (w) => {
+  w.db.hangUp(how);
   const p = await w.signIn();
   await w.credits(p, 1);
   const id = await w.open(p);

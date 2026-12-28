@@ -20,7 +20,8 @@ function parse(token: string): { id: string; hashed: string } | null {
   const id = token.split('.')[0]!;
   return UUID.test(id) ? { id, hashed: hash(token) } : null;
 }
-function session(request: Request) {
+/** 請求帶的憑證；沒帶或格式不對丟 signed_out */
+export function session(request: Request) {
   const s = parse(bearer(request));
   if (!s) throw new ApiError('signed_out');
   return s;
@@ -111,6 +112,6 @@ export function createAuth(env: AuthEnv) {
   }
 
   /** 每一步都有時限，外面再包一層，連收內容卡住也算在內 */
-  const handle = (request: Request) => { const by = deadline(); return limit(by + 1000, route(request, by)).catch(failure); };
-  return { auth: { identify: (r) => identify(r), reload: (id) => reload(id) } satisfies Auth, handle, remove: (id: string) => remove(id) };
+  const handle = (request: Request, by = deadline()) => limit(by + 700, route(request, by)).catch(failure);
+  return { auth: { identify: (r) => identify(r), reload: (id) => reload(id) } satisfies Auth, identify, handle, remove: (id: string) => remove(id) };
 }

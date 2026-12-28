@@ -40,15 +40,29 @@ export async function payUrl(db: Database) {
 }
 
 // ── Durable Object 的替身 ──
-type Room = { binding: string; name: string; data: Map<string, unknown>; alarm: number | null; live?: { object: any; ready: Promise<unknown> } };
+type Room = { binding: string; name: string; data: Map<string, unknown>; alarm: number | null; live?: { object: any; ready: Promise<unknown>; over: boolean } };
 const CLASSES = { ACCOUNTS: 'Accounts', SIGNINS: 'Signins', SITE: 'Site' } as const;
 export type Binding = keyof typeof CLASSES;
+/** 一次跨物件呼叫。start、end 是事件的先後編號，不是時間；還沒回來的 end 是 Infinity */
+export type Call = { from: 'worker' | 'object'; binding: string; method: string; start: number; end: number };
+/** 先後要等幾趟：同時在路上的只算一趟 */
+export function rounds(calls: Call[]) {
+  let n = 0, last = -1;
+  for (const c of [...calls].sort((a, b) => a.end - b.end)) if (c.start > last) { n++; last = c.end; }
+  return n;
+}
 
 function durable(entry: Entry, env: Env, now: () => number) {
   const rooms = new Map<string, Room>(), background = new Set<Promise<unknown>>(), problems: string[] = [];
   /** 每次碰儲存之前先問；丟錯就是儲存壞了，給 promise 就等它 */
-  const hook: { storage: (room: Room, key: string) => unknown } = { storage: () => {} };
-  function storage(room: Room) {
+  const hook: {
+    storage: (room: Room, key: string) => unknown;
+    /** 讀到鬧鐘之後、交出去之前等它：讀到的是舊的，別人這時可能已經設了新的 */
+    alarm: (room: Room) => unknown;
+  } = { storage: () => {}, alarm: () => {} };
+  const calls: Call[] = [], placed: { binding: string; options: unknown }[] = [];
+  let events = 0;
+  function storage(room: Room, live: { over: boolean }) {
     const shared = room.binding === 'ACCOUNTS';
     const touch = async (key: string, write: boolean) => {
       if (shared && write && !/^[aq]:/.test(key)) problems.push(`帳號物件的儲存鍵要是 a: 或 q: 開頭：${key}`);
@@ -56,7 +70,7 @@ function durable(entry: Entry, env: Env, now: () => number) {
       if (wait) await wait;
     };
     const keys = (k: string | string[]) => [k].flat();
-    return {
+    const all = {
       async get(k: string | string[]) {
         for (const x of keys(k)) await touch(x, false);
         return Array.isArray(k) ? new Map(k.filter((x) => room.data.has(x)).map((x) => [x, structuredClone(room.data.get(x))])) : structuredClone(room.data.get(k));
@@ -77,21 +91,24 @@ function durable(entry: Entry, env: Env, now: () => number) {
         return new Map(found.map((k) => [k, structuredClone(room.data.get(k))]));
       },
       async deleteAll() { problems.push(`${room.binding} 用了 deleteAll()`); room.data.clear(); },
-      async getAlarm() { return room.alarm; },
+      async getAlarm() { const at = room.alarm; await hook.alarm(room); return at; },
       async setAlarm(at: number | Date) {
         if (shared && room.alarm !== null && Number(at) > room.alarm) problems.push('把帳號物件的鬧鐘延後');
         room.alarm = Number(at);
       },
       async deleteAlarm() { if (shared && room.alarm !== null) problems.push('刪掉帳號物件的鬧鐘'); room.alarm = null; },
     };
+    // 物件當掉之後：之前送出的寫入算數，之後的不算；等它們的人都不會再往下做
+    const never = new Promise<never>(() => {});
+    return Object.fromEntries(Object.entries(all).map(([name, op]) => [name, (...a: unknown[]) => (live.over ? never : (op as (...a: unknown[]) => Promise<unknown>)(...a).then((v) => (live.over ? never : v)))])) as unknown as typeof all;
   }
   function wake(room: Room) {
     if (room.live) return room.live;
-    const live: NonNullable<Room['live']> = { object: undefined, ready: Promise.resolve() };
+    const live: NonNullable<Room['live']> = { object: undefined, ready: Promise.resolve(), over: false };
     room.live = live;
     let building = true;
     const ctx = {
-      id: { name: room.name, toString: () => createHash('sha256').update(`${room.binding}:${room.name}`).digest('hex') }, storage: storage(room),
+      id: { name: room.name, toString: () => createHash('sha256').update(`${room.binding}:${room.name}`).digest('hex') }, storage: storage(room, live),
       waitUntil(p: Promise<unknown>) { const job: Promise<unknown> = Promise.resolve(p).catch(() => {}).finally(() => background.delete(job)); background.add(job); },
       blockConcurrencyWhile<T>(work: () => Promise<T>) {
         if (!building) problems.push('建構之後還用 blockConcurrencyWhile：會擋住停用與刪除的通知');
@@ -101,7 +118,7 @@ function durable(entry: Entry, env: Env, now: () => number) {
         return p;
       },
     };
-    live.object = new entry[CLASSES[room.binding as Binding]](ctx, env);
+    live.object = new entry[CLASSES[room.binding as Binding]](ctx, { ...env, ...bindings('object') });
     building = false;
     return live;
   }
@@ -111,12 +128,13 @@ function durable(entry: Entry, env: Env, now: () => number) {
   };
   /** 遠端代理：內容複製一份、錯誤只剩 message、只叫得到原型上的方法、壞過一次就不能再用 */
   const waiting = new Map<Room, Set<(e: Error) => void>>();
-  const stub = (room: Room) => {
+  const stub = (room: Room, from: Call['from'] = 'worker') => {
     let broken = false;
     return new Proxy({}, {
       get: (_, method) => (typeof method !== 'string' || method === 'then' ? undefined : async (...args: unknown[]) => {
         if (broken) throw new Error('這個代理已經出過錯，要重拿');
-        const sent = structuredClone(args);
+        const sent = structuredClone(args), log: Call = { from, binding: room.binding, method, start: ++events, end: Infinity };
+        calls.push(log);
         await new Promise((ok) => { setImmediate(ok); });
         try {
           const { object, ready } = wake(room);
@@ -125,15 +143,29 @@ function durable(entry: Entry, env: Env, now: () => number) {
           const cut = Promise.withResolvers<never>(), all = waiting.get(room) ?? waiting.set(room, new Set()).get(room)!;
           all.add(cut.reject);
           try { return structuredClone(await Promise.race([object[method](...sent), cut.promise])); } finally { all.delete(cut.reject); }
-        } catch (e) { broken = true; throw new Error(e instanceof Error ? e.message : String(e)); }
+        } catch (e) { broken = true; throw new Error(e instanceof Error ? e.message : String(e)); } finally { log.end = ++events; }
       }),
     }) as Record<string, (...args: any[]) => Promise<any>>;
   };
-  for (const binding of Object.keys(CLASSES) as Binding[]) {
-    env[binding] = { idFromName: (name: string) => ({ name }), get: ({ name }: { name: string }) => stub(at(binding, name)), getByName: (name: string) => stub(at(binding, name)) };
-  }
+  const bindings = (from: Call['from']) => Object.fromEntries((Object.keys(CLASSES) as Binding[]).filter((b) => from === 'worker' || env[b]).map((binding) => {
+    const get = (name: string, options: unknown) => { placed.push({ binding, options }); return stub(at(binding, name), from); };
+    return [binding, { idFromName: (name: string) => ({ name }), get: ({ name }: { name: string }, options?: unknown) => get(name, options), getByName: get }];
+  }));
+  Object.assign(env, bindings('worker'));
   return {
-    problems, hook, at, call: (binding: Binding, name: string) => stub(at(binding, name)),
+    problems, hook, at, calls, placed,
+    /** 現在是第幾個事件 */
+    mark: () => ++events,
+    /** 寫下這種鍵的那一步一做完，物件就當掉：同一步送出的都算數，再晚的都沒有。回傳等到當掉 */
+    crashAfter(room: Room, key: RegExp) {
+      const { promise, resolve } = Promise.withResolvers<void>(), before = hook.storage;
+      hook.storage = (r, k) => {
+        if (r === room && key.test(k)) { hook.storage = before; queueMicrotask(() => { this.breakCalls(room); resolve(); }); }
+        return before(r, k);
+      };
+      return promise;
+    },
+    call: (binding: Binding, name: string) => stub(at(binding, name)),
     rooms: () => [...rooms.values()],
     /** 所有物件的記憶體都沒了，儲存與鬧鐘還在 */
     restart() { for (const r of rooms.values()) delete r.live; },
@@ -148,6 +180,7 @@ function durable(entry: Entry, env: Env, now: () => number) {
     },
     /** 物件突然重開：記憶體沒了，還在等它回覆的呼叫全部出錯 */
     breakCalls(room: Room) {
+      if (room.live) room.live.over = true;
       delete room.live;
       for (const no of waiting.get(room) ?? []) no(new Error('Durable Object reset'));
     },
@@ -168,13 +201,14 @@ export async function world(db: Database, { env: more = {}, at }: Setup = {}) {
   const google = fakeGoogle(now, REAL), ec = ecpay({ now });
   const alerts: { url: string; body: string }[] = [], strays: string[] = [];
   /** AI 的替身：每一題依序拿一個；沒有預備就自己答一句 */
-  const answers: ReturnType<typeof upstream>[] = [], asked: Request[] = [];
+  const answers: ReturnType<typeof upstream>[] = [], asked: Request[] = [], sent: number[] = [];
   let alertAnswer: () => Response = () => new Response(null, { status: 200 });
   const fetcher = (async (input: Request | string | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input);
     if (url.origin === 'https://api.anthropic.com') {
       const r = new Request(input, init);
       asked.push(r.clone());
+      sent.push(objects.mark());
       if (r.redirect !== 'manual') strays.push('送往 AI 時會跟著轉址');
       const ready = answers.shift();
       if (ready) return ready.fetch(r);
@@ -227,7 +261,7 @@ export async function world(db: Database, { env: more = {}, at }: Setup = {}) {
     return r;
   }
   const w = {
-    entry, db, env, time, now, google, ec, objects, answers, asked, alerts, strays, limiter, secrets, contexts, send, root: db.root,
+    entry, db, env, time, now, google, ec, objects, answers, asked, sent, alerts, strays, limiter, secrets, contexts, send, root: db.root,
     alertAnswers: (f: () => Response) => { alertAnswer = f; },
     logs: () => logs.text(),
     async signIn(user = newUser()): Promise<Person> {

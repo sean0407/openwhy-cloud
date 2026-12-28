@@ -11,7 +11,7 @@ export type Swept = { done: boolean; stuck: { kind: 'refund' | 'auth' | 'invoice
 
 /** 資料庫函式自己丟的代碼，和這一筆的內容有關；其他的才是資料庫出錯，回 undefined */
 export const raised = (e: unknown): string | undefined => ((e as { code?: unknown })?.code === 'P0001' ? (e as Error).message : undefined);
-/** which 是我方訂單編號。外面送來、還沒和資料庫核對過的不能寫進來；綠界的原文也不行 */
+/** which 是我方訂單編號。外面送來、還沒和資料庫核對過的不能當成訂單編號寫進來（退款讀不到訂單時，寫明未核對、格式對的 id）；綠界的原文也不行 */
 export const note = (what: string, which: string, e: unknown) =>
   console.error('[pay]', what, which, e instanceof Unclear ? e.message : raised(e) ?? (e as { code?: unknown })?.code ?? (e as Error)?.name);
 

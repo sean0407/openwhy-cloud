@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { PATH } from '../pay/ecpay.ts';
 import { ALERT_URL, HOUR, MIN, PAY, check, type World } from './kit.ts';
-import { alertIn } from '../pay/kit.ts';
+import { alertIn, formTo } from '../pay/kit.ts';
 
 const OFF = Object.fromEntries(Object.keys(PAY).filter((k) => k.startsWith('ECPAY_')).map((k) => [k, undefined]));
 const alertLines = (w: World) => w.logs().split('\n').filter((l) => l.startsWith('[alert]'));
@@ -69,3 +69,67 @@ check('必要設定缺了：排程通知缺哪個名稱，不丟錯', async (w) 
   assert.equal(w.alerts.length, 1);
   assert.match(w.alerts[0]!.body, /ANTHROPIC_API_KEY/);
 }, { env: { ALERT_URL, ANTHROPIC_API_KEY: undefined } });
+
+// ── 通知的順序 ──
+/** 直接放卡住的訂單進資料庫：n 張，最早的卡最久。bad＝授權單號不符 */
+async function pile(w: World, name: string, n: number, days: number, bad = false) {
+  await w.root.begin(async (tx) => {
+    await tx`set local session_replication_role = replica`; // 只有這裡要跳過觸發器；檢查的是通知，不是訂單怎麼來的
+    for (let i = 0; i < n; i++) {
+      const at = new Date(w.now() - days * 24 * HOUR + i * MIN), no = `${name}${String(i).padStart(3, '0')}`;
+      await tx`insert into ow.orders (trade_no, status, ecpay_no, auth_no, paid_at, refund_at, auth_bad_at, tried_at, created_at)
+        values (${no}, 'refunding', ${`E${no}`}, ${bad ? '123456' : '654321'}, ${at}, ${at}, ${bad ? at : null}, ${new Date(w.now())}, ${at})`;
+    }
+  });
+}
+const listed = (w: World) => (JSON.parse(w.alerts.at(-1)!.body).text as string).split('\n').filter((l) => /^(auth|refund|invoice) /.test(l));
+check('卡住的超過 20 張：最多列 20 張、寫還有幾張；授權單號不符的排最前面，不被較舊的卡單擠掉', async (w) => {
+  await pile(w, 'OLD', 23, 9);
+  await pile(w, 'BAD', 2, 1, true);
+  await w.scheduled();
+  const lines = listed(w);
+  assert.equal(lines.length, 20);
+  assert.deepEqual(lines.slice(0, 2).map((l) => /BAD\d+/.exec(l)?.[0]).sort(), ['BAD000', 'BAD001']);
+  assert.deepEqual(lines.slice(2).map((l) => /OLD\d+/.exec(l)?.[0]), Array.from({ length: 18 }, (_, i) => `OLD${String(i).padStart(3, '0')}`), '其他的從卡最久的列起');
+  assert.match(w.alerts[0]!.body, /\b5 more/);
+  const [line = ''] = alertLines(w);
+  assert.ok(line.indexOf('BAD000') < line.indexOf('OLD000') && line.includes('BAD000'), '紀錄也一樣');
+}, { env: { ALERT_URL } });
+check('授權單號有問題的自己就超過 20 張：最新發現的先列，不被舊的擠掉', async (w) => {
+  await pile(w, 'OLD', 22, 9, true);
+  await pile(w, 'NEW', 1, 1, true);
+  await w.scheduled();
+  const lines = listed(w);
+  assert.equal(lines.length, 20);
+  assert.match(lines[0]!, /NEW000/);
+}, { env: { ALERT_URL } });
+
+// ── 和付款無關的設定寫錯 ──
+const LIMIT = { SPEND_PER_ACCOUNT_DAY_MICROS: 'three' };
+for (const [name, env] of [['SPEND_PER_ACCOUNT_DAY_MICROS', LIMIT], ['SPEND_GLOBAL_DAY_MICROS', { SPEND_GLOBAL_DAY_MICROS: '0' }], ['ANTHROPIC_API_KEY', { ANTHROPIC_API_KEY: undefined }], ['GOOGLE_CLIENT_SECRET', { GOOGLE_CLIENT_SECRET: ' ' }], ['START_LIMIT', { START_LIMIT: undefined }]] as const)
+  check(`${name} 不對：收款排程照跑，仍要通知是哪個設定；卡住的訂單也照列`, async (w) => {
+    const swept = async () => (await w.root`select swept_at from ow.pay_state`)[0]?.swept_at as Date | null | undefined;
+    await pile(w, 'OLD', 1, 9);
+    await w.scheduled();
+    assert.equal((await swept())?.getTime(), w.now(), '排程要跑完');
+    assert.equal(w.alerts.length, 1);
+    assert.ok(w.alerts[0]!.body.includes(name) && w.alerts[0]!.body.includes('OLD000'), w.alerts[0]!.body);
+    assert.equal((await w.api('GET', '/v1/me', null)).status, 503, '網站還是停的');
+  }, { env: { ALERT_URL, ...env } });
+check('費用上限寫錯時，沒收到通知的付款照樣由排程補上', async (w) => {
+  const p = await w.signIn();
+  await w.scheduled();
+  const page = await w.buy(p), f = formTo(page.html, /AioCheckOut/), t = w.ec.checkout(f.action, f.fields);
+  w.ec.pay(t);
+  Object.assign(w.env, LIMIT);
+  w.time.advance(11 * MIN);
+  await w.scheduled();
+  assert.equal((await w.order(t)).status, 'paid');
+});
+for (const [name, value] of [['DATABASE_URL', 'not a url'], ['ENVIRONMENT', undefined]] as const)
+  check(`付款也要用的 ${name} 不對：排程不碰訂單、不連綠界，只通知`, async (w) => {
+    await w.scheduled();
+    assert.deepEqual([w.ec.calls.length, w.alerts.length], [0, 1]);
+    assert.ok(w.alerts[0]!.body.includes(name));
+    assert.equal((await w.root`select swept_at from ow.pay_state`)[0]?.swept_at ?? null, null);
+  }, { env: { ALERT_URL, [name]: value } });

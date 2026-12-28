@@ -61,10 +61,10 @@ check('扣場還沒寫進資料庫就按退款：先叫帳號物件補寫，用�
   assert.equal((await w.root`select 1 from ow.credits where delta < 0`).length, 0, '還沒寫進去');
   w.time.advance(11 * MIN);
   const { form, lang } = formTo(html, '/pay/buy').fields;
-  // 舊的資料庫連線隔一下才會再試；還沒寫進去之前是 503、什麼都不動
+  // 物件自己的連線最多隔半秒才會再試；還沒寫進去之前是 503、什麼都不動
   const order = (await w.order(t)).id;
   let page = { status: 503 };
-  for (let i = 0; page.status === 503 && i < 40; i++, await sleep(250)) page = await b.submit({ action: '/pay/refund', method: 'post', names: [], html: '', fields: { form: form!, lang: lang!, order } });
+  for (const end = Date.now() + 5000; page.status === 503 && Date.now() < end; await sleep(250)) page = await b.submit({ action: '/pay/refund', method: 'post', names: [], html: '', fields: { form: form!, lang: lang!, order } });
   assert.equal(page.status, 409);
   assert.deepEqual([(await w.order(t)).status, t.refunded, await w.left(p)], ['paid', 0, 0]);
 });
