@@ -2,20 +2,24 @@
 // @ts-ignore 沒有引入 Cloudflare 的全域型別；這個模組只有 Workers 裡有
 import { DurableObject } from 'cloudflare:workers';
 import postgres from 'postgres';
-import { createAuth, objects, type AuthEnv } from './auth/index.ts';
-import { UUID, deadline, json, limit, readObject } from './auth/common.ts';
-import { ApiError, CALL_MS, MAX_TOKENS, SPEND_GLOBAL_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS, type Auth, type ErrorBody, type Kind, type Quota } from './contract.ts';
-import { createPay, payConfig, type PayEnv } from './pay/index.ts';
+import { createAuth, objects, session, type AuthEnv } from './auth/index.ts';
+import { UUID, deadline, json, limit, readObject, type Ctx } from './auth/common.ts';
+import { ApiError, CALL_MS, MAX_TOKENS, SPEND_GLOBAL_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS, type Auth, type ErrorBody, type Grant, type Kind, type Quota } from './contract.ts';
+import { createPay, payConfig, type PayEnv, type Swept } from './pay/index.ts';
+import { makeLane, no, type Reply } from './quota/common.ts';
 import { makeAccount, makeQuota, makeSite, type AccountObject, type SiteObject, type Store } from './quota/index.ts';
 import { makeMessages } from './relay/index.ts';
 
-type Watcher = {
+/** 入口自己加在帳號物件上的 */
+type Extra = {
+  /** 認人和找場次一趟做完 */
+  admit(hashed: string, interview: string): Promise<Reply<Grant>>;
   /** 等到帳號停用或刪除（true）；那一題結算了或放太久就是 false */
   watch(interview: string, call: string): Promise<boolean>;
 };
-type Namespace<T> = { idFromName(name: string): unknown; get(id: any): T };
+type Namespace<T> = { idFromName(name: string): unknown; get(id: any, options?: { locationHint: string }): T };
 type Env = Omit<AuthEnv, 'quota' | 'ACCOUNTS'> & Omit<PayEnv, 'identify' | 'quota'> & {
-  ACCOUNTS: Namespace<InstanceType<typeof objects.ACCOUNTS> & AccountObject & Watcher>;
+  ACCOUNTS: Namespace<InstanceType<typeof objects.ACCOUNTS> & AccountObject & Extra>;
   SITE: Namespace<SiteObject>;
   START_LIMIT: { limit(o: { key: string }): Promise<{ success: boolean }> };
   ANTHROPIC_API_KEY: string;
@@ -27,58 +31,81 @@ type Context = { waitUntil(work: Promise<unknown>): void };
 
 // ── 設定 ──
 const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
-/** 開發環境可以連這台電腦；其他只收 Neon 的連線池，而且一定要加密 */
-function databaseOk(env: Env, value: unknown): boolean {
+/** null＝可以用；不然是寫在名稱後面的原因，沒有固定原因的是空字串。開發環境可以連這台電腦；其他只收 Neon 的連線池，而且一定要加密 */
+function flaw(env: Env, value: unknown): '' | ' (channel_binding)' | null {
   const v = text(value), url = URL.canParse(v) ? new URL(v) : null;
-  if (!url || !/^postgres(ql)?:$/.test(url.protocol) || url.searchParams.has('host')) return false; // host 參數會蓋過網址上的主機
-  return env.ENVIRONMENT === 'development' || (/^[\w-]+-pooler(\.[\w-]+)*\.neon\.tech$/.test(url.hostname) && url.searchParams.getAll('sslmode').join() === 'require');
+  if (!url || !/^postgres(ql)?:$/.test(url.protocol) || url.searchParams.has('host')) return ''; // host 參數會蓋過網址上的主機
+  if (env.ENVIRONMENT !== 'development' && !(/^[\w-]+-pooler(\.[\w-]+)*\.neon\.tech$/.test(url.hostname) && url.searchParams.getAll('sslmode').join() === 'require')) return '';
+  // Workers 裡拿不到伺服器憑證，require 一定連不上。Neon 後台複製的網址就帶著它
+  const binding = url.searchParams.getAll('channel_binding');
+  return binding.length === 0 || (binding.length === 1 && ['prefer', 'disable'].includes(binding[0]!)) ? null : ' (channel_binding)';
 }
 /** 沒寫是預設；寫錯是 null，不能當成沒有上限 */
 function micros(value: unknown, usual: number): number | null {
   const v = text(value), n = Number(v);
   return v === '' ? usual : /^[1-9]\d*$/.test(v) && Number.isSafeInteger(n) ? n : null;
 }
-/** 缺了或寫錯的必要設定，只有名稱 */
-function problems(env: Env): string[] {
-  const ok: Record<string, boolean> = {
+/** 缺了或寫錯的必要設定：只有名稱與固定的原因。paying：付款也要用的都對，排程可以跑 */
+function problems(env: Env): { bad: string[]; paying: boolean } {
+  const database = flaw(env, env.DATABASE_URL), ok: Record<string, boolean> = {
     ENVIRONMENT: ['development', 'staging', 'production'].includes(env.ENVIRONMENT ?? ''),
-    DATABASE_URL: databaseOk(env, env.DATABASE_URL),
+    DATABASE_URL: database === null,
     SPEND_PER_ACCOUNT_DAY_MICROS: micros(env.SPEND_PER_ACCOUNT_DAY_MICROS, 1) !== null,
     SPEND_GLOBAL_DAY_MICROS: micros(env.SPEND_GLOBAL_DAY_MICROS, 1) !== null,
   };
   for (const name of ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'ANTHROPIC_API_KEY', 'ADMIN_KEY'] as const) ok[name] = text(env[name]) !== '';
   for (const name of ['ACCOUNTS', 'SIGNINS', 'SITE', 'START_LIMIT'] as const) ok[name] = !!env[name];
-  return Object.keys(ok).filter((name) => !ok[name]);
+  const bad = Object.keys(ok).filter((name) => !ok[name]).map((name) => (name === 'DATABASE_URL' ? name + database : name));
+  return { bad, paying: ok.ENVIRONMENT! && ok.DATABASE_URL! };
 }
-const complain = (names: string[]) => { if (names.length) console.error('[config]', names.join(' ')); };
+/** 付款的設定哪裡不對；沒開放付款不算 */
+function payProblems(env: Env): string[] {
+  try { payConfig(payEnv(env)); } catch (e) {
+    const { message } = e as Error; // 只有名稱，沒有值
+    return [message.startsWith('PAY_DATABASE_URL') ? message + (flaw(env, env.PAY_DATABASE_URL) ?? '') : message];
+  }
+  return [];
+}
+const complain = (bad: string[]) => { if (bad.length) console.error('[config]', bad.join(', ')); };
 
 // ── 接起來 ──
 /** 代理出過錯就不能再用，所以每次都重拿 */
 const accountAt = (env: Env, id: string) => env.ACCOUNTS.get(env.ACCOUNTS.idFromName(id));
-const siteAt = (env: Env) => env.SITE.get(env.SITE.idFromName('all'));
+/** 位置只有第一次建立時有用，但不知道哪一次是，所以每次都帶 */
+const siteAt = (env: Env) => env.SITE.get(env.SITE.idFromName('all'), { locationHint: 'apac' });
 const clockOf = (env: Env) => env.deps?.now ?? Date.now;
 const fetchOf = (env: Env): typeof fetch => env.deps?.fetch ?? ((...a) => fetch(...a));
 const authEnv = (env: Env): AuthEnv => ({ ...env, quota: (id) => accountAt(env, id) });
 /** 不合的 PAY_DATABASE_URL 當作沒有：只關付款，名稱由付款模組寫進紀錄 */
 const payEnv = (env: Env): PayEnv => ({
-  ...env, PAY_DATABASE_URL: databaseOk(env, env.PAY_DATABASE_URL) ? env.PAY_DATABASE_URL : undefined,
+  ...env, PAY_DATABASE_URL: flaw(env, env.PAY_DATABASE_URL) === null ? env.PAY_DATABASE_URL : undefined,
   identify: (request) => createAuth(authEnv(env)).auth.identify(request), quota: (id) => accountAt(env, id),
 });
-/** 物件自己留著用的一條連線，閒置就關。對方不出聲時由 query_timeout 換掉，不然會一直卡著 */
+/** 物件自己留著用的一條連線，閒置就關。連不上約 3 秒放棄；backoff 固定，恢復後才馬上能用。連上了不出聲由 query_timeout 換掉，不然會一直卡著 */
 const connect = (env: Env) => postgres(env.DATABASE_URL, {
-  max: 1, prepare: false, fetch_types: false, idle_timeout: 1, connect_timeout: 10, query_timeout: 10, cancel_timeout: 2, onnotice: () => {},
+  max: 1, prepare: false, fetch_types: false, idle_timeout: 1, connect_timeout: 3, backoff: 0.5, query_timeout: 10, cancel_timeout: 2, onnotice: () => {},
 });
 
 // ── 持久物件 ──
 const AGAIN_MS = 60_000;
+/** 物件的儲存，鬧鐘只能提早。登入與場次共用一個鬧鐘，讀和設中間可能插進另一邊，所以「讀、比、設」排隊做 */
+function sharing(storage: any): Store & Ctx['storage'] {
+  const lane = makeLane();
+  return {
+    get: (key: string) => storage.get(key), put: (...a: unknown[]) => storage.put(...a), delete: (keys: any) => storage.delete(keys), list: (o: unknown) => storage.list(o),
+    getAlarm: () => storage.getAlarm(),
+    setAlarm: (at: number) => lane(async () => {
+      const set = await storage.getAlarm();
+      if (set === null || set > at) await storage.setAlarm(at);
+    }),
+    deleteAlarm: async () => {}, // 可能是另一邊的，不刪
+  };
+}
 /** 同時做完全部，各自接住錯誤；有一個出錯就 60 秒內再響一次。平台只重試幾次就放棄，所以不丟錯 */
 async function ring(store: Store, now: () => number, jobs: (() => Promise<unknown>)[]) {
   const done = await Promise.allSettled(jobs.map(async (job) => job()));
   if (done.every((d) => d.status === 'fulfilled')) return;
-  try {
-    const at = now() + AGAIN_MS, set = await store.getAlarm();
-    if (set === null || set > at) await store.setAlarm(at); // 和模組共用，只提早
-  } catch { /* 儲存整個壞了；下一次有人用到這個物件時會再排 */ }
+  try { await store.setAlarm(now() + AGAIN_MS); } catch { /* 儲存整個壞了；下一次有人用到這個物件時會再排 */ }
 }
 /** 跨物件只叫得到原型上的方法，所以一個一個接出去 */
 function expose(outer: { prototype: any }, part: string, names: string[]) {
@@ -90,18 +117,18 @@ const methods = (half: { prototype: object }) => Object.getOwnPropertyNames(half
 export class Accounts extends DurableObject {
   login: InstanceType<typeof objects.ACCOUNTS>;
   quota: AccountObject;
-  store: Store;
+  store: ReturnType<typeof sharing>;
   now: () => number;
   /** 正在轉送的題，鍵是題號 */
   watching = new Map<string, (off: boolean) => void>();
   constructor(ctx: any, env: Env) {
     super(ctx, env);
-    this.store = ctx.storage;
+    this.store = sharing(ctx.storage);
     this.now = clockOf(env);
-    this.login = new objects.ACCOUNTS(ctx, authEnv(env));
+    this.login = new objects.ACCOUNTS({ storage: this.store, waitUntil: (p) => ctx.waitUntil(p), blockConcurrencyWhile: (work) => ctx.blockConcurrencyWhile(work) }, authEnv(env));
     const site: SiteObject = { flush: () => siteAt(env).flush(), reserve: (...a) => siteAt(env).reserve(...a), settle: (...a) => siteAt(env).settle(...a) };
     this.quota = makeAccount({
-      id: ctx.id.name, store: ctx.storage, sql: connect(env), now: this.now, perAccountMicros: micros(env.SPEND_PER_ACCOUNT_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS) ?? 0,
+      id: ctx.id.name, store: this.store, sql: connect(env), now: this.now, perAccountMicros: micros(env.SPEND_PER_ACCOUNT_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS) ?? 0,
       site,
     });
   }
@@ -111,6 +138,13 @@ export class Accounts extends DurableObject {
     const done = this.quota.setState(state);
     if (state !== 'active') for (const wake of [...this.watching.values()]) wake(true);
     await done;
+  }
+
+  /** 只查記憶體。登入那一半沒過就不看場次 */
+  async admit(hashed: string, interview: string): Promise<Reply<Grant>> {
+    const who = await this.login.identify(hashed);
+    if ('error' in who) return no(who.error);
+    return who.value ? this.quota.grant(interview) : no('signed_out');
   }
 
   async watch(interview: string, call: string): Promise<boolean> {
@@ -148,7 +182,7 @@ export class Signins extends DurableObject {
   now: () => number;
   constructor(ctx: any, env: Env) {
     super(ctx, env);
-    this.store = ctx.storage;
+    this.store = sharing(ctx.storage);
     this.now = clockOf(env);
     this.login = new objects.SIGNINS(ctx, authEnv(env));
   }
@@ -163,7 +197,7 @@ export class Site extends DurableObject {
   now: () => number;
   constructor(ctx: any, env: Env) {
     super(ctx, env);
-    this.store = ctx.storage;
+    this.store = sharing(ctx.storage);
     this.now = clockOf(env);
     this.site = makeSite({ store: ctx.storage, sql: connect(env), now: this.now, globalMicros: micros(env.SPEND_GLOBAL_DAY_MICROS, SPEND_GLOBAL_DAY_MICROS) ?? 0 });
   }
@@ -197,8 +231,14 @@ function messages(env: Env, ctx: Context, auth: Auth, quota: Quota, request: Req
       } catch { await new Promise((ok) => { setTimeout(ok, 1000); }); }
     }
   }
+  /** 借場次的遠端呼叫（重試、錯誤代碼都一樣），只是叫的是連認人一起做的那一個 */
+  async function admit(r: Request): Promise<Grant> {
+    const { id, hashed } = session(r);
+    const quota = makeQuota((account) => ({ grant: (i: string) => accountAt(env, account).admit(hashed, i) }) as AccountObject);
+    return limit(deadline(), quota.grant({ id, email: '' }, interview));
+  }
   return makeMessages({
-    auth, now: clockOf(env), apiKey: env.ANTHROPIC_API_KEY, waitUntil: (p) => ctx.waitUntil(p),
+    auth, admit, now: clockOf(env), apiKey: env.ANTHROPIC_API_KEY, waitUntil: (p) => ctx.waitUntil(p),
     fetch: (r) => { held.push(r); return fetchOf(env)(r); },
     quota: {
       ...quota,
@@ -226,7 +266,7 @@ async function tooFast(env: Env, request: Request): Promise<boolean> {
 }
 
 async function route(request: Request, env: Env, ctx: Context): Promise<Response> {
-  const bad = problems(env);
+  const { bad } = problems(env);
   if (bad.length) {
     complain(bad);
     throw new ApiError('unavailable');
@@ -236,7 +276,10 @@ async function route(request: Request, env: Env, ctx: Context): Promise<Response
     if (path === 'GET /v1/auth/start' && await tooFast(env, request)) throw new ApiError('too_fast', undefined, 60);
     return createAuth(authEnv(env)).handle(request);
   }
-  if (/^(\/v1)?\/pay(\/.*)?$/.test(pathname)) return createPay(payEnv(env)).handle(request);
+  if (/^(\/v1)?\/pay(\/.*)?$/.test(pathname)) {
+    complain(payProblems(env));
+    return createPay(payEnv(env)).handle(request);
+  }
   const [, given = '', rest = ''] = /^\/v1\/interviews\/([^/]+)(\/end|\/messages)?$/.exec(pathname) ?? [], id = given.toLowerCase();
   const action = `${request.method} ${rest}`;
   if (UUID.test(id) && ['PUT ', 'POST /end', 'POST /messages'].includes(action)) return interviews(env, ctx, request, id, action);
@@ -246,21 +289,24 @@ async function route(request: Request, env: Env, ctx: Context): Promise<Response
 // ── 排程 ──
 /** 一次最多列幾張，免得通知太長送不出去 */
 const LISTED = 20;
-/** 要通知的事：種類、訂單編號、時間、設定名稱，沒有別的 */
-async function troubles(env: Env, bad: string[]): Promise<string[]> {
-  if (bad.length) return [`config: ${bad.join(' ')}`];
-  const pay = payEnv(env), found: string[] = [];
-  try { payConfig(pay); } catch (e) { found.push(`config: ${(e as Error).message}`); } // 訊息只有名稱
-  const { done, stuck } = await createPay(pay).sweep();
-  if (!done) found.push('payment sweep did not finish');
+/** 授權單號有問題的要人動手，排最前面、最近發現的先；其他的從卡最久的起 */
+const urgent = (a: Swept['stuck'][number], b: Swept['stuck'][number]) =>
+  Number(b.kind === 'auth') - Number(a.kind === 'auth') || (a.kind === 'auth' ? b.since.getTime() - a.since.getTime() : a.since.getTime() - b.since.getTime());
+/** 收款排程，回傳要通知的事：種類、訂單編號、時間，沒有別的 */
+async function sweep(env: Env): Promise<string[]> {
+  const { done, stuck } = await createPay(payEnv(env)).sweep(), found = done ? [] : ['payment sweep did not finish'];
+  stuck.sort(urgent);
   found.push(...stuck.slice(0, LISTED).map((s) => `${s.kind} ${s.trade_no} since ${s.since.toISOString()}`));
   if (stuck.length > LISTED) found.push(`and ${stuck.length - LISTED} more`);
   return found;
 }
 async function tick(env: Env) {
-  const bad = problems(env), url = text(env.ALERT_URL), usable = URL.canParse(url) && new URL(url).protocol === 'https:';
+  const { bad, paying } = problems(env), url = text(env.ALERT_URL), usable = URL.canParse(url) && new URL(url).protocol === 'https:';
+  if (paying) bad.push(...payProblems(env));
   complain(url && !usable ? [...bad, 'ALERT_URL'] : bad);
-  const found = await troubles(env, bad).catch((e: unknown) => [`error: ${e instanceof Error ? e.name : typeof e}`]);
+  const found = bad.length ? [`config: ${bad.join(', ')}`] : [];
+  // 和付款無關的設定不對時，已經付的錢還是要有人補
+  if (paying) found.push(...await sweep(env).catch((e: unknown) => [`error: ${e instanceof Error ? e.name : typeof e}`]));
   if (!found.length) return;
   console.error('[alert]', found.join('; '));
   if (!usable) return;

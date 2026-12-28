@@ -20,7 +20,8 @@ function parse(token: string): { id: string; hashed: string } | null {
   const id = token.split('.')[0]!;
   return UUID.test(id) ? { id, hashed: hash(token) } : null;
 }
-function session(request: Request) {
+/** 請求帶的憑證；沒帶或格式不對丟 signed_out */
+export function session(request: Request) {
   const s = parse(bearer(request));
   if (!s) throw new ApiError('signed_out');
   return s;

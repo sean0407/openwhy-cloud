@@ -34,11 +34,13 @@ async function read(request: Request, most: number): Promise<string> {
   return Buffer.concat(parts).toString('utf8');
 }
 
-/** 要用到才連線；Workers 的連線不能留給下一個請求，用完一定要 end */
+/** 要用到才連線；Workers 的連線不能留給下一個請求，用完一定要 end。連不上約 3 秒放棄，連上了不出聲約 10 秒 */
 function connect(url: string) {
   let sql: postgres.Sql | undefined;
   return {
-    as: (me: string): Tx => (run) => transact(sql ??= postgres(url, { max: 1, prepare: false, fetch_types: false, connect_timeout: 10, onnotice: () => {} }), me, run),
+    as: (me: string): Tx => (run) => transact(sql ??= postgres(url, {
+      max: 1, prepare: false, fetch_types: false, connect_timeout: 3, backoff: 0.5, query_timeout: 10, cancel_timeout: 2, onnotice: () => {},
+    }), me, run),
     end: async () => { await sql?.end({ timeout: 5 }).catch(() => {}); },
   };
 }
