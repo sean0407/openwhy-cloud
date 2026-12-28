@@ -40,7 +40,7 @@ export async function payUrl(db: Database) {
 }
 
 // ── Durable Object 的替身 ──
-type Room = { binding: string; name: string; data: Map<string, unknown>; alarm: number | null; live?: { object: any; ready: Promise<unknown> } };
+type Room = { binding: string; name: string; data: Map<string, unknown>; alarm: number | null; live?: { object: any; ready: Promise<unknown>; over: boolean } };
 const CLASSES = { ACCOUNTS: 'Accounts', SIGNINS: 'Signins', SITE: 'Site' } as const;
 export type Binding = keyof typeof CLASSES;
 /** 一次跨物件呼叫。start、end 是事件的先後編號，不是時間；還沒回來的 end 是 Infinity */
@@ -62,7 +62,7 @@ function durable(entry: Entry, env: Env, now: () => number) {
   } = { storage: () => {}, alarm: () => {} };
   const calls: Call[] = [], placed: { binding: string; options: unknown }[] = [];
   let events = 0;
-  function storage(room: Room) {
+  function storage(room: Room, live: { over: boolean }) {
     const shared = room.binding === 'ACCOUNTS';
     const touch = async (key: string, write: boolean) => {
       if (shared && write && !/^[aq]:/.test(key)) problems.push(`帳號物件的儲存鍵要是 a: 或 q: 開頭：${key}`);
@@ -70,7 +70,7 @@ function durable(entry: Entry, env: Env, now: () => number) {
       if (wait) await wait;
     };
     const keys = (k: string | string[]) => [k].flat();
-    return {
+    const all = {
       async get(k: string | string[]) {
         for (const x of keys(k)) await touch(x, false);
         return Array.isArray(k) ? new Map(k.filter((x) => room.data.has(x)).map((x) => [x, structuredClone(room.data.get(x))])) : structuredClone(room.data.get(k));
@@ -98,14 +98,17 @@ function durable(entry: Entry, env: Env, now: () => number) {
       },
       async deleteAlarm() { if (shared && room.alarm !== null) problems.push('刪掉帳號物件的鬧鐘'); room.alarm = null; },
     };
+    // 物件當掉之後：之前送出的寫入算數，之後的不算；等它們的人都不會再往下做
+    const never = new Promise<never>(() => {});
+    return Object.fromEntries(Object.entries(all).map(([name, op]) => [name, (...a: unknown[]) => (live.over ? never : (op as (...a: unknown[]) => Promise<unknown>)(...a).then((v) => (live.over ? never : v)))])) as unknown as typeof all;
   }
   function wake(room: Room) {
     if (room.live) return room.live;
-    const live: NonNullable<Room['live']> = { object: undefined, ready: Promise.resolve() };
+    const live: NonNullable<Room['live']> = { object: undefined, ready: Promise.resolve(), over: false };
     room.live = live;
     let building = true;
     const ctx = {
-      id: { name: room.name, toString: () => createHash('sha256').update(`${room.binding}:${room.name}`).digest('hex') }, storage: storage(room),
+      id: { name: room.name, toString: () => createHash('sha256').update(`${room.binding}:${room.name}`).digest('hex') }, storage: storage(room, live),
       waitUntil(p: Promise<unknown>) { const job: Promise<unknown> = Promise.resolve(p).catch(() => {}).finally(() => background.delete(job)); background.add(job); },
       blockConcurrencyWhile<T>(work: () => Promise<T>) {
         if (!building) problems.push('建構之後還用 blockConcurrencyWhile：會擋住停用與刪除的通知');
@@ -153,6 +156,15 @@ function durable(entry: Entry, env: Env, now: () => number) {
     problems, hook, at, calls, placed,
     /** 現在是第幾個事件 */
     mark: () => ++events,
+    /** 寫下這種鍵的那一步一做完，物件就當掉：同一步送出的都算數，再晚的都沒有。回傳等到當掉 */
+    crashAfter(room: Room, key: RegExp) {
+      const { promise, resolve } = Promise.withResolvers<void>(), before = hook.storage;
+      hook.storage = (r, k) => {
+        if (r === room && key.test(k)) { hook.storage = before; queueMicrotask(() => { this.breakCalls(room); resolve(); }); }
+        return before(r, k);
+      };
+      return promise;
+    },
     call: (binding: Binding, name: string) => stub(at(binding, name)),
     rooms: () => [...rooms.values()],
     /** 所有物件的記憶體都沒了，儲存與鬧鐘還在 */
@@ -168,6 +180,7 @@ function durable(entry: Entry, env: Env, now: () => number) {
     },
     /** 物件突然重開：記憶體沒了，還在等它回覆的呼叫全部出錯 */
     breakCalls(room: Room) {
+      if (room.live) room.live.over = true;
       delete room.live;
       for (const no of waiting.get(room) ?? []) no(new Error('Durable Object reset'));
     },

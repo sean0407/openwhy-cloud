@@ -76,6 +76,8 @@ export type Database = {
   settled(): Promise<void>;
   /** 每一段送往資料庫的資料隨機慢 0 到 ms 毫秒，用來打亂同時發生的事的先後 */
   jitter(ms: number): void;
+  /** 送到這種內容（查詢或參數）的連線從此不出聲：連著、收下、永遠不回。null＝之後的不再這樣，已經不出聲的還是不出聲 */
+  silence(match: RegExp | null): void;
   /** 接下來跳過 skip 條，再拒絕 n 條新連線：連線不足 */
   refuse(n: number, skip?: number): void;
   /**
@@ -111,7 +113,7 @@ export async function makeDatabase(): Promise<Database> {
   const root = open('postgres', c.rootPassword, 3), admin = open('ow_admin', c.adminPassword, 2);
   return {
     url: `postgres://ow_app:${c.appPassword}@${HOST}:${proxy.port}/${database}`,
-    appPassword: c.appPassword, root, admin, control: proxy.control, settled: proxy.settled, jitter: proxy.jitter, refuse: proxy.refuse, refusing: proxy.refusing, stallNext: proxy.stallNext, hangUp: proxy.hangUp, loseCommit: proxy.loseCommit, land: proxy.land, count: proxy.count, ok: proxy.ok,
+    appPassword: c.appPassword, root, admin, control: proxy.control, settled: proxy.settled, jitter: proxy.jitter, refuse: proxy.refuse, refusing: proxy.refusing, stallNext: proxy.stallNext, silence: proxy.silence, hangUp: proxy.hangUp, loseCommit: proxy.loseCommit, land: proxy.land, count: proxy.count, ok: proxy.ok,
     async close() {
       proxy.close();
       await Promise.all([root.end({ timeout: 2 }), admin.end({ timeout: 2 })]);
@@ -131,6 +133,7 @@ const tooMany = (() => {
 async function makeProxy(target: number) {
   let mode: 'ok' | 'error' | 'hang' = 'ok', calls = 0, slow = 0, settled = Promise.resolve();
   let refusing = 0, skipping = 0, stalling = false, losing = -1, polite = false, how: 'cut' | 'silent' | 'never' | 'held' = 'cut', peak = 0;
+  let silent: RegExp | null = null;
   let held: ((commit: boolean) => void) | undefined;
   const open = new Set<{ kill(): void; drain(): void }>();
   const server = createServer((client: Socket) => {
@@ -169,7 +172,8 @@ async function makeProxy(target: number) {
       if (holding) return; // 後端道別也傳不過去
       if (b[0] === 0x51 || b[0] === 0x50 || b[0] === 0x42) calls++; // Q、P、B 開頭才是查詢；連線、登入、道別不算
       if (stalling && (b[0] === 0x51 || b[0] === 0x50 || b[0] === 0x42)) { stalling = false; stuck = true; }
-      if (losing >= 0 && /commit/i.test(b.toString('latin1'))) lost = losing-- === 0;
+      if (silent && (b[0] === 0x51 || b[0] === 0x50 || b[0] === 0x42) && silent.test(b.toString('latin1'))) stuck = true;
+      if (losing >= 0 && /\bcommit\b/i.test(b.toString('latin1'))) lost = losing-- === 0;
       if (lost && how === 'never') { me.kill(); return; }
       if (lost && how === 'held') {
         lost = false;
@@ -206,6 +210,7 @@ async function makeProxy(target: number) {
     refuse: (n: number, skip = 0) => { refusing = n; skipping = skip; },
     refusing: () => refusing,
     stallNext: () => { stalling = true; },
+    silence: (match: RegExp | null) => { silent = match; },
     ok: () => mode === 'ok',
     loseCommit: (skip = 0, kind = 'cut' as typeof how) => { losing = skip; how = kind; },
     land: (commit: boolean) => { const go = held; held = undefined; go?.(commit); return !!go; },

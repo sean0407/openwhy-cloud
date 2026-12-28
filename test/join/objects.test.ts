@@ -191,7 +191,8 @@ for (const slow of [0, 1, 2]) {
   check(`登出和待辦同時設鬧鐘（第 ${slow + 1} 個讀到舊的）：留下較早的 10 秒那個`, async (w) => {
     const p = await w.signIn(), other = await w.signIn(p.user), id = await w.open(p, 'practice'), room = w.objects.at('ACCOUNTS', p.id);
     await w.settled();
-    room.alarm = null;
+    await w.objects.ring(room); // 之前設的響過了
+    assert.equal(room.alarm, null);
     w.db.control.mode('error');
     race(w, room, slow);
     const at = w.now();
@@ -203,7 +204,8 @@ for (const slow of [0, 1, 2]) {
     const p = await w.signIn(), other = await w.signIn(p.user), id = await w.open(p, 'practice'), room = w.objects.at('ACCOUNTS', p.id), ai = upstream();
     await w.answer(p, id);
     await w.settled();
-    room.alarm = null;
+    await w.objects.ring(room); // 之前設的響過了
+    assert.equal(room.alarm, null);
     w.answers.push(ai);
     race(w, room, slow);
     const at = w.now(), [, r] = await Promise.all([w.api('POST', '/v1/auth/logout', other.t), w.ask(p, id)]);
@@ -214,14 +216,42 @@ for (const slow of [0, 1, 2]) {
   });
 }
 
+// ── 待辦記下了就當掉 ──
+const crashes = {
+  '結束場次': ['q:o:', (w: World, p: Person, id: string) => w.api('POST', `/v1/interviews/${id}/end`, p.t)],
+  '開始回答': ['q:c:', (w: World, p: Person, id: string) => w.ask(p, id)],
+  '第一個字扣場': ['q:o:', (w: World, p: Person, id: string) => w.ask(p, id).then((r) => r.text())],
+  '登出': ['a:state', (w: World, p: Person) => w.api('POST', '/v1/auth/logout', p.t)],
+} as const;
+for (const [what, [key, act]] of Object.entries(crashes))
+  check(`${what}：剛記下來物件就當掉，鬧鐘一定已經設了；沒有人再用它也會補做`, async (w) => {
+    const p = await w.signIn();
+    await w.credits(p, 1);
+    const room = w.objects.at('ACCOUNTS', p.id), id = await w.open(p);
+    await w.begin(p, await w.open(p, 'practice')).then((r) => r.text());
+    await w.settled();
+    await w.objects.ring(room); // 之前設的響過了
+    assert.equal(room.alarm, null);
+    const crashed = w.objects.crashAfter(room, new RegExp(`^${key}`));
+    void act(w, p, id).catch(() => {});
+    await within(crashed, '當掉', 5000);
+    assert.ok(room.alarm !== null, '待辦在，鬧鐘不在');
+    w.time.advance(Math.max(0, room.alarm! - w.now()) + 1000);
+    for (let i = 0; i < 3 && room.alarm !== null; i++) { await w.objects.ring(room); w.time.advance(MIN); }
+    assert.deepEqual([...room.data.keys()].filter((k) => /^q:[oc]:/.test(k)), [], '都補完了');
+    if (what === '結束場次') assert.ok((await w.root`select ended_at from ow.interviews where id = ${id}`)[0]!.ended_at);
+    if (what === '第一個字扣場') assert.equal((await w.root`select 1 from ow.credits where interview_id = ${id}`).length, 1);
+    if (what === '登出') assert.equal((await w.root`select 1 from ow.logins where revoked_at is null`).length, 0);
+  });
+
 // ── 資料庫不出聲 ──
-check('場次的資料庫連線沒回應：約 10 秒後放手回 503，下一個請求照常', async (w) => {
+check('場次的資料庫連線沒回應：8 秒內放手回 503，下一個請求照常', async (w) => {
   const p = await w.signIn();
   await w.settled();
   w.db.stallNext();
   const t = Date.now();
   isCode(await w.api('PUT', `/v1/interviews/${randomUUID()}`, p.t, { kind: 'practice' }), 503, 'unavailable');
-  assert.ok(Date.now() - t < 14_000, `等了 ${Date.now() - t} 毫秒`);
+  assert.ok(Date.now() - t < 8000, `等了 ${Date.now() - t} 毫秒`);
   const again = Date.now();
   await w.open(p, 'practice');
   assert.ok(Date.now() - again < 5000, `下一個等了 ${Date.now() - again} 毫秒`);
