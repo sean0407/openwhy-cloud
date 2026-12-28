@@ -26,7 +26,7 @@ const HELP = `用法：node scripts/ops.ts <指令>
   account <帳號編號｜訂單編號｜Email>　　orders <同上>
 查詢
   ai-cost <從> <到>（YYYY-MM-DD，最多 92 天）　　status　　stuck　　log [筆數，最多 500]
-會改資料的，都要 --reason <代碼>；先看會改什麼，確定後同一行加 --yes
+會改資料的，都要 --reason <代碼>；先看會改什麼，確定後同一行加 --yes。預覽會說是哪個網站、哪個資料庫
   refund <訂單編號>
   account-stop｜account-start <帳號編號｜訂單編號>
   ai stop｜start　　signup stop｜start
@@ -46,6 +46,7 @@ const MESSAGES: Record<string, string> = {
   refund_state: '這張訂單現在的狀態不能這樣做。', refund_late: '已經超過付款後 7 天。', refund_used: '這一場已經用掉了。', refund_open: '有場次還在進行，或剛結束不到 10 分鐘，之後再試。',
   refund_busy: '5 分鐘內剛送出過，等有結果再處理。', auth_state: '這張訂單的授權單號不能改。', auth_taken: '這個授權單號已經在別張訂單上。',
   invoice_busy: '5 分鐘內剛送出過發票，等有結果再處理。', invoice_state: '這張發票現在的狀態不能這樣做。', pay_mismatch: '內容和訂單對不上。', ops_run: '這一次的紀錄不能用了，請重新執行。',
+  wrong_site: '設定配錯了，這個網站用的不是這個資料庫。資料庫沒有改。', site_unchecked: '確認不到網站用的是不是這個資料庫：密鑰不對、網站是舊版，或網站現在不能用。資料庫沒有改，好了再執行同一行。',
   flush_failed: '網站沒有確認扣場都寫好了，所以什麼都沒改。稍後再執行同一行。', unavailable: '資料庫連不上或出錯。',
 };
 const STATUS: Record<string, string> = { pending: '待付款', paid: '已付款', failed: '付款失敗', expired: '已逾時', refunding: '退款處理中', refunded: '已退款' };
@@ -78,13 +79,17 @@ const ORDER = /^OW[0-9A-F]{18}$/, ACCOUNT = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]
 type Plan = { action: string; target: string | null } & (
   /** 只查：回傳要印的 */
   | { look: (q: Query, run: string) => Promise<string[]>; change?: undefined }
-  /** 會改資料的。look 說現在的樣子（找不到就沒有，原因由 change 說），to 是會改成什麼；change 只碰資料庫，沒有 reload 的要在同一個交易記好 done */
+  /** 會改資料的。look 說現在的樣子（找不到就沒有，原因由 change 說），to 是會改成什麼；change 只碰資料庫，沒有 reload 也沒有 late 的要在同一個交易記好 done */
   | {
     look: (q: Query, run: string) => Promise<string[]>; to: string; change: (q: Query, run: string, reason: string | null) => Promise<Row | undefined>;
     /** 先請網站把這張訂單的帳號的扣場寫好 */
     flush?: true;
     /** 改好之後要網站重讀的路徑；網站說好了才算做完 */
     reload?: (changed: Row | undefined) => string;
+    /** 只碰資料庫，不必確認網站 */
+    offline?: true;
+    /** 有這個的是緊急停止：確認不到網站也照做。內容是設定沒配錯的話，最晚什麼時候生效 */
+    late?: string;
     done?: string;
   });
 
@@ -96,7 +101,7 @@ function plan([what, ...a]: string[], reveal: boolean): Plan | null {
   /** 在同一個交易記 done；記不到就整個取消 */
   const seal = async (q: Query, run: string) => { if ((await q("select ow.ops_end($1, 'done') as ok", [run]))[0]!.ok !== true) throw new Error('already ended'); return undefined; };
   const hand = (to: string, call: string, params: unknown[]): Plan => ({
-    action: what!, target: x, look: orders, to, change: async (q, run, reason) => { await q(`select ow.${call}`, [x, ...params, reason]); return seal(q, run); },
+    action: what!, target: x, look: orders, to, offline: true, change: async (q, run, reason) => { await q(`select ow.${call}`, [x, ...params, reason]); return seal(q, run); },
   });
   switch (what) {
     case 'account': return n !== 1 ? null : { action: what + full, target: x, look: account };
@@ -122,6 +127,7 @@ function plan([what, ...a]: string[], reveal: boolean): Plan | null {
       return n !== 1 || !(ORDER.test(x) || ACCOUNT.test(x)) ? null : {
         action: active ? 'account.start' : 'account.stop', target: x, look: account, to: active ? '恢復；本人要重新登入' : '停用：馬上不能用，資料不刪',
         change: async (q, run) => (await q('select ow.ops_set_account($1, $2, $3) as id', [run, x, active]))[0], reload: (r) => `/v1/admin/accounts/${r!.id}/reload`,
+        ...(!active && { late: '登入、換新、開新的場、付款馬上擋下；已經登入、場次開著的最晚 15 分鐘' }),
       };
     }
     case 'ai': case 'signup': {
@@ -129,8 +135,9 @@ function plan([what, ...a]: string[], reveal: boolean): Plan | null {
       return n !== 1 || (!stop && x !== 'start') ? null : {
         action: `${what}.${x}`, target: what, to: switched(stop), done: `${what}：${switched(stop)}`,
         look: async (q, run) => (await q('select * from ow.ops_status($1)', [run])).filter((r) => r.name === what).map((r) => `${what} 現在：${switched(r.stopped)}`),
-        change: async (q, run) => { await q('select ow.ops_switch($1, $2, $3)', [run, what, stop]); return what === 'signup' ? seal(q, run) : undefined; },
+        change: async (q, run) => { await q('select ow.ops_switch($1, $2, $3)', [run, what, stop]); return what === 'signup' && !stop ? seal(q, run) : undefined; },
         ...(what === 'ai' && { reload: () => '/v1/admin/site/reload' }),
+        ...(stop && { late: what === 'ai' ? '約 10 分鐘後網站自己會重讀，那時停止' : '新的註冊馬上擋下' }),
       };
     }
     case 'close-refund': return n !== 2 || !ORDER.test(x) || (y !== 'refunded' && y !== 'not-refunded') ? null
@@ -166,16 +173,19 @@ function read(args: string[]): { p: Plan; yes: boolean; reason: string | null; t
 const codeIn = (e: unknown) => { const { code, message } = (e ?? {}) as { code?: unknown; message?: string }; return code === 'P0001' && Object.hasOwn(MESSAGES, message ?? '') ? message! : null; };
 const UNDO = new Error('undo');
 
-export async function ops(args: string[], { on, admin, say: print }: { on: Db; admin: (path: string) => Promise<number>; say: (line: string) => void }): Promise<number> {
+export async function ops(args: string[], { on, admin, say: print, where }: { on: Db; admin: (path: string) => Promise<number>; say: (line: string) => void; where: { site: string; database: string } }): Promise<number> {
   // Email 是別人填的：控制字元會改到終端機的畫面，換成空白
   const say = (line: string) => print(line.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' '));
   const asked = read(args);
   if (!asked) { say(HELP); return 2; }
   const { p, yes, reason, ticket } = asked;
+  const places = () => say(`網站：${where.site}｜資料庫：${where.database}`);
+  const urgent = () => { if (p.action === 'ai.stop') say('急著停 AI 的話，到 Anthropic 後台停用金鑰。'); };
   const refuse = (code: string) => {
     say(`沒有做：${MESSAGES[code]}`);
     if (code === 'reason_code') say(`這個指令用 --reason 加下面其中一個：${codes(REASONS[p.action] ?? LOOK)}`);
-    if (code === 'unavailable' && p.action === 'ai.stop') say('急著停 AI 的話，到 Anthropic 後台停用金鑰。');
+    if (code === 'wrong_site' || code === 'site_unchecked') places();
+    if (code === 'unavailable' || code === 'wrong_site') urgent();
     return 1;
   };
   let run: string;
@@ -199,12 +209,18 @@ export async function ops(args: string[], { on, admin, say: print }: { on: Db; a
       if (p.change) await on.tx(async (q) => { await p.change(q, run, reason); throw UNDO; }).catch((e: unknown) => { if (e !== UNDO && !(block = codeIn(e))) throw e; });
       // 先記到結果才印：看過什麼一定查得到
       await end(block ?? (p.change ? 'preview' : 'done'));
+      if (p.change) places();
       for (const l of lines.length || block ? lines : ['沒有資料。']) say(l);
       if (block) return refuse(block);
       if (p.change) { say(`會改成：${p.to}`); say('還沒有做。確定的話，同一行加上 --yes 再執行一次。'); }
       return 0;
     } catch (e) { return stop(codeIn(e) ?? 'unavailable'); }
   }
+
+  // 配錯環境時，網站的 flush、reload 照樣說好，其實什麼都沒發生：先問它的資料庫裡有沒有剛剛那一筆
+  const check = `/v1/admin/runs/${run}/check`, first = p.offline ? 204 : await site(check), sure = first === 204;
+  if (first === 409) return stop('wrong_site');
+  if (!sure && !p.late) return stop('site_unchecked');
 
   if (p.flush) {
     try {
@@ -222,11 +238,12 @@ export async function ops(args: string[], { on, admin, say: print }: { on: Db; a
   try { changed = await on.tx((q) => p.change(q, run, reason)); } catch (e) {
     const code = codeIn(e);
     if (code) return stop(code);
-    // 斷線或資料庫出錯，可能已經提交了。要網站重讀的還沒有記結果，問不出來，但重做不會多改
-    if (p.reload) {
+    // 斷線或資料庫出錯，可能已經提交了。這幾個還沒有記結果，問不出來，但重做不會多改
+    if (p.reload || p.late) {
       await end('unavailable').catch(() => {});
       say('不確定有沒有改好：和資料庫的連線出錯。請再執行同一行，重做不會多改。');
-      return refuseHint();
+      urgent();
+      return 1;
     }
     try { if (!(await end('unavailable'))) return finished('這個指令做完了。中間斷線過，已經向資料庫確認。'); } catch {
       say('不確定有沒有做完：連線中斷，也問不到結果。先不要重做，用 log 看這一次的結果，再用 orders 或 status 看現在的狀態。');
@@ -234,22 +251,34 @@ export async function ops(args: string[], { on, admin, say: print }: { on: Db; a
     }
     return refuse('unavailable');
   }
-  if (!p.reload) return finished('這個指令做完了。');
-  if (await site(p.reload(changed)) !== 204) {
+  if (!p.reload && !p.late) return finished('這個指令做完了。');
+  const heard = !p.reload || await site(p.reload(changed)) === 204;
+  if (!sure) {
+    // 配錯的網站也會說重讀好了，所以再確認一次才算
+    const again = heard ? await site(check) : 0;
+    if (again !== 204) {
+      await end(again === 409 ? 'wrong_site' : 'site_unchecked').catch(() => {});
+      if (again === 409) {
+        say(`設定配錯了：資料庫 ${where.database} 已經改了，但網站 ${where.site} 用的是另一個資料庫，沒有停止。`);
+        say('先把設定改成要停的那個環境，再執行同一行。改到不該停的資料庫，就用它自己環境的設定執行對應的 start。');
+      } else {
+        say(`資料庫 ${where.database} 已經改好，但網站沒有確認（${where.site}）。`);
+        say(`設定沒有配錯的話：${p.late}。請再執行同一行，直到網站確認；重做不會多改。`);
+      }
+      urgent();
+      return 1;
+    }
+  } else if (!heard) {
     await end('reload_failed').catch(() => {});
     say('資料庫改好了，但網站沒有確認，所以還沒生效，請再執行同一行。');
-    return refuseHint();
+    urgent();
+    return 1;
   }
   try { await end('done'); } catch {
     say('已經生效，但結果沒有記到。請再執行同一行補記，重做不會多改。');
     return 1;
   }
-  return finished('這個指令做完了，網站已經確認。');
-
-  function refuseHint() {
-    if (p.action === 'ai.stop') say('一直不成功又急著停 AI 的話，到 Anthropic 後台停用金鑰。');
-    return 1;
-  }
+  return finished(p.reload ? '這個指令做完了，網站已經確認。' : '這個指令做完了。');
 }
 
 // ── 連線 ──
@@ -263,7 +292,7 @@ const FIT = `select not (r.rolsuper or r.rolinherit or r.rolcreaterole or r.rolc
 /** 每個交易都先切成 ow_ops。不是這台電腦的一定加密，而且驗證憑證與主機名稱；網址裡寫什麼都一樣 */
 export async function openDb(url: string): Promise<Db> {
   const u = new URL(url);
-  if (!u.hostname || !u.username || u.searchParams.has('host')) throw new Error('bad url'); // host 參數會蓋過網址上的主機；沒寫的會改用別的環境變數
+  if (!u.hostname || !u.username || u.pathname.length < 2 || ['host', 'dbname'].some((k) => u.searchParams.has(k))) throw new Error('bad url'); // 這兩個參數會蓋過網址上的主機與資料庫，和印出來的不同；沒寫的會改用別的環境變數
   const sql = postgres(url, {
     max: 1, prepare: false, fetch_types: false, connect_timeout: 10, query_timeout: 30, onnotice: () => {},
     ...(!LOCAL.test(u.hostname) && { ssl: { rejectUnauthorized: true } }),
@@ -283,6 +312,8 @@ export async function openDb(url: string): Promise<Db> {
 
 if (import.meta.main) {
   const env = (name: string) => process.env[name]?.trim() ?? '';
+  /** 只拿主機與名稱來印；寫錯的在連線之前就會擋下 */
+  const place = (name: string) => (URL.canParse(env(name)) ? new URL(env(name)) : null);
   let opening: Promise<Db> | undefined;
   /** 用到才連線：打錯的指令不碰資料庫，設定不齊也不連 */
   const open = () => opening ??= (async () => {
@@ -293,7 +324,8 @@ if (import.meta.main) {
     try { return await openDb(env('OPS_DATABASE_URL')); } catch (e) { console.error('OPS_DATABASE_URL 連不上、憑證不對，或這個登入不是只屬於 ow_ops。'); throw e; }
   })();
   process.exitCode = await ops(process.argv.slice(2), {
-    say: (l) => console.log(l), on: { tx: async (run) => (await open()).tx(run), end: async () => {} },
+    say: (l) => console.log(l), where: { site: place('OPS_SITE_URL')?.host ?? '', database: `${place('OPS_DATABASE_URL')?.host}${place('OPS_DATABASE_URL')?.pathname}` },
+    on: { tx: async (run) => (await open()).tx(run), end: async () => {} },
     async admin(path) {
       const r = await fetch(new URL(env('OPS_SITE_URL')).origin + path, { method: 'POST', headers: { authorization: `Bearer ${env('OPS_ADMIN_KEY')}` }, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
       r.body?.cancel().catch(() => {});

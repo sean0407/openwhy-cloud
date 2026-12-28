@@ -4,6 +4,7 @@ import { DurableObject } from 'cloudflare:workers';
 import postgres from 'postgres';
 import { createAuth, objects, session, type AuthEnv } from './auth/index.ts';
 import { BACKGROUND_MS, UUID, bearer, deadline, empty, json, limit, readObject, same, type Ctx } from './auth/common.ts';
+import { Db } from './auth/db.ts';
 import { ApiError, CALL_MS, MAX_TOKENS, SPEND_GLOBAL_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS, type Auth, type ErrorBody, type Grant, type Kind, type Quota } from './contract.ts';
 import { createPay, payConfig, type PayEnv, type Swept } from './pay/index.ts';
 import { no, transact, type Reply } from './quota/common.ts';
@@ -282,13 +283,21 @@ async function interviews(env: Env, ctx: Context, request: Request, id: string, 
   return json({ id, kind, state: 'open', charged });
 }
 
-/** 管理用的兩條：account 有值是補寫那個帳號的扣場，沒有就是重讀 AI 的停止開關。不對的一律 404，不透露有這條路 */
-async function manage(env: Env, request: Request, account: string | undefined, by: number): Promise<Response> {
-  const id = account?.toLowerCase();
+/** 營運工具用的三條：重讀 AI 的停止開關、補寫一個帳號的扣場、這個資料庫裡有沒有這一次營運動作。不對的一律 404，不透露有這條路 */
+const ADMIN = /^\/v1\/admin\/(?:site\/reload|accounts\/([^/]+)\/flush|runs\/([^/]+)\/check)$/;
+async function manage(env: Env, request: Request, [, account, run]: RegExpExecArray, by: number): Promise<Response> {
+  const id = (account ?? run)?.toLowerCase();
   if (request.method !== 'POST' || !same(bearer(request), env.ADMIN_KEY!) || (id !== undefined && !UUID.test(id))) throw new ApiError('not_found');
-  const done = id === undefined ? (await limit(by, siteAt(env).reload())).ok : await limit(by + 500, accountAt(env, id).flush(by)) === true;
-  if (!done) throw new ApiError('unavailable');
+  if (id === undefined) {
+    if (!(await limit(by, siteAt(env).reload())).ok) throw new ApiError('unavailable');
+  } else if (account) {
+    if (await limit(by + 500, accountAt(env, id).flush(by)) !== true) throw new ApiError('unavailable');
+  } else if (!await runOpen(env, id, by)) throw new ApiError('conflict');
   return empty();
+}
+async function runOpen(env: Env, run: string, by: number): Promise<boolean> {
+  const db = new Db(authEnv(env), 1, 1);
+  try { return await db.run(null, by, async (tx) => (await tx`select ow.run_open(${run}) as yes`)[0]!.yes === true); } finally { await db.close(); }
 }
 
 /** 限制器自己壞掉時照常放行：登入模組還有自己的名額 */
@@ -312,8 +321,8 @@ async function route(request: Request, env: Env, ctx: Context): Promise<Response
     complain(payProblems(env));
     return createPay({ ...payEnv(env), waitUntil: (p) => ctx.waitUntil(p) }).handle(request, by);
   }
-  const admin = /^\/v1\/admin\/(?:accounts\/([^/]+)\/flush|site\/reload)$/.exec(pathname);
-  if (admin) return manage(env, request, admin[1], by);
+  const admin = ADMIN.exec(pathname);
+  if (admin) return manage(env, request, admin, by);
   const [, given = '', rest = ''] = /^\/v1\/interviews\/([^/]+)(\/end|\/messages)?$/.exec(pathname) ?? [], id = given.toLowerCase();
   const action = `${request.method} ${rest}`;
   if (UUID.test(id) && ['PUT ', 'POST /end', 'POST /messages'].includes(action)) return interviews(env, ctx, request, id, action, by);

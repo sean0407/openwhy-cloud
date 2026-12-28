@@ -65,4 +65,4 @@ end $$;
 drop function ow.ops_use;
 drop table ow.ops_log, ow.ops_switches;
 drop function ow.ops_begin, ow.ops_end, ow.ops_account, ow.ops_orders, ow.ops_ai_cost, ow.ops_status, ow.ops_history, ow.ops_refund, ow.ops_set_account, ow.ops_switch,
-  ow.ops_accounts_of, ow.ops_target, ow.ops_mask, ow.ops_keep, ow.ops_ticket, ow.ops_reasons, ow.ops_reason_text, ow.switch_on, ow.pay_refund_why, ow.pay_refund_go;
+  ow.ops_accounts_of, ow.ops_target, ow.ops_mask, ow.ops_keep, ow.ops_ticket, ow.ops_reasons, ow.ops_reason_text, ow.switch_on, ow.run_open, ow.pay_refund_why, ow.pay_refund_go;

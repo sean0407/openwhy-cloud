@@ -1,6 +1,6 @@
 // 全站共用的那一個 Durable Object：今天全站的費用與在途的預扣。
 import { CALL_MS, SPEND_GLOBAL_DAY_MICROS } from '../contract.ts';
-import { DB_WAIT_MS, dayOf, dueDay, no, ok, RETRY_MS, transact, within, type Bill, type Common, type SiteObject } from './common.ts';
+import { DB_WAIT_MS, dayOf, dueDay, no, ok, RETRY_MS, SWITCH_WAIT_MS, transact, upTo, within, type Bill, type Common, type SiteObject } from './common.ts';
 
 type Reserved = { at: number; micros: number; day: string };
 type Today = { day: string; micros: number };
@@ -45,7 +45,7 @@ export function makeSite({ store, sql, now, globalMicros = SPEND_GLOBAL_DAY_MICR
     on = value;
     await store.put('ai', value);
   }
-  /** 從來沒讀到過才用；失敗了由鬧鐘或下一次請求再試 */
+  /** 從來沒讀到過才用，同時來的共用一次；失敗了由鬧鐘或下一次請求再試 */
   const learn = () => learning ??= (async () => {
     await store.setAlarm(now() + RETRY_MS);
     if (aiOn) await look(aiOn);
@@ -70,12 +70,15 @@ export function makeSite({ store, sql, now, globalMicros = SPEND_GLOBAL_DAY_MICR
     writes.push(store.put(`d:${key}`, micros), store.put('today', t));
   }
 
-  // 下面兩個方法從檢查到寫入之間都沒有 await：別的請求插不進來，儲存也是一次寫完
+  // reserve 和 settle 從檢查到寫入之間都沒有 await：別的請求插不進來，儲存也是一次寫完
   return {
     async reserve(key, micros) {
       await boot();
       if (!today) void load();
-      if (on === null) void learn();
+      if (on === null) {
+        const first = learn();
+        if (today) await upTo(Date.now() + SWITCH_WAIT_MS, first); // 今天的費用還沒算好就不必等，反正不放行
+      }
       if (on === false) return no('ai_stopped');
       if (!today || on === null) return no('unavailable');
       const writes: Promise<unknown>[] = [], at = now();

@@ -23,7 +23,7 @@ export type Checked = {
 export interface Auth {
   /** 只查記憶體狀態，不查資料庫 */
   identify(request: Request): Promise<Account | null>;
-  /** 從資料庫重讀停用與登入狀態；資料庫連不上丟 ApiError('unavailable') */
+  /** 從資料庫重讀停用與登入狀態；資料庫連不上，或場次那一半還沒收到，丟 ApiError('unavailable') */
   reload(accountId: string): Promise<void>;
 }
 

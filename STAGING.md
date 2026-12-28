@@ -81,8 +81,8 @@ npx --yes neon@9.25.0 connection-string --project-id <專案編號> | node scrip
    ```
 
    角色一樣只能用 SQL 建。代號只能用英數字、`-`、`_`，會永久留在操作紀錄，不要用 Email。
-2. 在自己的電腦設 `OPS_DATABASE_URL`（這個登入）、`OPS_SITE_URL`（`$STAGING_URL`）、`OPS_ADMIN_KEY`（和 Worker 的 `ADMIN_KEY` 一樣），執行 `node scripts/ops.ts status`。不加參數會印用法。
-3. 沒設定付款時這裡不跑排程，所以不會每 10 分鐘重讀停止開關。`ai stop` 說「還沒生效」時一定要再執行同一行。
+2. 在自己的電腦設 `OPS_DATABASE_URL`（這個登入）、`OPS_SITE_URL`（`$STAGING_URL`）、`OPS_ADMIN_KEY`（和 Worker 的 `ADMIN_KEY` 一樣），執行 `node scripts/ops.ts status`。不加參數會印用法。三個都要是測試環境的；會改資料的指令加 `--yes` 後會先請網站確認是同一個資料庫，配錯就不做（`wrong_site`）。
+3. 沒設定付款時這裡不跑排程，所以不會每 10 分鐘重讀停止開關。`ai stop` 說「還沒生效」或「網站沒有確認」時一定要再執行同一行，工具說的約 10 分鐘在這裡不算數。
 
 還原：`drop role <英文代號>`。有操作紀錄之後，`db/rollback/0003_ops.sql` 會拒絕執行。
 

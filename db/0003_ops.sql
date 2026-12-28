@@ -65,6 +65,10 @@ insert into ow.ops_switches (name, stopped) values ('ai', false), ('signup', fal
 alter table ow.ops_switches enable row level security;
 create function ow.switch_on(p_name text) returns boolean language sql stable security definer set search_path = pg_catalog, pg_temp as $$
   select coalesce((select not stopped from ow.ops_switches where name = p_name), false) $$;
+-- 網站用來確認工具連的是同一個資料庫：這裡有這一次的開頭、10 分鐘內、還沒有結果。run 是剛剛隨機產生的，別的資料庫不會有
+create function ow.run_open(p_run uuid) returns boolean language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+  select exists (select 1 from ow.ops_log where run = p_run and code is null and at >= clock_timestamp() - interval '10 minutes')
+    and not exists (select 1 from ow.ops_log where run = p_run and code is not null) $$;
 
 -- 找到或建立 Google 使用者的帳號。停用的也會回傳，由呼叫的人看 disabled_at 拒絕。先看有沒有帳號，再看開關：停止註冊時舊的人照常
 create or replace function ow.sign_in(p_google_sub text, p_email text)
@@ -280,6 +284,6 @@ end $$;
 
 -- ── 權限 ──
 revoke all on all functions in schema ow from public;
-grant execute on function ow.switch_on(text) to ow_app;
+grant execute on function ow.switch_on(text), ow.run_open(uuid) to ow_app;
 grant execute on function ow.ops_begin(text, text, text, text), ow.ops_end(uuid, text), ow.ops_account(uuid, text), ow.ops_orders(uuid, text), ow.ops_ai_cost(uuid, date, date), ow.ops_status(uuid),
   ow.ops_history(uuid, integer), ow.ops_refund(uuid, text), ow.ops_set_account(uuid, text, boolean), ow.ops_switch(uuid, text, boolean) to ow_ops;
