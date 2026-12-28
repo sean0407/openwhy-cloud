@@ -137,7 +137,7 @@ function plan([what, ...a]: string[], reveal: boolean): Plan | null {
         look: async (q, run) => (await q('select * from ow.ops_status($1)', [run])).filter((r) => r.name === what).map((r) => `${what} 現在：${switched(r.stopped)}`),
         change: async (q, run) => { await q('select ow.ops_switch($1, $2, $3)', [run, what, stop]); return what === 'signup' && !stop ? seal(q, run) : undefined; },
         ...(what === 'ai' && { reload: () => '/v1/admin/site/reload' }),
-        ...(stop && { late: what === 'ai' ? '約 10 分鐘後網站自己會重讀，那時停止' : '新的註冊馬上擋下' }),
+        ...(stop && { late: what === 'ai' ? '網站連得到資料庫的話，約 10 分鐘後自己會重讀，那時停止；連不到就不會停' : '新的註冊馬上擋下' }),
       };
     }
     case 'close-refund': return n !== 2 || !ORDER.test(x) || (y !== 'refunded' && y !== 'not-refunded') ? null
