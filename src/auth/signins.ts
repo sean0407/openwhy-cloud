@@ -53,14 +53,14 @@ export class Signins {
       if (until <= this.#now() || await this.#ctx.storage.get(used)) throw new ApiError('bad_request');
       const cut = await this.#ctx.storage.get<Cut>(this.#cutKey(user.sub));
       if (cut && at < cut.at) throw new ApiError('bad_request'); // 同一毫秒算之後
+      const set = await this.#ctx.storage.getAlarm();
       // 從這裡到寫入中間不等待，同時來的才數得準。正在換的不作廢也不算
       const old = [...this.#mine.get(user.sub) ?? []].filter((key) => !this.#busy.has(key)).slice(0, 1 - MAX_MINE);
       if (this.#codes - old.length >= MAX_CODES) throw new ApiError('unavailable');
       const code = secret(), key = `c:${hash(code)}`, entry: Code = { ...user, challenge, until: this.#now() + CODE_MS, n: this.#n++ };
       const dropped = old.map((k) => this.#drop(user.sub, k));
       this.#add(user.sub, key);
-      await Promise.all([...dropped, this.#ctx.storage.put({ [key]: entry, [used]: { until } })]);
-      await this.#arm(Math.min(entry.until, until));
+      await Promise.all([...dropped, this.#ctx.storage.put({ [key]: entry, [used]: { until } }), this.#arm(Math.min(entry.until, until), set)]);
       return code;
     }));
   }
@@ -94,16 +94,16 @@ export class Signins {
   /** 刪除或停用：在這之前開始的登入都不算；還沒用和正在換的登入碼連個資一起清掉 */
   cut(sub: string) {
     return answer(async () => {
-      const at = this.#now(), cut: Cut = { at, until: at + AUTH_STATE_MS };
-      await this.#ctx.storage.put({ [this.#cutKey(sub)]: cut });
-      await this.#arm(cut.until);
+      const set = await this.#ctx.storage.getAlarm(), at = this.#now(), cut: Cut = { at, until: at + AUTH_STATE_MS };
+      await Promise.all([this.#ctx.storage.put({ [this.#cutKey(sub)]: cut }), this.#arm(cut.until, set)]);
       await Promise.all([...this.#mine.get(sub) ?? []].map((key) => this.#drop(sub, key)));
     });
   }
 
   /** 自己接住錯誤，沒清完的下一次再清 */
   async alarm() {
-    await this.#arm(await this.#sweep().catch(() => 0)).catch(() => {});
+    const until = await this.#sweep().catch(() => 0);
+    await this.#arm(until, await this.#ctx.storage.getAlarm()).catch(() => {});
   }
 
   /** 清掉過期的，回傳最早什麼時候還有要清的 */
@@ -161,10 +161,10 @@ export class Signins {
     }
   }
 
-  /** 一定隔 30 秒以上才響，兩次之間也就至少隔這麼久 */
-  async #arm(until: number) {
+  /** 一定隔 30 秒以上才響，兩次之間也就至少隔這麼久。set＝先讀好的鬧鐘：要和寫入同一步送出，這裡不能等待 */
+  async #arm(until: number, set: number | null) {
     if (until === Infinity) return;
-    const at = Math.max(until, this.#now() + SWEEP_GAP_MS), set = await this.#ctx.storage.getAlarm();
+    const at = Math.max(until, this.#now() + SWEEP_GAP_MS);
     if (set === null || set > at) await this.#ctx.storage.setAlarm(at);
   }
 }

@@ -3,7 +3,7 @@
 // 儲存只用一個鍵 a:state；鬧鐘只提早，不刪不延後（和扣場那一半共用）。
 import { randomUUID } from 'node:crypto';
 import { ApiError, REFRESH_MS, type Account } from '../contract.ts';
-import { answer, clockOf, deadline, hash, limit, same, secret, signins, type AccountState, type AuthEnv, type Ctx } from './common.ts';
+import { BACKGROUND_MS, answer, clockOf, deadline, hash, limit, same, secret, signins, type AccountState, type AuthEnv, type Ctx } from './common.ts';
 import { Db, isGone, type Tx } from './db.ts';
 import type { Ticket } from './signins.ts';
 
@@ -105,7 +105,7 @@ export class AccountHalf {
         return { family: row.family as string, reused: false };
       }).catch((e) => { throw isGone(e) ? new ApiError('signed_out') : e; });
       if (reused) {
-        await this.#leave(family);
+        await this.#leave(family, await this.#ctx.storage.getAlarm());
         await this.#writeOut(by).catch(() => {}); // 鬧鐘會補
       }
       // 等資料庫的時候可能已經登出；剛新增的那一筆由登出的補寫作廢
@@ -117,9 +117,9 @@ export class AccountHalf {
   /** 立即失效，不排隊也不等資料庫；寫不成由鬧鐘補 */
   logout(access: string) {
     return answer(async () => {
-      const who = this.#who(access);
+      const set = await this.#ctx.storage.getAlarm(), who = this.#who(access);
       if (!who) throw new ApiError('signed_out');
-      await this.#leave(who.family);
+      await this.#leave(who.family, set);
       const by = deadline();
       this.#ctx.waitUntil(this.#queue(by, () => this.#writeOut(by)).catch(() => {}));
       return null;
@@ -163,8 +163,8 @@ export class AccountHalf {
   /** 自己接住錯誤並排好下一次：外層不會替這一半重試 */
   async alarm() {
     if (!this.#s.sync && !this.#s.out.length) return;
-    await this.#arm().catch(() => {});
-    const by = deadline();
+    await this.#arm(await this.#ctx.storage.getAlarm()).catch(() => {});
+    const by = deadline(BACKGROUND_MS);
     await this.#queue(by, async () => {
       await this.#writeOut(by).catch(() => {});
       if (this.#s.sync) await this.#apply(by, await this.#read(by));
@@ -203,11 +203,11 @@ export class AccountHalf {
     return next;
   }
 
-  async #leave(family: string) {
+  /** set＝這一步開始前讀到的鬧鐘。待辦和鬧鐘同一步送出，中間不等待：隔開的話，剛好當掉就會待辦在、鬧鐘不在 */
+  async #leave(family: string, set: number | null) {
     delete this.#s.devices[family];
     this.#s.out.push(family);
-    await this.#arm();
-    await this.#save();
+    await Promise.all([this.#save(), this.#arm(set)]);
   }
 
   async #writeOut(by: number) {
@@ -225,9 +225,9 @@ export class AccountHalf {
   }
 
   async #owe(id: string) {
+    const set = await this.#ctx.storage.getAlarm();
     Object.assign(this.#s, { id, sync: true });
-    await this.#arm();
-    await this.#save();
+    await Promise.all([this.#save(), this.#arm(set)]); // 同一步，理由同 #leave
   }
 
   async #suspect(doubt: boolean) {
@@ -271,8 +271,8 @@ export class AccountHalf {
     else await this.#ctx.storage.delete(KEY);
   }
 
-  async #arm() {
-    const at = this.#now() + RETRY_MS, set = await this.#ctx.storage.getAlarm();
+  async #arm(set: number | null) {
+    const at = this.#now() + RETRY_MS;
     if (set === null || set > at) await this.#ctx.storage.setAlarm(at);
   }
 }

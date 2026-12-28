@@ -6,7 +6,7 @@ import { createAuth, objects, session, type AuthEnv } from './auth/index.ts';
 import { UUID, deadline, json, limit, readObject, type Ctx } from './auth/common.ts';
 import { ApiError, CALL_MS, MAX_TOKENS, SPEND_GLOBAL_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS, type Auth, type ErrorBody, type Grant, type Kind, type Quota } from './contract.ts';
 import { createPay, payConfig, type PayEnv, type Swept } from './pay/index.ts';
-import { makeLane, no, type Reply } from './quota/common.ts';
+import { no, type Reply } from './quota/common.ts';
 import { makeAccount, makeQuota, makeSite, type AccountObject, type SiteObject, type Store } from './quota/index.ts';
 import { makeMessages } from './relay/index.ts';
 
@@ -79,30 +79,42 @@ const authEnv = (env: Env): AuthEnv => ({ ...env, quota: (id) => accountAt(env, 
 /** 不合的 PAY_DATABASE_URL 當作沒有：只關付款，名稱由付款模組寫進紀錄 */
 const payEnv = (env: Env): PayEnv => ({
   ...env, PAY_DATABASE_URL: flaw(env, env.PAY_DATABASE_URL) === null ? env.PAY_DATABASE_URL : undefined,
-  identify: (request) => createAuth(authEnv(env)).auth.identify(request), quota: (id) => accountAt(env, id),
+  identify: (request, by) => createAuth(authEnv(env)).identify(request, by), quota: (id) => accountAt(env, id),
 });
-/** 物件自己留著用的一條連線，閒置就關。連不上約 3 秒放棄；backoff 固定，恢復後才馬上能用。連上了不出聲由 query_timeout 換掉，不然會一直卡著 */
-const connect = (env: Env) => postgres(env.DATABASE_URL, {
-  max: 1, prepare: false, fetch_types: false, idle_timeout: 1, connect_timeout: 3, backoff: 0.5, query_timeout: 10, cancel_timeout: 2, onnotice: () => {},
+/** 物件自己留著用的一條連線，閒置就關。連不上約 3 秒放棄；backoff 固定，恢復後才馬上能用。連上了不出聲由 query_timeout 換掉，不然會一直卡著：
+ * 有人在等的（帳號物件）加起來要比 8 秒短 */
+const connect = (env: Env, query_timeout: number, cancel_timeout: number) => postgres(env.DATABASE_URL, {
+  max: 1, prepare: false, fetch_types: false, idle_timeout: 1, connect_timeout: 3, backoff: 0.5, query_timeout, cancel_timeout, onnotice: () => {},
 });
 
 // ── 持久物件 ──
 const AGAIN_MS = 60_000;
-/** 物件的儲存，鬧鐘只能提早。登入與場次共用一個鬧鐘，讀和設中間可能插進另一邊，所以「讀、比、設」排隊做 */
-function sharing(storage: any): Store & Ctx['storage'] {
-  const lane = makeLane();
+/** 物件的儲存，鬧鐘只能提早。鬧鐘的時間在建構時讀進記憶體，之後同一步比完就設：不會插進另一邊，和待辦的寫入中間也沒有空隙。
+ * 一個物件只能有這一份，不可以繞過它直接設鬧鐘 */
+function sharing(ctx: any): Store & Ctx['storage'] & { rang(): void } {
+  const { storage } = ctx;
+  let set: number | null = null;
+  void ctx.blockConcurrencyWhile(async () => { set = await storage.getAlarm(); });
   return {
+    /** 響了，平台已經清掉 */
+    rang() { set = null; },
     get: (key: string) => storage.get(key), put: (...a: unknown[]) => storage.put(...a), delete: (keys: any) => storage.delete(keys), list: (o: unknown) => storage.list(o),
-    getAlarm: () => storage.getAlarm(),
-    setAlarm: (at: number) => lane(async () => {
-      const set = await storage.getAlarm();
-      if (set === null || set > at) await storage.setAlarm(at);
-    }),
+    getAlarm: async () => set,
+    async setAlarm(at: number) {
+      if (set !== null && set <= at) return;
+      set = at;
+      try { await storage.setAlarm(at); } catch (e) {
+        if (set === at) set = null; // 沒設成，下一次才會再設
+        throw e;
+      }
+    },
     deleteAlarm: async () => {}, // 可能是另一邊的，不刪
   };
 }
-/** 同時做完全部，各自接住錯誤；有一個出錯就 60 秒內再響一次。平台只重試幾次就放棄，所以不丟錯 */
-async function ring(store: Store, now: () => number, jobs: (() => Promise<unknown>)[]) {
+const half = (ctx: any, storage: Ctx['storage']): Ctx => ({ storage, waitUntil: (p) => ctx.waitUntil(p), blockConcurrencyWhile: (work) => ctx.blockConcurrencyWhile(work) });
+/** 鬧鐘響了：同時做完全部，各自接住錯誤；有一個出錯就 60 秒內再響一次。平台只重試幾次就放棄，所以不丟錯 */
+async function ring(store: ReturnType<typeof sharing>, now: () => number, jobs: (() => Promise<unknown>)[]) {
+  store.rang();
   const done = await Promise.allSettled(jobs.map(async (job) => job()));
   if (done.every((d) => d.status === 'fulfilled')) return;
   try { await store.setAlarm(now() + AGAIN_MS); } catch { /* 儲存整個壞了；下一次有人用到這個物件時會再排 */ }
@@ -123,12 +135,12 @@ export class Accounts extends DurableObject {
   watching = new Map<string, (off: boolean) => void>();
   constructor(ctx: any, env: Env) {
     super(ctx, env);
-    this.store = sharing(ctx.storage);
+    this.store = sharing(ctx);
     this.now = clockOf(env);
-    this.login = new objects.ACCOUNTS({ storage: this.store, waitUntil: (p) => ctx.waitUntil(p), blockConcurrencyWhile: (work) => ctx.blockConcurrencyWhile(work) }, authEnv(env));
+    this.login = new objects.ACCOUNTS(half(ctx, this.store), authEnv(env));
     const site: SiteObject = { flush: () => siteAt(env).flush(), reserve: (...a) => siteAt(env).reserve(...a), settle: (...a) => siteAt(env).settle(...a) };
     this.quota = makeAccount({
-      id: ctx.id.name, store: this.store, sql: connect(env), now: this.now, perAccountMicros: micros(env.SPEND_PER_ACCOUNT_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS) ?? 0,
+      id: ctx.id.name, store: this.store, sql: connect(env, 5, 1), now: this.now, perAccountMicros: micros(env.SPEND_PER_ACCOUNT_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS) ?? 0,
       site,
     });
   }
@@ -178,13 +190,13 @@ expose(Accounts, 'quota', ['flush', 'open', 'grant', 'allow', 'firstText', 'end'
 /** 還沒換的登入碼，全站一個 */
 export class Signins extends DurableObject {
   login: InstanceType<typeof objects.SIGNINS>;
-  store: Store;
+  store: ReturnType<typeof sharing>;
   now: () => number;
   constructor(ctx: any, env: Env) {
     super(ctx, env);
-    this.store = sharing(ctx.storage);
+    this.store = sharing(ctx);
     this.now = clockOf(env);
-    this.login = new objects.SIGNINS(ctx, authEnv(env));
+    this.login = new objects.SIGNINS(half(ctx, this.store), authEnv(env));
   }
   async alarm() { await ring(this.store, this.now, [() => this.login.alarm()]); }
 }
@@ -193,13 +205,13 @@ expose(Signins, 'login', methods(objects.SIGNINS));
 /** 全站今天的費用，全站一個 */
 export class Site extends DurableObject {
   site: SiteObject;
-  store: Store;
+  store: ReturnType<typeof sharing>;
   now: () => number;
   constructor(ctx: any, env: Env) {
     super(ctx, env);
-    this.store = sharing(ctx.storage);
+    this.store = sharing(ctx);
     this.now = clockOf(env);
-    this.site = makeSite({ store: ctx.storage, sql: connect(env), now: this.now, globalMicros: micros(env.SPEND_GLOBAL_DAY_MICROS, SPEND_GLOBAL_DAY_MICROS) ?? 0 });
+    this.site = makeSite({ store: this.store, sql: connect(env, 10, 2), now: this.now, globalMicros: micros(env.SPEND_GLOBAL_DAY_MICROS, SPEND_GLOBAL_DAY_MICROS) ?? 0 });
   }
   async alarm() { await ring(this.store, this.now, [() => this.site.flush()]); }
 }
@@ -214,13 +226,13 @@ function failure(e: unknown): Response {
 }
 
 /** 轉送一題。帳號停用或刪除時當作 App 斷線：帳號物件讓這一題等在那裡，被叫醒就中止 */
-function messages(env: Env, ctx: Context, auth: Auth, quota: Quota, request: Request, interview: string): Promise<Response> {
+async function messages(env: Env, ctx: Context, auth: Auth, quota: Quota, request: Request, interview: string, by: number): Promise<Response> {
   const stop = new AbortController(), leave = () => stop.abort();
   if (request.signal.aborted) leave();
   request.signal.addEventListener('abort', leave, { once: true });
   const mine = new Request(request, { signal: stop.signal });
   // 帶中止訊號的 Request 沒人握著就會被回收，訊號也跟著斷；結算時才放掉
-  let held: Request[] = [request, mine], over = false;
+  let held: Request[] = [request, mine], over = false, sent = false;
 
   /** 不擋送出，也不丟錯。等待斷了（物件重開）就重等，不中止回答 */
   async function watch(account: string, call: string) {
@@ -234,38 +246,45 @@ function messages(env: Env, ctx: Context, auth: Auth, quota: Quota, request: Req
   /** 借場次的遠端呼叫（重試、錯誤代碼都一樣），只是叫的是連認人一起做的那一個 */
   async function admit(r: Request): Promise<Grant> {
     const { id, hashed } = session(r);
-    const quota = makeQuota((account) => ({ grant: (i: string) => accountAt(env, account).admit(hashed, i) }) as AccountObject);
-    return limit(deadline(), quota.grant({ id, email: '' }, interview));
+    const quota = makeQuota((account) => ({ grant: (i: string) => accountAt(env, account).admit(hashed, i) }) as AccountObject, by);
+    return quota.grant({ id, email: '' }, interview);
   }
-  return makeMessages({
+  const answer = makeMessages({
     auth, admit, now: clockOf(env), apiKey: env.ANTHROPIC_API_KEY, waitUntil: (p) => ctx.waitUntil(p),
-    fetch: (r) => { held.push(r); return fetchOf(env)(r); },
+    fetch: (r) => { sent = true; held.push(r); return fetchOf(env)(r); },
     quota: {
       ...quota,
       allow(g, call, reserve) { void watch(g.account, call); return quota.allow(g, call, reserve); },
       settle(g, call, usage, texted) { over = true; held = []; return quota.settle(g, call, usage, texted); },
     },
   })(mine, interview);
+  // 時限只算到送往 AI 為止。到了還沒送就當作斷線：之後才通過的那一題不會送出，預扣也會放掉
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, no) => {
+    timer = setTimeout(() => { if (!sent) { leave(); no(new ApiError('unavailable')); } }, by + 700 - Date.now());
+  });
+  try { return await Promise.race([answer, late]); } finally { clearTimeout(timer); }
 }
 
-async function interviews(env: Env, ctx: Context, request: Request, id: string, action: string): Promise<Response> {
-  const { auth } = createAuth(authEnv(env)), quota = makeQuota((account) => accountAt(env, account));
-  if (action === 'POST /messages') return messages(env, ctx, auth, quota, request, id);
-  const me = await auth.identify(request);
+async function interviews(env: Env, ctx: Context, request: Request, id: string, action: string, by: number): Promise<Response> {
+  const { auth, identify } = createAuth(authEnv(env)), quota = makeQuota((account) => accountAt(env, account), by);
+  if (action === 'POST /messages') return messages(env, ctx, auth, quota, request, id, by);
+  const me = await identify(request, by);
   if (!me) throw new ApiError('signed_out');
   if (action === 'POST /end') return json({ id, state: 'ended', ...await quota.end(me, id) });
-  const { kind } = await limit(deadline(), readObject(request));
+  const { kind } = await limit(by, readObject(request));
   if (typeof kind !== 'string' || !Object.hasOwn(MAX_TOKENS, kind)) throw new ApiError('bad_request');
   const { charged } = await quota.open(me, id, kind as Kind);
   return json({ id, kind, state: 'open', charged });
 }
 
 /** 限制器自己壞掉時照常放行：登入模組還有自己的名額 */
-async function tooFast(env: Env, request: Request): Promise<boolean> {
-  try { return !(await env.START_LIMIT.limit({ key: request.headers.get('cf-connecting-ip') ?? '' })).success; } catch { return false; }
+async function tooFast(env: Env, request: Request, by: number): Promise<boolean> {
+  try { return !(await limit(by, env.START_LIMIT.limit({ key: request.headers.get('cf-connecting-ip') ?? '' }))).success; } catch { return false; }
 }
 
 async function route(request: Request, env: Env, ctx: Context): Promise<Response> {
+  const by = deadline(); // 收到要求就定下來，之後每一步都用它
   const { bad } = problems(env);
   if (bad.length) {
     complain(bad);
@@ -273,16 +292,16 @@ async function route(request: Request, env: Env, ctx: Context): Promise<Response
   }
   const { pathname } = new URL(request.url), path = `${request.method} ${pathname}`;
   if (/^\/v1\/(auth\/.+|me|admin\/accounts\/[^/]+\/reload)$/.test(pathname)) {
-    if (path === 'GET /v1/auth/start' && await tooFast(env, request)) throw new ApiError('too_fast', undefined, 60);
-    return createAuth(authEnv(env)).handle(request);
+    if (path === 'GET /v1/auth/start' && await tooFast(env, request, by)) throw new ApiError('too_fast', undefined, 60);
+    return createAuth(authEnv(env)).handle(request, by);
   }
   if (/^(\/v1)?\/pay(\/.*)?$/.test(pathname)) {
     complain(payProblems(env));
-    return createPay(payEnv(env)).handle(request);
+    return createPay({ ...payEnv(env), waitUntil: (p) => ctx.waitUntil(p) }).handle(request, by);
   }
   const [, given = '', rest = ''] = /^\/v1\/interviews\/([^/]+)(\/end|\/messages)?$/.exec(pathname) ?? [], id = given.toLowerCase();
   const action = `${request.method} ${rest}`;
-  if (UUID.test(id) && ['PUT ', 'POST /end', 'POST /messages'].includes(action)) return interviews(env, ctx, request, id, action);
+  if (UUID.test(id) && ['PUT ', 'POST /end', 'POST /messages'].includes(action)) return interviews(env, ctx, request, id, action, by);
   throw new ApiError('not_found');
 }
 

@@ -10,7 +10,7 @@ import {
   SPEND_PER_ACCOUNT_DAY_MICROS, type Grant, type Kind, type Usage,
 } from '../contract.ts';
 import {
-  ATTEMPTS_PER_WINDOW, DAY_MS, DB_WAIT_MS, dayOf, dayStart, dueDay, INTERVIEWS_PER_DAY, KEEP_INTERVIEW_MS, makeLane, no, ok, RETRY_MAX_MS, RETRY_MS, SITE_WAIT_MS, transact, within,
+  ATTEMPTS_PER_WINDOW, DAY_MS, DB_WAIT_MS, dayOf, dayStart, dueDay, INTERVIEWS_PER_DAY, KEEP_INTERVIEW_MS, makeLane, no, ok, RETRY_MAX_MS, RETRY_MS, SITE_WAIT_MS, transact, upTo, USER_WAIT_MS, within,
   type AccountObject, type Bill, type Common, type Reply, type SiteObject, type State,
 } from './common.ts';
 
@@ -269,18 +269,20 @@ export function makeAccount({ id: account, store, sql, now, site, perAccountMicr
     if (!interviews.has(id) && !isOld(i)) { interviews.set(id, i); saveInterview(id, i); }
     return i;
   }
-  /** 排隊、拿鎖做一個交易；連排隊一起算，最多等 DB_WAIT_MS */
-  const query = <T>(body: (tx: postgres.TransactionSql) => Promise<Reply<T>>): Promise<Reply<T>> =>
-    within(DB_WAIT_MS, database(() => within(DB_WAIT_MS, locked(body))))
+  /** 排隊、拿鎖做一個交易；連排隊一起算，最多等到 by，過了就不再開始 */
+  const query = <T>(by: number, body: (tx: postgres.TransactionSql) => Promise<Reply<T>>): Promise<Reply<T>> => {
+    const left = () => { const ms = by - Date.now(); if (ms <= 0) throw new Error('timed out'); return ms; };
+    return within(by - Date.now(), database(async () => within(left(), locked((tx) => { left(); return body(tx); }))))
       .catch((e: unknown) => no(codeOf(e) === FOREIGN_KEY ? 'signed_out' : 'unavailable')); // 外鍵擋下＝帳號剛好被刪除
+  };
   /** 60 秒內滿了就回還要等幾秒 */
   const waitFor = (times: number[], limit: number) => (times.length < limit ? 0 : Math.min(60, Math.max(1, Math.ceil((times[0]! + QUESTION_WINDOW_MS - now()) / 1000))));
 
   return {
-    async open(id, kind) {
+    async open(id, kind, by = Date.now() + USER_WAIT_MS) {
       await boot();
       if (state !== 'active') return no('signed_out');
-      const row = await query(async (tx): Promise<Reply<Interview>> => {
+      const row = await query(by, async (tx): Promise<Reply<Interview>> => {
         const [owner] = await tx`select disabled_at from ow.accounts where id = ${account}`;
         // 剛停用或刪除、這裡還沒收到通知時，資料庫說了算
         if (!owner || owner.disabled_at) return no('signed_out');
@@ -311,7 +313,7 @@ export function makeAccount({ id: account, store, sql, now, site, perAccountMicr
       return found.ok ? ok(grantOf(id, found.value)) : found;
     },
 
-    async allow(id, kind, call, reserve) {
+    async allow(id, kind, call, reserve, by = Date.now() + USER_WAIT_MS) {
       await boot();
       const current = await store.getAlarm(), found = lookup(id), key = `${id}:${call}`;
       if (!found.ok) return found;
@@ -338,9 +340,9 @@ export function makeAccount({ id: account, store, sql, now, site, perAccountMicr
       arm(current);
       await saving;
       let answer: Reply<null> | undefined;
-      try { answer = await within(SITE_WAIT_MS, siteObject.reserve(`${salt}:${key}`, micros)); } catch { /* 不知道那邊占了沒有 */ }
+      try { answer = await within(by - Date.now(), siteObject.reserve(`${salt}:${key}`, micros)); } catch { /* 不知道那邊占了沒有 */ }
       const later = await store.getAlarm();
-      if (answer?.ok && state === 'active') return ok(null);
+      if (answer?.ok && state === 'active' && Date.now() < by) return ok(null); // 過了時限，那邊已經不等了
 
       // 沒放行：不留這一題的紀錄
       if (calls.delete(key)) save(store.delete(`q:c:${key}`));
@@ -386,13 +388,13 @@ export function makeAccount({ id: account, store, sql, now, site, perAccountMicr
       await work();
     },
 
-    async end(id) {
+    async end(id, by = Date.now() + USER_WAIT_MS) {
       await boot();
       if (state !== 'active') return no('signed_out');
       let i = interviews.get(id);
       if (!i) {
         // 開場的回覆遺失過，或已經清掉的舊場次
-        const row = await query(async (tx) => ok(await find(tx, id)));
+        const row = await query(by, async (tx) => ok(await find(tx, id)));
         if (!row.ok) return row;
         if (!row.value) return no('not_found');
         if (state !== 'active') return no('signed_out');
@@ -404,7 +406,8 @@ export function makeAccount({ id: account, store, sql, now, site, perAccountMicr
         if (interviews.has(id)) saveInterview(id, i);
         enqueue({ do: 'end', interview: id, at: now() });
         arm(current);
-        await work();
+        await saving;
+        await upTo(by, work()); // 已經記進待辦，寫得慢也算結束
       }
       return ok({ charged: i.charged });
     },
@@ -423,13 +426,13 @@ export function makeAccount({ id: account, store, sql, now, site, perAccountMicr
       await saving;
     },
 
-    async flush() {
+    async flush(by = Infinity) {
       await boot();
       const current = await store.getAlarm();
       catchUp();
       tidy();
       arm(current);
-      await work();
+      await upTo(by, work());
       return ![...outbox.values()].some((t) => t.do === 'charge');
     },
   };

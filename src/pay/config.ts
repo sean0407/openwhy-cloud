@@ -18,11 +18,13 @@ export type PayEnv = {
   ECPAY_SELLER_NAME?: string;
   ECPAY_SELLER_TAX_ID?: string;
   /** 登入模組的 auth.identify */
-  identify(request: Request): Promise<Account | null>;
+  identify(request: Request, by?: number): Promise<Account | null>;
   /** 沒寫或 on 照賣；off 只停止下單 */
   PAY_SALES?: string;
-  /** 帳號物件裡扣場那一半的遠端代理：退款前先叫它把還沒寫進資料庫的扣場補寫，回 true 才算都寫進去了 */
-  quota(accountId: string): { flush(): Promise<boolean> };
+  /** 帳號物件裡扣場那一半的遠端代理：退款前先叫它把還沒寫進資料庫的扣場補寫，回 true 才算都寫進去了。by：最晚什麼時候要回答 */
+  quota(accountId: string): { flush(by?: number): Promise<boolean> };
+  /** 回覆之後還要做完的事：ctx.waitUntil。排程不用給 */
+  waitUntil?(work: Promise<unknown>): void;
   /** 只有測試會給 */
   deps?: { now?: () => number; fetch?: typeof fetch };
 };

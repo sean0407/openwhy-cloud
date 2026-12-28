@@ -46,10 +46,13 @@ export const hash = (s: string) => createHash('sha256').update(s).digest('base64
 /** 比對的時間和差在第幾個字無關；先雜湊是為了長度不同也能比 */
 export const same = (a: string, b: string) => timingSafeEqual(Buffer.from(hash(a)), Buffer.from(hash(b)));
 
-/** 約定是 15 秒內要有回應；留一點給回程。每一步都拿同一個時限，到了就不再開始新的工作。用真的時間，不用測試的時鐘 */
-export const deadline = () => Date.now() + 13_000;
+/** 約定是收到要求後 8 秒內要有回應；留一點給回程。每一步都拿同一個時限，到了就不再開始新的工作。用真的時間，不用測試的時鐘 */
+export const deadline = (ms = 6800) => Date.now() + ms;
+/** 鬧鐘在背景補做的，沒有人在等 */
+export const BACKGROUND_MS = 13_000;
 /** 最多等到 by，超過就當作對方不行（work 可能還在跑） */
 export async function limit<T>(by: number, work: Promise<T>): Promise<T> {
+  if (by === Infinity) return work;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, no) => { timer = setTimeout(() => no(new ApiError('unavailable')), by - Date.now()); });
   try { return await Promise.race([work, late]); } finally { clearTimeout(timer); }
