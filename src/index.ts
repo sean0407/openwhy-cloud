@@ -226,13 +226,13 @@ function failure(e: unknown): Response {
 }
 
 /** 轉送一題。帳號停用或刪除時當作 App 斷線：帳號物件讓這一題等在那裡，被叫醒就中止 */
-async function messages(env: Env, ctx: Context, auth: Auth, quota: Quota, request: Request, interview: string, by: number): Promise<Response> {
+function messages(env: Env, ctx: Context, auth: Auth, quota: Quota, request: Request, interview: string, by: number): Promise<Response> {
   const stop = new AbortController(), leave = () => stop.abort();
   if (request.signal.aborted) leave();
   request.signal.addEventListener('abort', leave, { once: true });
   const mine = new Request(request, { signal: stop.signal });
   // 帶中止訊號的 Request 沒人握著就會被回收，訊號也跟著斷；結算時才放掉
-  let held: Request[] = [request, mine], over = false, sent = false;
+  let held: Request[] = [request, mine], over = false, admitted = Date.now();
 
   /** 不擋送出，也不丟錯。等待斷了（物件重開）就重等，不中止回答 */
   async function watch(account: string, call: string) {
@@ -247,23 +247,23 @@ async function messages(env: Env, ctx: Context, auth: Auth, quota: Quota, reques
   async function admit(r: Request): Promise<Grant> {
     const { id, hashed } = session(r);
     const quota = makeQuota((account) => ({ grant: (i: string) => accountAt(env, account).admit(hashed, i) }) as AccountObject, by);
-    return quota.grant({ id, email: '' }, interview);
+    const grant = await quota.grant({ id, email: '' }, interview);
+    admitted = Date.now();
+    return grant;
   }
-  const answer = makeMessages({
+  return makeMessages({
     auth, admit, now: clockOf(env), apiKey: env.ANTHROPIC_API_KEY, waitUntil: (p) => ctx.waitUntil(p),
-    fetch: (r) => { sent = true; held.push(r); return fetchOf(env)(r); },
+    fetch: (r) => { held.push(r); return fetchOf(env)(r); },
     quota: {
       ...quota,
-      allow(g, call, reserve) { void watch(g.account, call); return quota.allow(g, call, reserve); },
+      allow(g, call, reserve) {
+        void watch(g.account, call);
+        // 認人之後都在等 App 上傳：那段不算進 8 秒，由讀內容自己的時限管
+        return makeQuota((account) => accountAt(env, account), by + Date.now() - admitted).allow(g, call, reserve);
+      },
       settle(g, call, usage, texted) { over = true; held = []; return quota.settle(g, call, usage, texted); },
     },
   })(mine, interview);
-  // 時限只算到送往 AI 為止。到了還沒送就當作斷線：之後才通過的那一題不會送出，預扣也會放掉
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<never>((_, no) => {
-    timer = setTimeout(() => { if (!sent) { leave(); no(new ApiError('unavailable')); } }, by + 700 - Date.now());
-  });
-  try { return await Promise.race([answer, late]); } finally { clearTimeout(timer); }
 }
 
 async function interviews(env: Env, ctx: Context, request: Request, id: string, action: string, by: number): Promise<Response> {

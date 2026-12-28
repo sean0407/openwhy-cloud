@@ -47,21 +47,28 @@ export function measure(body: Checked): Measured {
   return { sent, textBytes: new TextEncoder().encode(sent).length - base64, images };
 }
 
-/** 邊讀邊算，超過上限就停，不全部收下 */
+/** 上傳整個最多這麼久；這麼久完全沒有新資料就提早停。慢的網路傳 6 MB 截圖也要傳得完 */
+export const UPLOAD_MS = 60_000, STALL_MS = 15_000;
+/** 邊讀邊算，超過上限或太慢就停，不全部收下 */
 async function readText(request: Request): Promise<string> {
   if (Number(request.headers.get('content-length')) > MAX_BODY_BYTES) throw new ApiError('too_large');
   const reader = request.body?.getReader(), decoder = new TextDecoder('utf-8', { fatal: true });
   if (!reader) throw new ApiError('bad_request');
   let text = '', size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) return text + decoder.decode();
-    if ((size += value.byteLength) > MAX_BODY_BYTES) {
-      reader.cancel().catch(() => {});
-      throw new ApiError('too_large');
+  let stop!: () => void;
+  const late = new Promise<never>((_, no) => { stop = () => no(new ApiError('unavailable')); });
+  const whole = setTimeout(stop, UPLOAD_MS);
+  try {
+    for (;;) {
+      const stall = setTimeout(stop, STALL_MS), { done, value } = await Promise.race([reader.read(), late]).finally(() => clearTimeout(stall));
+      if (done) return text + decoder.decode();
+      if ((size += value.byteLength) > MAX_BODY_BYTES) throw new ApiError('too_large');
+      text += decoder.decode(value, { stream: true });
     }
-    text += decoder.decode(value, { stream: true });
-  }
+  } catch (e) {
+    reader.cancel().catch(() => {});
+    throw e;
+  } finally { clearTimeout(whole); }
 }
 
 /** 送往 AI 的是解析後重新寫出的內容，所以同一個欄位寫兩次時，沒檢查到的那個值不會跟著出去 */

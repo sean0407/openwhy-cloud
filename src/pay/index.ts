@@ -167,40 +167,50 @@ export function createPay(env: PayEnv): { handle(request: Request, by?: number):
     if (!selling) return show(503, 'sales_off');
     const bad = f.carrier === 'mobile' && BARCODE.test(f.barcode ?? '') ? await badBarcode(config, mine, f.barcode!, by) : null;
     if (bad) return show(bad === 'no_barcode' ? 400 : 503, bad);
-    const carrier = f.carrier ?? '', [o] = await mine((q) => q`select * from ow.pay_start(${carrier}, ${carrier === 'mobile' ? f.barcode ?? '' : null}, ${at()})`);
-    return goPage(lang, config, email, checkout(o!, lang, config));
+    const carrier = f.carrier ?? '';
+    let sent = false;
+    try {
+      const [o] = await mine((q) => { sent = true; return q`select * from ow.pay_start(${carrier}, ${carrier === 'mobile' ? f.barcode ?? '' : null}, ${at()})`; });
+      return goPage(lang, config, email, checkout(o!, lang, config));
+    } catch (e) {
+      if (raised(e) || !sent) throw e; // 確定沒有建單
+      note('buy', '不知道建單了沒有', e);
+      return downPage(lang, config);
+    }
   }
 
   /** mine：這個帳號的交易，最晚做到什麼時候 */
   async function refund(config: PayConfig, mine: (until: number) => Tx, me: string, lang: Lang, id: string, show: Show, by: number): Promise<Response> {
     if (!UUID.test(id)) return show(404, 'not_found');
     const back = () => new Response(null, { status: 303, headers: { location: `/pay?lang=${lang}`, 'cache-control': 'no-store' } });
-    // 已經用過、還沒寫進資料庫的扣場要先補寫，不然會退掉用過的
-    try {
-      if (await limit(by - FLUSH_MS, env.quota(me).flush(by - FLUSH_MS)) !== true) return show(503, 'unavailable');
-    } catch (e) {
-      note('refund', '扣場補寫不進去', e);
-      return show(503, 'unavailable');
-    }
-    let o: Row | undefined, sent = false;
-    try {
-      [o] = await mine(by - RECORD_MS)((q) => { sent = true; return q<Row[]>`select * from ow.pay_refund(${id}, ${at()})`; });
-    } catch (e) {
-      if (raised(e) || !sent) throw e; // 沒收，或還沒送出去
-      note('refund', '不知道收了沒有', e);
-      let seen: Seen;
+    const order = id.toLowerCase();
+    /** 這一次沒收成，或不知道收了沒有；連按兩下時前一次可能已經收了。拿同一把鎖重讀，還在路上的提交有了結果才讀得到。
+     * 讀到還是已付款才可以說沒有變動；收下的由排程送去綠界 */
+    const look = async (): Promise<Response> => {
       try {
-        // 舊的連線已經關了。拿同一把鎖：還在路上的提交有了結果才讀得到
-        seen = await mine(by)(async (q) => {
+        const seen = await mine(by)(async (q) => {
           await q`select pg_advisory_xact_lock(hashtextextended(${`quota:${me}`}, 0))`;
           return see(q);
         });
-      } catch (again) {
-        note('refund', '重讀也沒有結果', again);
-        return unsurePage(lang, config);
-      }
-      // 收下的由排程送去綠界
-      return seen.orders.find((x) => x.id === id.toLowerCase())?.status === 'paid' ? show(503, 'unavailable', seen) : back();
+        const status = seen.orders.find((x) => x.id === order)?.status;
+        if (status) return status === 'paid' ? await show(503, 'unavailable', seen) : back();
+      } catch (e) { note('refund', `${order} 重讀也沒有結果`, e); }
+      return unsurePage(lang, config);
+    };
+    // 已經用過、還沒寫進資料庫的扣場要先補寫，不然會退掉用過的
+    try {
+      if (await limit(by - FLUSH_MS, env.quota(me).flush(by - FLUSH_MS)) !== true) return look();
+    } catch (e) {
+      note('refund', `${order} 扣場補寫不進去`, e);
+      return look();
+    }
+    let o: Row | undefined;
+    try {
+      [o] = await mine(by - RECORD_MS)((q) => q<Row[]>`select * from ow.pay_refund(${id}, ${at()})`);
+    } catch (e) {
+      if (raised(e)) throw e; // 資料庫說了不收
+      note('refund', `${order} 不知道收了沒有`, e);
+      return look(); // 舊的連線已經關了
     }
     // 場次已經收回並提交。之後出什麼錯都停在處理中，由排程接著做
     let result = 'refunding';
@@ -236,7 +246,8 @@ export function createPay(env: PayEnv): { handle(request: Request, by?: number):
     const session = new RegExp(`(?:^|;\\s*)${COOKIE}=([^;]*)`).exec(request.headers.get('cookie') ?? '')?.[1] ?? '';
     try { return path === 'GET /pay' && ticket !== null ? await enter(request, ticket, lang, by) : await page(path, session, lang, f, by); } catch (e) {
       note('page', path, e);
-      return downPage(lang, c, request.method === 'POST');
+      // 按退款時走到這裡，都還沒讀到訂單現在怎樣
+      return path === 'POST /pay/refund' ? unsurePage(lang, c) : downPage(lang, c, path === 'POST /pay/buy');
     }
   }
 

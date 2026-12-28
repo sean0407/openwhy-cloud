@@ -269,10 +269,10 @@ export function makeAccount({ id: account, store, sql, now, site, perAccountMicr
     if (!interviews.has(id) && !isOld(i)) { interviews.set(id, i); saveInterview(id, i); }
     return i;
   }
-  /** 排隊、拿鎖做一個交易；連排隊一起算，最多等到 by，過了就不再開始 */
+  /** 排隊、拿鎖做一個交易；連排隊一起算，最多等到 by，過了就不再開始；做完才過的也退回，免得對方收到 503、場次卻占著位子 */
   const query = <T>(by: number, body: (tx: postgres.TransactionSql) => Promise<Reply<T>>): Promise<Reply<T>> => {
     const left = () => { const ms = by - Date.now(); if (ms <= 0) throw new Error('timed out'); return ms; };
-    return within(by - Date.now(), database(async () => within(left(), locked((tx) => { left(); return body(tx); }))))
+    return within(by - Date.now(), database(async () => within(left(), locked(async (tx) => { left(); const r = await body(tx); left(); return r; }))))
       .catch((e: unknown) => no(codeOf(e) === FOREIGN_KEY ? 'signed_out' : 'unavailable')); // 外鍵擋下＝帳號剛好被刪除
   };
   /** 60 秒內滿了就回還要等幾秒 */

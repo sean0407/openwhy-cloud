@@ -29,7 +29,7 @@ const zh = {
   go: '前往綠界付款', leaving: '接下來到綠界的頁面填信用卡資料。',
   closed: '付款還沒開放。', paused: '現在暫停購買。付款紀錄和退款照常。',
   gone: '連結已失效', goneSays: '付款連結只能用一次，付款頁開啟 30 分鐘後也會失效。付款結果不受影響，請回 App 重新打開付款頁。',
-  down: '暫時不能使用', downSays: '請稍後再試。', still: '這次沒有扣款，也沒有退款。',
+  down: '暫時不能使用', downSays: '請稍後再試。', still: '這一次沒有扣款。',
   unsure: '還不能確定', unsureSays: '還不能確定退款有沒有收到，請稍後再看，不用再按一次。',
   errors: {
     no_barcode: '查不到這個手機條碼。請確認後再填一次，或改選綠界載具。', barcode_unchecked: '現在沒辦法確認這個手機條碼，沒有扣款。請稍後再試，或改選綠界載具。', sales_off: '現在暫停購買，沒有扣款。',
@@ -57,7 +57,7 @@ const en: typeof zh = {
   go: 'Continue to ECPay', leaving: 'Next, enter your card details on the ECPay page.',
   closed: 'Payments are not open yet.', paused: 'Purchases are paused. You can still see your payments and ask for refunds.',
   gone: 'This link has expired', goneSays: 'A payment link works once, and the payment page expires after 30 minutes. Your payment result is not affected. Open the payment page again from the app.',
-  down: 'Temporarily unavailable', downSays: 'Please try again later.', still: 'You have not been charged or refunded.',
+  down: 'Temporarily unavailable', downSays: 'Please try again later.', still: 'You have not been charged this time.',
   unsure: 'Not confirmed yet', unsureSays: 'We cannot confirm yet whether we have your refund request. Check this page again later. You do not need to press refund again.',
   errors: {
     no_barcode: 'We cannot find this mobile barcode. Check it and try again, or choose the ECPay carrier.', barcode_unchecked: 'We cannot check this mobile barcode right now. You have not been charged. Please try again later, or choose the ECPay carrier.', sales_off: 'Purchases are paused. You have not been charged.',
@@ -116,9 +116,9 @@ function html(lang: Lang, status: number, c: PayConfig | null, title: string, bo
 const hidden = (f: Fields) => Object.entries(f).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('');
 
 export const gonePage = (lang: Lang, c: PayConfig | null) => html(lang, 401, c, T[lang].gone, `<p>${T[lang].goneSays}</p>`);
-/** still：剛才按了下單或退款，要說錢沒有動 */
+/** still：剛才按了下單，而且確定沒有建單 */
 export const downPage = (lang: Lang, c: PayConfig | null, still = false) => html(lang, 503, c, T[lang].down, `${still ? `<p>${T[lang].still}</p>` : ''}<p>${T[lang].downSays}</p>`);
-/** 退款送出了，不知道資料庫收了沒有 */
+/** 按了退款，不知道訂單現在怎樣：這一次或前一次可能已經收下 */
 export const unsurePage = (lang: Lang, c: PayConfig | null) => html(lang, 503, c, T[lang].unsure, `<p>${T[lang].unsureSays}</p>`);
 
 export function goPage(lang: Lang, c: PayConfig, email: string, to: { action: string; fields: Fields }): Response {
