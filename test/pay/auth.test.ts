@@ -7,16 +7,17 @@ const check = suite();
 /** 靠查詢成立、綠界沒給授權單號 */
 async function noAuth(w: World) {
   const o = await w.order();
+  w.ec.bare();
   w.ec.pay(o.t);
   w.later(11 * MIN);
   await w.sweep();
   assert.deepEqual([(await w.row(o)).status, (await w.row(o)).auth_no], ['paid', null]);
   return o;
 }
-/** 要不到授權單號，停在退款處理中 */
+/** 查不到明細、沒有授權單號，停在退款處理中。之後要 calm() 才查得到 */
 async function waiting(w: World) {
   const o = await noAuth(w);
-  w.ec.trouble(PATH.more, 'refuse', 99);
+  w.ec.trouble(PATH.detail, 'refuse', 99);
   await w.refund(o);
   assert.equal((await w.row(o)).status, 'refunding');
   return o;
@@ -37,7 +38,8 @@ check('填成別張訂單的單號（前面補零也一樣）：不收，不留�
   const o = await waiting(w);
   for (const no of [String(other.t.auth), `00${other.t.auth}`]) await raises(w.setAuth(o, no), 'auth_taken');
   assert.deepEqual([(await w.row(o)).auth_no, await notes(w, o)], [null, []]);
-  await w.setAuth(o, String(o.t.auth));
+  await w.setAuth(o, `00${o.t.auth}`); // 後台的單號前面可能補零
+  w.ec.calm();
   w.later(11 * MIN);
   await w.sweep();
   await w.books(0, [[other, 'refunded'], [o, 'refunded']]);
@@ -49,16 +51,16 @@ check('兩個人同時把同一個單號填進兩張訂單：後到的不收', a
   assert.ok(!y.ok && (y.error as Error).message === 'auth_taken', JSON.stringify(y));
   assert.equal((await w.row(b)).auth_no, null);
 });
-check('填成同一商店幾天後另一筆、已經退掉的付款：不當成退完，馬上在清單上；用同一個函式更正就從清單拿掉、退完，兩次都留紀錄', async (w) => {
+check('填成同一商店另一筆的單號：和明細不同就停手，馬上在清單上；用同一個函式更正就從清單拿掉、退完，兩次都留紀錄', async (w) => {
   const o = await waiting(w);
   w.later(3 * DAY);
   const x = w.ec.stranger(o.t);
-  x.status = '已取消';
   await w.setAuth(o, String(x.auth), '看錯一行');
+  w.ec.calm();
   assert.deepEqual(await listed(w), [['refund', o.t.no]], '還沒拿去問，不知道是別筆的');
   w.later(11 * MIN);
   const lines = await w.said(async () => { assert.deepEqual((await w.sweep()).stuck.map((s) => [s.kind, s.trade_no]), [['auth', o.t.no]]); });
-  assert.ok(lines.some((l) => l.includes('[pay]') && l.includes(o.t.no) && l.includes('detail_auth_time_differs')), lines.join('\n'));
+  assert.ok(lines.some((l) => l.includes('[pay]') && l.includes(o.t.no) && l.includes('detail_auth_no_differs')), lines.join('\n'));
   await stays(w, o);
   assert.deepEqual(await listed(w), [['auth', o.t.no]]);
   // 剛拿舊的單號去問：那一次的結果還沒回來，先不能換
@@ -75,11 +77,10 @@ check('填成同一商店幾天後另一筆、已經退掉的付款：不當成�
   await w.books(0, [[o, 'refunded']]);
   await raises(w.setAuth(o, '777'), 'auth_state');
 });
-check('綠界自己給的單號對到別的時間的付款：通知照收、加場次；退款停在處理中，不當成退完', async (w) => {
+check('通知給的單號和明細不同：通知照收、加場次；退款停在處理中，不當成退完', async (w) => {
   const o = await w.order(), x = w.ec.stranger(o.t);
-  w.ec.authTime(x, w.now() - 2 * DAY);
-  x.status = '已取消';
   assert.equal(await w.notify(w.ec.notice(w.ec.pay(o.t), { gwsr: String(x.auth) })), '1|OK');
+  o.t.status = '已取消';
   await w.books(1, [[o, 'paid']]);
   await w.refund(o);
   // 按退款時就發現了，不必等排程再問一次
@@ -113,11 +114,12 @@ check('記「是別筆的」只收最後一次的、還在退款處理中的；�
   assert.equal(await mark(o, tries), false, '已經記過，時間不能往後跳');
   assert.deepEqual(await listed(w), [['auth', o.t.no]]);
 });
-for (const [name, state] of [['已取消', (w: World, t: Order['t']) => { t.status = '已取消'; }], ['已關帳又退刷（負的）', (w: World, t: Order['t']) => { back(w, t, -1); }], ['已關帳又退刷（正的）', (w: World, t: Order['t']) => { back(w, t, 1); }]] as const)
-  check(`人補的單號時間對得上，但明細「${name}」：不當成退完，停在處理中、馬上在清單上；人確認後結案`, async (w) => {
-    const o = await waiting(w), x = w.ec.stranger(o.t); // 同一天、同金額的另一筆，已經退掉了
-    state(w, x);
-    await w.setAuth(o, String(x.auth));
+for (const [name, state] of [['已取消', (_: World, t: Order['t']) => { t.status = '已取消'; }], ['已關帳又退刷', (w: World, t: Order['t']) => { w.ec.settle(t, '已關帳'); t.close.push({ ...t.close.at(-1)!, amount: String(-t.amount) }); }]] as const)
+  check(`人補的單號和明細相同，但明細「${name}」：不當成退完，停在處理中、馬上在清單上；人確認後結案`, async (w) => {
+    const o = await waiting(w);
+    state(w, o.t);
+    await w.setAuth(o, String(o.t.auth));
+    w.ec.calm();
     w.later(11 * MIN);
     const lines = await w.said(async () => { assert.deepEqual((await w.sweep()).stuck.map((s) => [s.kind, s.trade_no]), [['auth', o.t.no]]); });
     assert.ok(lines.some((l) => l.includes('[pay]') && l.includes(o.t.no) && l.includes('detail_done_by_hand_auth')), lines.join('\n'));
@@ -127,29 +129,24 @@ for (const [name, state] of [['已取消', (w: World, t: Order['t']) => { t.stat
     assert.deepEqual([(await w.row(o)).status, await listed(w)], ['refunded', []]);
     assert.equal(w.ec.acts(), '');
   });
-/** 已關帳、又全額退刷 */
-function back(w: World, t: Order['t'], sign: 1 | -1) {
-  w.ec.settle(t, '已關帳');
-  t.close.push({ ...t.close.at(-1)!, amount: String(sign * t.amount) });
-}
-check('人補的單號其實填錯、那一筆已經退掉：更正成對的，就從清單拿掉、照樣退完', async (w) => {
+check('人補錯單號，這一張又已經在後台退了：先說單號不同，更正之後還是要人確認才結案', async (w) => {
   const o = await waiting(w), x = w.ec.stranger(o.t);
-  x.status = '已取消';
+  o.t.status = '已取消';
   await w.setAuth(o, String(x.auth));
+  w.ec.calm();
   w.later(11 * MIN);
   await w.sweep();
   assert.deepEqual(await listed(w), [['auth', o.t.no]]);
   w.later(6 * MIN);
   await w.setAuth(o, String(o.t.auth), '更正');
   assert.deepEqual((await listed(w)).filter(([kind]) => kind === 'auth'), []);
-  w.later(11 * MIN);
-  await w.sweep();
-  await w.books(0, [[o, 'refunded']]);
+  await stays(w, o);
+  assert.deepEqual(await listed(w), [['auth', o.t.no]]);
 });
 check('人補的單號在付款後、按退款前就補好：明細已經取消，按退款也不當成退完，馬上在清單上', async (w) => {
-  const o = await noAuth(w), x = w.ec.stranger(o.t);
-  x.status = '已取消';
-  await w.setAuth(o, String(x.auth));
+  const o = await noAuth(w);
+  o.t.status = '已取消';
+  await w.setAuth(o, String(o.t.auth));
   await w.refund(o);
   assert.deepEqual(await listed(w), [['auth', o.t.no]]);
   await stays(w, o);
@@ -157,6 +154,7 @@ check('人補的單號在付款後、按退款前就補好：明細已經取消�
 check('人補的單號，退款送到了但沒收到回覆：再查已經退了，也要人確認；不會送第二次', async (w) => {
   const o = await waiting(w);
   await w.setAuth(o, String(o.t.auth));
+  w.ec.calm();
   w.ec.trouble(PATH.act, 'lost');
   w.later(11 * MIN);
   await w.sweep();
@@ -171,7 +169,7 @@ check('綠界自己給的單號，明細已經取消（人在後台退的）：�
   o.t.status = '已取消';
   p.t.status = '已取消';
   await w.refund(o);
-  await w.refund(p); // 退款時向綠界要到的，也算綠界給的
+  await w.refund(p); // 退款時從明細補上的，也算綠界給的
   assert.deepEqual([(await w.row(o)).status, (await w.row(p)).status, await listed(w), w.ec.acts()], ['refunded', 'refunded', [], '']);
 });
 for (const time of ['2027/1/5 下午 7:09:17', '2027/1/5 上午 7:09:17', '2027/01/05 7:09:17', '2027/01/05 07:09:17'])

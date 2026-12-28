@@ -8,7 +8,7 @@ const text = () => readFileSync(WRANGLER, 'utf8');
 const raw = () => rawWrangler() as Config & { env?: Record<string, Config> };
 const ENVS = ['staging', 'production'] as const;
 const NEEDED = ['ADMIN_KEY', 'ANTHROPIC_API_KEY', 'DATABASE_URL', 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'];
-const PAID = ['PAY_DATABASE_URL', 'ECPAY_MERCHANT_ID', 'ECPAY_HASH_KEY', 'ECPAY_HASH_IV', 'ECPAY_CREDIT_CHECK', 'ECPAY_INVOICE_MERCHANT_ID', 'ECPAY_INVOICE_HASH_KEY', 'ECPAY_INVOICE_HASH_IV', 'ALERT_URL'];
+const PAID = ['PAY_DATABASE_URL', 'ECPAY_MERCHANT_ID', 'ECPAY_HASH_KEY', 'ECPAY_HASH_IV', 'ECPAY_INVOICE_MERCHANT_ID', 'ECPAY_INVOICE_HASH_KEY', 'ECPAY_INVOICE_HASH_IV', 'ALERT_URL'];
 
 test('wrangler｜進入點、相容日期、nodejs_compat、每 10 分鐘的排程', () => {
   const c = raw();

@@ -26,7 +26,7 @@ export const BASE = 'https://pay.example.com';
 /** 測試環境的設定，全部是編的 */
 export const ENV: Env = {
   ENVIRONMENT: 'staging', PUBLIC_BASE_URL: BASE, ECPAY_MODE: 'test',
-  ECPAY_MERCHANT_ID: SHOP.merchant, ECPAY_HASH_KEY: SHOP.key, ECPAY_HASH_IV: SHOP.iv, ECPAY_CREDIT_CHECK: SHOP.check,
+  ECPAY_MERCHANT_ID: SHOP.merchant, ECPAY_HASH_KEY: SHOP.key, ECPAY_HASH_IV: SHOP.iv,
   ECPAY_INVOICE_MERCHANT_ID: BILL.merchant, ECPAY_INVOICE_HASH_KEY: BILL.key, ECPAY_INVOICE_HASH_IV: BILL.iv,
 };
 export const LIVE: Env = { ...ENV, ENVIRONMENT: 'production', ECPAY_MODE: 'live', ECPAY_SELLER_NAME: '虛構收款有限公司', ECPAY_SELLER_TAX_ID: '00000022' };
@@ -38,7 +38,7 @@ for (const k of ['log', 'info', 'warn', 'error', 'debug'] as const) {
 }
 /** 數字的要單獨出現才算：時間的微秒、隨機編號裡剛好有同樣的數字不算 */
 const alone = (n: string) => `(?<![0-9A-Za-z.-])${n}(?![0-9A-Za-z-])`;
-const SECRET = new RegExp([SHOP.key, SHOP.iv, BILL.key, BILL.iv, CARD.auth_code, ...[SHOP.check, CARD.card6no, CARD.card4no].map(alone)].join('|'));
+const SECRET = new RegExp([SHOP.key, SHOP.iv, BILL.key, BILL.iv, CARD.auth_code, ...[CARD.card6no, CARD.card4no].map(alone)].join('|'));
 export const clean = (what: string, v: unknown) => assert.doesNotMatch(typeof v === 'string' ? v : inspect(v, { depth: 9, maxArrayLength: null, maxStringLength: null }), SECRET, `${what}有卡號或金鑰`);
 
 // ── 看網頁 ──

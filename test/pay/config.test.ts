@@ -34,6 +34,13 @@ test('測試：收款單位可以還沒有，其他缺了就不行', async () =>
   assert.deepEqual([c.mode, c.seller], ['test', null]);
   for (const k of KEYS) await stops({ ...TEST, [k]: undefined }, k);
 });
+test('不需要商家檢查碼：沒有也能用；舊的還留著、寫成什麼都不算錯，也不算有設定', async () => {
+  const { payConfig } = await load();
+  for (const v of [undefined, '', ' ', 'abc', '11223344']) {
+    for (const env of [TEST, LIVE]) assert.deepEqual(payConfig({ ...env, ECPAY_CREDIT_CHECK: v }), payConfig(env));
+    assert.equal(payConfig({ ...DB, ENVIRONMENT: 'production', ECPAY_CREDIT_CHECK: v }), null);
+  }
+});
 test('模式沒寫、寫錯、只設了一部分：不猜', async () => {
   for (const mode of [undefined, '', 'production', 'TEST', 'live ', 'stage']) await stops({ ...TEST, ECPAY_MODE: mode }, 'ECPAY_MODE');
   await stops({ ECPAY_HASH_KEY: SHOP.key }, 'ECPAY_MODE');
@@ -62,7 +69,7 @@ for (const live of [false, true])
     await w.sweep();
     await w.books(1, [[a, 'paid'], [b, 'refunded']]);
     const seen = new Set(w.ec.calls.map((c) => c.path));
-    for (const p of [PATH.query, PATH.act, PATH.issue, PATH.void]) assert.ok(seen.has(p), p);
+    for (const p of [PATH.query, PATH.detail, PATH.act, PATH.issue, PATH.void]) assert.ok(seen.has(p), p);
     const { html } = await w.visit(), all = words(html);
     assert.equal(all.includes('測試環境'), !live);
     if (live) assert.ok(all.includes('虛構收款有限公司') && all.includes('00000022'), '要寫收款單位');

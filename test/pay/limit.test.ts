@@ -30,6 +30,8 @@ check('一小時內第 11 次驗證回 429，說稍後再試；存在的條碼�
   assert.match(alertIn(en.html)!, /ECPay carrier/);
   assert.equal((await w.root`select 1 from ow.orders where account_id = ${w.a.id}`).length, 1);
   await w.order({ carrier: 'ecpay' });
+  await w.order({ carrier: 'ecpay', barcode: WRONG.barcode });
+  assert.equal(asked(w), 10, '選綠界載具不用問，也不受次數限制');
   await w.order(GOOD, await w.person());
   assert.equal(asked(w), 11);
 });
@@ -56,7 +58,7 @@ check('格式不對、選綠界載具的不算次數；問不到的算', async (
   for (let i = 0; i < 3; i++) assert.equal((await w.buy({ carrier: 'mobile', barcode: '/abc' })).status, 400);
   await w.order({ carrier: 'ecpay', barcode: WRONG.barcode });
   w.ec.trouble(PATH.code, 'down', 2);
-  for (let i = 0; i < 2; i++) await w.order(WRONG);
+  for (let i = 0; i < 2; i++) assert.equal((await w.buy(WRONG)).status, 503);
   await tries(w, 8);
   await tooMany(w);
 });
@@ -67,34 +69,42 @@ check('驗證過的帳號照樣刪得掉，紀錄不留', async (w) => {
   await w.remove();
   assert.equal((await w.root`select 1 from ow.pay_barcode_checks where account_id = ${w.a.id}`).length, 0);
 });
-check('驗證條碼收到 403：這張照收；30 分鐘內不再問條碼，退款與發票照送；時間到再問', async (w) => {
-  const back = await w.paid();
+/** 確認不了，不成立訂單；填的留著 */
+async function unsure(w: World) {
+  const n = await count(w), p = await w.buy(GOOD);
+  assert.equal(p.status, 503);
+  assert.match(alertIn(p.html)!, /沒辦法確認這個手機條碼.*稍後再試.*綠界載具/);
+  assert.equal(formTo(p.html, '/pay/buy').fields.barcode, GOOD.barcode, '填的要留著');
+  assert.equal(await count(w), n);
+}
+check('驗證條碼收到 403：手機條碼先擋下；30 分鐘內不再問，也不算次數，綠界載具、退款與發票照常；時間到再問', async (w) => {
+  const back = await w.paid(), mine = await w.paid(GOOD);
   w.ec.trouble(PATH.code, '403');
-  const o = await w.order(GOOD);
-  await w.notify(w.ec.notice(w.ec.pay(o.t)));
+  await unsure(w);
+  await w.order({ carrier: 'ecpay' });
   await w.refund(back);
-  await w.books(1, [[back, 'refunded'], [o, 'paid']]);
+  await w.books(1, [[back, 'refunded'], [mine, 'paid']]);
   await w.sweep();
-  assert.deepEqual([(await w.row(o)).invoice, w.ec.invoice(o.t)?.data.CarrierNum], ['issued', GOOD.barcode]);
+  assert.deepEqual([(await w.row(mine)).invoice, w.ec.invoice(mine.t)?.data.CarrierNum], ['issued', GOOD.barcode]);
   w.later(28 * MIN);
-  await w.order(GOOD);
-  assert.equal(asked(w), 1);
+  await w.alive();
+  for (let i = 0; i < 12; i++) await unsure(w);
+  assert.equal(asked(w), 2);
   w.later(3 * MIN);
   await w.order(GOOD);
-  assert.equal(asked(w), 2);
+  assert.equal(asked(w), 3);
 });
-check('綠界要求全部暫停時，也不問條碼', async (w) => {
+check('綠界要求全部暫停時，也不問條碼：手機條碼先擋下，綠界載具照樣能買', async (w) => {
   const o = await w.paid();
   w.ec.trouble(PATH.detail, '403');
   await w.refund(o);
-  await w.order(GOOD);
+  await unsure(w);
+  await w.order({ carrier: 'ecpay' });
   assert.equal(asked(w), 0);
 });
 check('開發票時再驗證條碼也一樣：收到 403 不擋別張的退款與發票；暫停中不問，當成問不到，改存綠界載具', async (w) => {
-  w.ec.noBarcode(WRONG.barcode);
-  w.ec.treasury('down');
   const a = await w.paid(WRONG), b = await w.paid(WRONG);
-  w.ec.treasury('ok');
+  w.ec.spoil(WRONG.barcode);
   for (let i = 0; i < 2; i++) { await w.sweep(); w.later(HOUR); }
   const back = await w.paid(), n = asked(w);
   w.ec.trouble(PATH.code, '403', 99);
