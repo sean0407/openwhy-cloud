@@ -10,7 +10,7 @@ export type Row = Record<string, any>;
 export type Query = (text: string, params?: unknown[]) => Promise<Row[]>;
 export type Db = { tx<T>(run: (q: Query) => Promise<T>): Promise<T>; end(): Promise<void> };
 export type Tool = {
-  ops(args: string[], o: { on: Db; admin: (path: string) => Promise<number>; say: (line: string) => void }): Promise<number>;
+  ops(args: string[], o: { on: Db; admin: (path: string) => Promise<number>; say: (line: string) => void; where: { site: string; database: string } }): Promise<number>;
   openDb(url: string): Promise<Db>;
 };
 export const SCRIPT = new URL('../../scripts/ops.ts', import.meta.url).pathname;
@@ -42,6 +42,7 @@ export async function login(w: World, name: string, how = 'noinherit', groups = 
   return url.href;
 }
 
+export const CHECK = /^\/v1\/admin\/runs\/([^/]+)\/check$/, WHERE = { site: 'pay.example.com', database: 'db.example.com/ow_example' };
 export type Operator = Awaited<ReturnType<typeof operator>>;
 /** 一位營運人員：go 執行一行指令；begin、act 直接叫資料庫 */
 export async function operator(w: World, name = 'ow_test_op_a') {
@@ -51,17 +52,19 @@ export async function operator(w: World, name = 'ow_test_op_a') {
     end: () => sql.end({ timeout: 2 }),
   };
   /** 網站的管理路徑收到什麼，那時訂單與開關是什麼樣子由檢查自己看 */
-  const calls: string[] = [], hook: { admin: ((path: string) => number | null | Promise<number | null>) | null; tx: ((n: number, run: () => Promise<unknown>) => Promise<unknown>) | null } = { admin: null, tx: null };
+  const calls: string[] = [], checks: string[] = [], hook: { check: ((path: string) => number | null | Promise<number | null>) | null; admin: ((path: string) => number | null | Promise<number | null>) | null; tx: ((n: number, run: () => Promise<unknown>) => Promise<unknown>) | null } = { check: null, admin: null, tx: null };
   let txs = 0;
   const o = {
-    name, sql, real, calls, hook, txs: () => txs,
+    name, sql, real, calls, checks, hook, txs: () => txs,
     async go(...args: string[]) {
       const lines: string[] = [];
       txs = 0;
       const code = await (await tool()).ops(args, {
         say: (l) => { lines.push(l); },
         on: { tx: (run) => { txs++; return (hook.tx ? hook.tx(txs, () => real.tx(run)) : real.tx(run)) as Promise<any>; }, end: async () => {} },
-        admin: async (path) => { calls.push(path); return await hook.admin?.(path) ?? (await w.send(post(path, undefined, ADMIN_KEY))).status; },
+        where: WHERE,
+        // 確認環境的那一次分開記：其他檢查只看真的做事的
+        admin: async (path) => { const first = CHECK.test(path); (first ? checks : calls).push(path); return await (first ? hook.check : hook.admin)?.(path) ?? (await w.send(post(path, undefined, ADMIN_KEY))).status; },
       });
       const text = lines.join('\n');
       assert.ok(!text.includes(ADMIN_KEY), '印出了密鑰');

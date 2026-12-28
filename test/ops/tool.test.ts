@@ -122,7 +122,9 @@ ops('退款之前扣場補不成：什麼都不改，記 flush_failed；補得�
   w.db.control.mode('error');
   await slow.text();
   await Promise.all(w.contexts.flatMap((c) => c.jobs));
+  o.hook.check = () => 204; // 環境確認過了才壞的
   await o.refused('flush_failed', 'refund', t.no, ...YES('other'));
+  o.hook.check = null;
   assert.equal((await w.order(t)).status, 'paid');
   w.db.control.mode('ok');
   await w.db.settled();

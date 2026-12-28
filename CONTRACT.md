@@ -24,7 +24,8 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | `PUT /v1/interviews/<uuid>` | `{kind: "interview"｜"practice"｜"prep"}` | `{id, kind, state: "open", charged}`；同一個 id 重送結果相同，不多扣；回 503、逾時或回覆遺失時，App 要用同一個 id 再送，不可以換新的；kind 不同回 409 |
 | `POST /v1/interviews/<uuid>/messages` | Claude Messages API 的內容 | 成功時逐段原樣轉送 SSE |
 | `POST /v1/interviews/<uuid>/end` | | `{id, state: "ended", charged}`；重送結果相同 |
-| `POST /v1/admin/accounts/<uuid>/reload` | `Authorization: Bearer <管理通道專用密鑰>` | 204；重新從資料庫讀這個帳號的停用與登入狀態，立即生效。只給管理指令用；沒帶或不對回 404，不透露有這條路徑；不會改任何資料，可重複呼叫 |
+| `POST /v1/admin/accounts/<uuid>/reload` | `Authorization: Bearer <管理通道專用密鑰>` | 204；重新從資料庫讀這個帳號的停用與登入狀態，立即生效。只給管理指令用；沒帶或不對回 404，不透露有這條路徑；不會改任何資料，可重複呼叫。場次那一半還沒收到（要靠鬧鐘補送）就回 503 |
+| `POST /v1/admin/runs/<uuid>/check` | 同上 | 204；網站自己的資料庫裡有這一次營運動作（見「營運工具」的「先確認是同一個環境」）。沒有回 409 `conflict`，資料庫連不上回 503。什麼都不改 |
 | `POST /v1/admin/accounts/<uuid>/flush` | 同上 | 204；這個帳號還沒寫進資料庫的扣場都寫好了。沒寫完回 503。給代為退款用 |
 | `POST /v1/admin/site/reload` | 同上 | 204；全站物件重新讀 AI 的停止開關，下一題就生效。讀不到回 503，照上次的 |
 
@@ -55,6 +56,7 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 - App 同一時間只能有一個 `refresh` 在進行，其他請求等它的結果。`refresh` 的回應遺失時，下一次會被當成重用而登出，App 請使用者重新登入。
 - `refresh` 從發出起 90 天沒用就失效（回 401）；每次換新重新起算。
 - 管理指令改完資料庫（停用、登出裝置）一定要接著呼叫 `reload`；呼叫失敗就算這次管理動作沒完成，要重試。
+- 只有管理的 `reload` 會等場次那一半收到新的狀態（最多 5 秒）：沒收到就回 503，待補照樣記著、鬧鐘照樣補送。這時登入那一半已經照資料庫改好，停用的人已經進不來。App 自己的路（登入、換新、登出、刪除帳號）不因此變慢或失敗：刪除時場次那一半沒收到照樣回 204，由鬧鐘補。
 
 ### 開始登入不留任何東西
 - `start` 不用登入就能叫，所以不寫任何儲存、不呼叫全站物件、不碰資料庫；叫再多次也不影響別人登入。
@@ -292,7 +294,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 | `/v1/auth/*`、`/v1/me`、`POST /v1/admin/accounts/<uuid>/reload` | 登入 `createAuth(env).handle` |
 | `PUT /v1/interviews/<uuid>`、`POST /v1/interviews/<uuid>/end` | 入口自己認人、讀內容，呼叫場次的 `open`、`end` |
 | `POST /v1/interviews/<uuid>/messages` | 轉送 `makeMessages(…)`，用 `admit` 併成一趟（見「每題等幾趟」），每個請求各建一個，傳 `waitUntil: (p) => ctx.waitUntil(p)` |
-| `POST /v1/admin/accounts/<uuid>/flush`、`POST /v1/admin/site/reload` | 入口自己比對 `ADMIN_KEY`，呼叫帳號物件的 `flush`、全站物件的 `reload` |
+| `POST /v1/admin/accounts/<uuid>/flush`、`POST /v1/admin/site/reload`、`POST /v1/admin/runs/<uuid>/check` | 入口自己比對 `ADMIN_KEY`，呼叫帳號物件的 `flush`、全站物件的 `reload`；`check` 只用 `DATABASE_URL` 問 `ow.run_open(run)` |
 | `/v1/pay`、`/v1/pay/*`、`/pay`、`/pay/*` | 付款 `createPay(env).handle` |
 
 - 其他路徑或方法一律 404 `not_found`，不說明原因；`/v1/payments`、`/payment` 這種只是開頭像的也是。
@@ -383,7 +385,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 | `close-refund <訂單編號> refunded｜not-refunded`、`set-auth <訂單編號> <授權單號>`、`invoice-ecpay <訂單編號>`、`invoice-hand <訂單編號> issued <號碼> <開立時間>`、`invoice-hand <訂單編號> void｜allowance` | 「人工處理」的四個函式，規則不變。開立時間沒寫時區就是台灣時間 |
 
 - 退款與處理卡住的只收訂單編號。同一個 Email 可能有好幾個帳號，所以 Email 只能用來查。
-- **會改資料的**要 `--reason <代碼>`，而且同一行再加 `--yes` 才做。沒加時在交易裡做一次再全部取消，說出現在的狀態、會改成什麼、做不做得到；不改資料，也不呼叫網站。
+- **會改資料的**要 `--reason <代碼>`，而且同一行再加 `--yes` 才做。沒加時在交易裡做一次再全部取消，說出現在的狀態、會改成什麼、做不做得到，並印出這是哪個網站（主機）與哪個資料庫（主機與名稱，不印帳號密碼）；不改資料，也不呼叫網站。
 - **個資預設遮住**：Email 只留第一個字加 `***`，處理紀錄不顯示。`account`、`orders` 加 `--reveal --reason <代碼>` 才看得到，那一次另外記成 `account.reveal`、`orders.reveal`。手機條碼、Google 識別碼怎樣都不顯示；帳號刪除了的訂單不顯示 Email。先記好結果才印，記不到就不印。
 - 要追查時加 `--ticket <內部單號>`：英數字與連字號，1 到 32 字，要有數字，數字合計少於 8 個（免得貼到電話）。
 - 結束碼：0 做完；1 沒做、沒做完或不確定；2 打錯，印用法，不連資料庫。多的、重複的、缺值的參數都算打錯。
@@ -410,14 +412,27 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 
 訂單的 `closings` 存代碼對應的固定句子：客戶要求、重複付款、我們弄錯了、濫用、資安問題、維護、AI 費用異常、法律要求、問題已經處理好、查問題、已經在綠界後台核對過、手機條碼不能用、還原後照紀錄補記、其他（依序是 `customer_request`、`duplicate`、`our_error`、`abuse`、`security`、`maintenance`、`cost`、`legal`、`resolved`、`investigate`、`ecpay_checked`、`barcode_invalid`、`restored`、`other`）。
 
+### 先確認是同一個環境
+資料庫和網站的設定可能配錯（一個正式、一個測試）。這時 `flush`、`reload` 照樣回 204，其實什麼都沒發生。所以 `refund`、`account-stop｜start`、`ai stop｜start`、`signup stop｜start` 加了 `--yes` 之後：
+- 記好開頭（已經提交）之後、其他任何事之前，先呼叫 `runs/<run>/check` 一次。`run` 是剛剛才在這個資料庫產生的隨機編號，所以網站查得到，就一定是同一個資料庫。不用存在資料庫裡的固定識別碼：複製或分支出來的資料庫會帶著同一個。
+- `ow.run_open(run)`：有這個開頭、10 分鐘內、還沒有結果才是 true。只給 `ow_app`，只回是或不是。
+- 409：`wrong_site`，結束碼 1，說設定配錯、列出兩邊是哪裡。每個指令都一樣：資料庫沒改，也不再呼叫網站。
+- 其他（404 密鑰不對或網站是舊版、503、連不上）是確認不到，`site_unchecked`，結束碼 1：
+  - `refund`、`account-start`、`ai start`、`signup start`：不做，資料庫沒改，也不再呼叫網站。
+  - `ai stop`、`signup stop`、`account-stop`：緊急停止不能等網站，照樣改資料庫，提交後照樣呼叫 `reload`（停止註冊沒有）。`reload` 是 204（或沒有 `reload`）就再 `check` 一次，也是 204 才算確認，記 `done`、結束碼 0；配錯的網站 `reload` 也會回 204，所以不能只看它。不然記 `site_unchecked`；再問時是 409 就記 `wrong_site`，要說資料庫已經改了。資料庫自己拒絕的（例如 `not_found`）照原來的代碼，什麼都沒改。
+  - 停止了而沒有確認到，要說清楚：哪個資料庫（主機與名稱）已經改好；網站沒有確認；設定沒配錯的話最晚什麼時候生效；再執行同一行；停 AI 又很急就到 Anthropic 後台停用金鑰。
+  - 最晚生效：AI 約 10 分鐘（排程重讀）；註冊馬上；帳號的登入、換新、開新的場、付款馬上擋，已經登入、場次開著的最晚 15 分鐘（`access` 到期，換新時會查資料庫）。
+  - 改資料庫時斷線：三個停止都說「不確定」，叫人再執行同一行，不能說沒有做。
+- 處理卡住付款的四個指令只碰資料庫，不查，網站壞了也能用。
+
 ### 代為退款
-1. 先呼叫 `flush`，讓還沒寫進資料庫的扣場寫好。不是 204 就停在這裡：`flush_failed`，什麼都沒改。
+1. 確認環境之後，先呼叫 `flush`，讓還沒寫進資料庫的扣場寫好。不是 204 就停在這裡：`flush_failed`，什麼都沒改。
 2. `ow.ops_refund`：和使用者自己退款同一份規則、同一把鎖，時間用資料庫的。拆出共用的函式，不抄第二份。差別只有：停用的帳號也能退；帳號刪除了是 `account_gone`；`tried_at` 留空；`closings` 記一筆 `refund`。`done` 和退款同一個交易。
 3. 送到綠界、開折讓或作廢都由原本的排程做。營運的電腦沒有綠界金鑰，也不呼叫綠界，所以要說「錢還沒有退」。
 - 再做一次是 `refund_state`，不會退兩次。提交後斷線，用 `ops_end` 問有沒有做完；也問不到就說「不確定有沒有做完」，結束碼 1。
 
 ### 停用與恢復帳號
-- `ow.ops_set_account` 改資料庫（`audit` 記 `disable` 或 `admin`），提交後呼叫原有的 `reload`，204 之後才記 `done`。
+- 確認環境之後（停用時確認不到也照做，見上），`ow.ops_set_account` 改資料庫（`audit` 記 `disable` 或 `admin`），提交後呼叫原有的 `reload`，204 之後才記 `done`。
 - `reload` 沒成功：`reload_failed`，結束碼 1，說「還沒生效，請再執行同一行」。資料庫已經改好，再做一次不多記 `audit`、不改停用時間，但一定再呼叫 `reload`。
 - 恢復之後要重新登入。付款、退款與刪除帳號的規則不變。
 
@@ -428,18 +443,20 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 | 多久生效 | 指令說做完時，下一題就擋（呼叫 `site/reload`，8 秒內有結果） | 提交後馬上 |
 | 照常的 | 登入、開場、結束、付款、退款；已經送往 AI 的那一題答完、照樣記費用 | 已經有帳號的人登入與其他全部 |
 
-- `makeSite` 多一個選填的 `aiOn()`，由入口傳入，用一個交易問 `ow.switch_on('ai')`；沒傳就沒有這個開關（場次模組自己的檢查只套 0001）。開關存在全站物件的記憶體與儲存，每題不多等一趟、不查資料庫。重開後照上次的；從來沒讀到過就不放行（503）。
+- `makeSite` 多一個選填的 `aiOn()`，由入口傳入，用一個交易問 `ow.switch_on('ai')`；沒傳就沒有這個開關（場次模組自己的檢查只套 0001）。開關存在全站物件的記憶體與儲存，每題不多等一趟、不查資料庫。重開後照上次的。
+- 從來沒讀到過（剛部署）的時候，問題等第一次讀完再決定：同時來的共用那一次，每題最多等 3 秒；讀不到或太久才回 503，不送往 AI，下一題再試。讀到過之後每一題都不等，正在重讀也不等，照上次的。只有開關這樣；今天的費用還沒算好的照舊馬上回 503。
 - `site/reload` 每次都重新讀，不能共用更早開始的那一次，不然會讀到停止之前的。失敗時照上次的，工具記 `reload_failed`，再執行同一行。排程每 10 分鐘也重讀，所以最晚約 10 分鐘會生效。
 - `status` 顯示資料庫裡的設定；剛才的 `reload` 有沒有成功要看 `log`。
 - 少了開關那一列當作停止。資料庫連不上時這個工具不能停 AI，要到 Anthropic 後台停用金鑰。
 
 ### 身分與設定
-- 每人一個資料庫登入，`NOINHERIT`、只屬於 `ow_ops`、沒有其他權限；工具連線後先查，不符就不做。`ow_ops` 沒有任何資料表權限。`ow_app`、`ow_pay`、`ow_admin` 都叫不到營運的函式；`ow_app` 只多一個唯讀的 `ow.switch_on(name)`。
+- 每人一個資料庫登入，`NOINHERIT`、只屬於 `ow_ops`、沒有其他權限；工具連線後先查，不符就不做。`ow_ops` 沒有任何資料表權限。`ow_app`、`ow_pay`、`ow_admin` 都叫不到營運的函式；`ow_app` 只多兩個唯讀的 `ow.switch_on(name)`、`ow.run_open(run)`。
 - 營運的電腦要設 `OPS_DATABASE_URL`、`OPS_SITE_URL`、`OPS_ADMIN_KEY`（就是 `ADMIN_KEY`）。缺一個就不連線，不改用別的變數；密鑰不能寫在指令裡，不印出來。不是這台電腦的，網站只收 `https`，資料庫一定驗證憑證；呼叫網站不跟轉址、最多等 10 秒。
-- `scripts/ops.ts` 匯出 `ops(args, { on, admin, say })`（回結束碼；`on.tx(做的事)` 是一個交易，做的事拿到 `q(SQL, 參數)`、已經切成 `ow_ops`，`admin(路徑)` 送 `POST`、回狀態碼，`say` 印一行）與 `openDb(網址)`（回 `{ tx, end }`，身分不符就丟錯）。
+- `scripts/ops.ts` 匯出 `ops(args, { on, admin, say, where })`（回結束碼；`on.tx(做的事)` 是一個交易，做的事拿到 `q(SQL, 參數)`、已經切成 `ow_ops`，`admin(路徑)` 送 `POST`、回狀態碼，`say` 印一行；另外收 `where: { site, database }`，是要印的網站主機與資料庫主機、名稱）與 `openDb(網址)`（回 `{ tx, end }`，身分不符就丟錯）。
 
 ### 資料庫
 `db/0003_ops.sql`：
+- 新增給網站的 `ow.switch_on(name)`、`ow.run_open(run)`。
 - 新增 `ow.ops_log`、`ow.ops_switches`（`ai`、`signup` 兩列），都開 RLS。
 - 給 `ow_ops`：`ops_begin(action, target, reason, ticket)`（回 `run, code`）、`ops_end(run, code)`（已經有結果回 false）、`ops_account(run, key)`、`ops_orders(run, key)`、`ops_ai_cost(run, from, to)`、`ops_status(run)`、`ops_history(run, limit)`、`ops_refund(run, trade_no)`、`ops_set_account(run, key, active)`、`ops_switch(run, name, stopped)`。
 - 換掉 `ow.sign_in`（先看有沒有帳號，再看開關）、`ow.pay_refund_block` 與 `ow.pay_refund`（改叫共用的規則，結果不變）、`ow.pay_note`（理由只收代碼，存句子）。函式一律固定 `search_path`、收回 `public`。

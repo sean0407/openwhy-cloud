@@ -25,7 +25,7 @@
 //   env.quota(accountId).setState('active'｜'disabled'｜'deleted')：扣場那一半的遠端代理，由 src/index.ts 接線，
 //   Worker 和 Durable Object 裡拿到的 env 都有。沒給就不通知（扣場模組還沒接上時）。
 //   reload 看到停用或恢復、remove 刪掉帳號之後呼叫；資料庫提交後才呼叫，送的內容以資料庫當時的狀態為準。
-//   呼叫前先存好待補紀錄並排好鬧鐘，成功才清掉；對方失敗時 reload、刪除照樣算成功，10 分鐘內重試，一直試到成功。
+//   呼叫前先存好待補紀錄並排好鬧鐘，成功才清掉；對方失敗時刪除照樣算成功，管理的 reload 回 503；兩種都在 10 分鐘內重試，一直試到成功。
 //   共用的物件：綁定名稱固定是 ACCOUNTS，一個帳號一個，用 idFromName(帳號編號)。objects.ACCOUNTS 是登入這一半，
 //   外層類別（src/index.ts）把兩半接在同一個 ctx 上，外層的 alarm() 依序呼叫登入的 alarm() 和扣場的 flush()，一方出錯不擋另一方，
 //   所以登入這一半沒做完要自己排下一次鬧鐘，不能靠丟錯重試。
