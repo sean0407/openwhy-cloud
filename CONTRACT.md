@@ -16,7 +16,7 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 |---|---|---|
 | `GET /v1/auth/start?challenge=<S256>&port=<1024-65535>&state=<隨機>` | | 302 到 Google；完成後 302 到 `http://127.0.0.1:<port>/?code=…&state=…`（只允許這個位址） |
 | `GET /v1/auth/callback` | Google 帶回的 `code`、`state` | 302 到上面的本機位址；`state` 不對、用過或過期（10 分鐘）回 400，不轉址；登入碼名額滿了回 503，不轉址 |
-| `POST /v1/auth/token` | `{code, verifier}` | `{access, access_expires_at, refresh}`（時間都是 epoch 毫秒）；code 只能成功一次，60 秒內有效；code 或 verifier 不對（包括沒帶 verifier、型別不對）回 400，那個 code 同時作廢；回 503 時 code 沒有作廢，60 秒內可用同一個 code 再送 |
+| `POST /v1/auth/token` | `{code, verifier}` | `{access, access_expires_at, refresh}`（時間都是 epoch 毫秒）；code 只能成功一次，60 秒內有效；code 或 verifier 不對（包括沒帶 verifier、型別不對）回 400，那個 code 同時作廢；停止註冊時新使用者回 403，code 也作廢；回 503 時 code 沒有作廢，60 秒內可用同一個 code 再送 |
 | `POST /v1/auth/refresh` | `{refresh}` | 同上；舊 refresh 立即作廢，再拿舊的來用就登出這台裝置 |
 | `POST /v1/auth/logout` | | 204；立即失效，不等資料庫，寫不成的之後自己補 |
 | `GET /v1/me` | | `{id, email, interviews_left}` |
@@ -25,6 +25,8 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | `POST /v1/interviews/<uuid>/messages` | Claude Messages API 的內容 | 成功時逐段原樣轉送 SSE |
 | `POST /v1/interviews/<uuid>/end` | | `{id, state: "ended", charged}`；重送結果相同 |
 | `POST /v1/admin/accounts/<uuid>/reload` | `Authorization: Bearer <管理通道專用密鑰>` | 204；重新從資料庫讀這個帳號的停用與登入狀態，立即生效。只給管理指令用；沒帶或不對回 404，不透露有這條路徑；不會改任何資料，可重複呼叫 |
+| `POST /v1/admin/accounts/<uuid>/flush` | 同上 | 204；這個帳號還沒寫進資料庫的扣場都寫好了。沒寫完回 503。給代為退款用 |
+| `POST /v1/admin/site/reload` | 同上 | 204；全站物件重新讀 AI 的停止開關，下一題就生效。讀不到回 503，照上次的 |
 
 `messages` 的限制：`stream` 必須是 `true`；`model` 只收允許的清單；允許的模型是 `claude-sonnet-5-6`、`claude-haiku-5-5`；`max_tokens` 從 1 起，`interview` 與 `practice` 最多 4096，`prep` 最多 16000；內容最大 6 MB，扣掉圖片的 base64 之後最大 400 KB，超過回 413；內容區塊只收文字與 base64 圖片（不收網址來源、文件、工具），快取只收 5 分鐘那種（`cache_control` 不可帶 `ttl`），不合回 400，巢狀的內容也要查；圖片只收 jpeg、png、webp、gif，而且要是合法的 base64，不合法的不能從 400 KB 裡扣掉；`thinking` 只收 `{type: "adaptive"｜"disabled", display?}`，`output_config` 只收 `{effort?, format?}`，多的欄位回 400；圖片只能放在 `messages` 裡（`system` 只收文字），最多 20 張，不合回 400；App 送歷史對話時要先去掉上一輪的思考內容；只轉送 `model、max_tokens、system、messages、stream、thinking、output_config` 這幾個欄位，其他回 400。
 
@@ -38,10 +40,12 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | 404 | `not_found` | 沒有，或不是自己的（兩者回應相同） |
 | 409 | `conflict` | 同一個 id 用在不同用途，或場次已結束 |
 | 413 | `too_large` | 太大 |
+| 403 | `signup_stopped` | 營運停止新的註冊；只有 `POST /v1/auth/token` 的新使用者會遇到 |
 | 429 | `daily_limit` | 今天的次數用完（`interview` 20 場、`practice` 3 次、`prep` 10 次），明天就能再開；不帶 `retry-after` |
 | 429 | `spend_limit` | 到達個人或全站費用上限；AI 停止，App 其他功能照常 |
 | 429 | `too_fast` | 同一帳號任意 60 秒內超過 30 題（`prep` 也算，被拒的題不算）；帶 `retry-after`（秒），等完就能再問。同一帳號同時上傳太多條也回這個（見「接線」）。`GET /v1/auth/start` 同一個 IP 太頻繁也回這個，等 60 秒 |
 | 502 | `ai_failed` | AI 沒回應或拒絕；不含對方的原始錯誤 |
+| 503 | `ai_stopped` | 營運停止 AI；「AI 目前暫停，其他功能照常。」逐字稿與 App 其他功能照常 |
 | 503 | `unavailable` | 後端自己暫時不行，例如資料庫連不上；不含內部訊息 |
 
 已經開始轉送後才出錯：送 `event: error`，`data: {"type":"error","error":{"type":"ai_failed"}}`，然後結束。
@@ -239,6 +243,8 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 | `invoice`：已經在後台自己開好 | `select ow.pay_invoice_by_hand('<訂單編號>', 'issued', '<發票號碼>', '<開立時間>', '<理由>', now())` |
 | `invoice`：退款後自己作廢或折讓了 | 同上，狀態是 `'void'` 或 `'allowance'`，號碼與時間填 `null`。自己開的發票自訂編號不同，排程找不到，一定要由人作廢 |
 
+套用 0003 之後改用營運工具，上面的 `<理由>` 只收代碼（見「營運工具」），文字會被拒（`reason_code`）。
+
 誰、何時、做了什麼、理由都寫進訂單的 `closings`，只加不改。`at` 由營運填，另記資料庫自己的時間 `db_at`，兩者差很多時要查。
 
 ### 誰能做什麼
@@ -246,7 +252,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 |---|---|
 | `ow_app`（網站） | 讀自己的訂單（讀不到 Email、手機條碼、結案紀錄，也讀不到發票表，發票狀態與號碼由 `pay_orders` 給）；`pay_orders`、`pay_unfinished`（只回有沒有還沒做完的）、`pay_link`、`pay_open`、`pay_who`、`pay_check_barcode`、`pay_start`、`pay_refund_block`、`pay_refund`。加不了場次，寫不進付款、退款、發票結果 |
 | `ow_pay`（收款） | 沒有任何資料表權限；只能執行 `pay_paid`、`pay_unpaid`、`pay_next`、`pay_paused`、`pay_auth_bad`、`pay_refunded`、`pay_refund_failed`、`pay_invoice_next`、`pay_invoice_done`、`pay_invoice_to_ecpay`、`pay_swept`、`pay_pause`、`pay_pause_barcode`、`pay_stuck` |
-| `ow_ops`（營運，一人一個帳號） | 只有 `pay_stuck`、`pay_close_refund`、`pay_set_auth`、`pay_invoice_ecpay`、`pay_invoice_by_hand` |
+| `ow_ops`（營運，一人一個帳號） | 只有 `pay_stuck`、`pay_close_refund`、`pay_set_auth`、`pay_invoice_ecpay`、`pay_invoice_by_hand`；0003 之後加上「營運工具」列的函式 |
 
 資料庫另外自己守住：一張訂單的場次合計只會是 0 或 1，狀態要相符，收回後餘額不能是負的；訂單與發票不能刪，下單內容與綠界編號不能改（人工補的授權單號例外，要和紀錄一起改）。上鎖順序是扣場的帳號鎖 → 帳號 → 場次帳 → 訂單 → 發票。
 
@@ -286,6 +292,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 | `/v1/auth/*`、`/v1/me`、`POST /v1/admin/accounts/<uuid>/reload` | 登入 `createAuth(env).handle` |
 | `PUT /v1/interviews/<uuid>`、`POST /v1/interviews/<uuid>/end` | 入口自己認人、讀內容，呼叫場次的 `open`、`end` |
 | `POST /v1/interviews/<uuid>/messages` | 轉送 `makeMessages(…)`，用 `admit` 併成一趟（見「每題等幾趟」），每個請求各建一個，傳 `waitUntil: (p) => ctx.waitUntil(p)` |
+| `POST /v1/admin/accounts/<uuid>/flush`、`POST /v1/admin/site/reload` | 入口自己比對 `ADMIN_KEY`，呼叫帳號物件的 `flush`、全站物件的 `reload` |
 | `/v1/pay`、`/v1/pay/*`、`/pay`、`/pay/*` | 付款 `createPay(env).handle` |
 
 - 其他路徑或方法一律 404 `not_found`，不說明原因；`/v1/payments`、`/payment` 這種只是開頭像的也是。
@@ -335,7 +342,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - 付款用的 `quota(id)` 就是帳號物件的代理；退款前的 `flush()` 是真的跨物件呼叫。
 
 ### 排程
-每 10 分鐘（`*/10 * * * *`）呼叫一次 `sweep()`。`done` 是 false、`stuck` 有東西、或設定不對，就通知：`console.error` 一行，開頭是 `[alert]`；有設 `ALERT_URL` 再送一次 `POST`，內容是 `{"text": "…"}`（只有種類、訂單編號、時間、設定名稱與固定的原因），逾時 10 秒、不跟轉址。送不到只記 `[alert] not delivered`，不影響排程，也不寫網址。付款關閉、也沒有沒做完的訂單時不通知。一次都沒跑成功過就不能下單（見「付款」）。
+每 10 分鐘（`*/10 * * * *`）呼叫一次 `sweep()`，也叫全站物件重讀一次 AI 的停止開關（各做各的，一邊出錯不影響另一邊；讀不到不另外通知，設定不對時不讀）。`done` 是 false、`stuck` 有東西、或設定不對，就通知：`console.error` 一行，開頭是 `[alert]`；有設 `ALERT_URL` 再送一次 `POST`，內容是 `{"text": "…"}`（只有種類、訂單編號、時間、設定名稱與固定的原因），逾時 10 秒、不跟轉址。送不到只記 `[alert] not delivered`，不影響排程，也不寫網址。付款關閉、也沒有沒做完的訂單時不通知。一次都沒跑成功過就不能下單（見「付款」）。
 - 一次最多列 20 張，超過的寫還有幾張（`and 5 more`）。`auth`（授權單號要不到或不符）排最前面，最近發現的先列；其他的從卡最久的列起。紀錄那一行用同樣的順序。
 - 和付款無關的設定不對（費用上限、AI、Google、管理密鑰、綁定）：網站照樣全部 503，但 `sweep()` 照跑，不然已經付的錢沒人補；通知同時列出設定與卡住的訂單。`ENVIRONMENT`、`DATABASE_URL` 付款也要用，不對時不跑，只通知。
 - 沒設 `ALERT_URL` 時不會有人主動收到通知，要自己去看：Cloudflare 後台 → Workers & Pages → 這個 Worker → Observability（Logs），搜尋 `[alert]`、`[config]`；或在終端機用 `wrangler tail --env <環境> --search "[alert]"` 看即時的。紀錄只留幾天（依方案，上線前確認），所以開放收款之前要設好 `ALERT_URL`。通知超過 20 張時，完整清單用 `select * from ow.pay_stuck(now())` 看。
@@ -360,5 +367,84 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - 密鑰只在 `secrets.required` 列名稱，值用 `wrangler secret put` 設定。檔案裡沒有帳號代碼、金鑰、連線字串。
 - 平台自己的紀錄會帶完整網址：`observability` 要關掉 `invocation_logs` 與 `traces`，並開 `redact_query_string`；不開 `logpush`、不接其他紀錄服務。
 
+## 營運工具（`db/0003_ops.sql`）
+營運人員在自己的電腦執行 `node scripts/ops.ts <指令>`，沒有網頁後台，`src/` 不能引用它。檢查在 `test/ops/`。
+
+### 指令
+| 指令 | 做什麼 |
+|---|---|
+| `account <帳號編號｜訂單編號｜Email>` | 查帳號：Email、建立與停用時間、剩餘場次、今天的 AI 費用 |
+| `orders <同上>` | 查訂單，新的在前，最多 50 筆；附現在為什麼不能退 |
+| `ai-cost <從> <到>` | 每天全站的 AI 費用（含已刪除的帳號），和這段期間用最多的 20 個帳號；最多 92 天 |
+| `status`、`stuck`、`log [筆數]` | 兩個開關；卡住的付款（`ow.pay_stuck`）；操作紀錄（預設 50，最多 500） |
+| `refund <訂單編號>` | 代為退款 |
+| `account-stop｜account-start <帳號編號｜訂單編號>` | 停用、恢復帳號 |
+| `ai stop｜start`、`signup stop｜start` | 全站停止、恢復 AI 或新的註冊 |
+| `close-refund <訂單編號> refunded｜not-refunded`、`set-auth <訂單編號> <授權單號>`、`invoice-ecpay <訂單編號>`、`invoice-hand <訂單編號> issued <號碼> <開立時間>`、`invoice-hand <訂單編號> void｜allowance` | 「人工處理」的四個函式，規則不變。開立時間沒寫時區就是台灣時間 |
+
+- 退款與處理卡住的只收訂單編號。同一個 Email 可能有好幾個帳號，所以 Email 只能用來查。
+- **會改資料的**要 `--reason <代碼>`，而且同一行再加 `--yes` 才做。沒加時在交易裡做一次再全部取消，說出現在的狀態、會改成什麼、做不做得到；不改資料，也不呼叫網站。
+- **個資預設遮住**：Email 只留第一個字加 `***`，處理紀錄不顯示。`account`、`orders` 加 `--reveal --reason <代碼>` 才看得到，那一次另外記成 `account.reveal`、`orders.reveal`。手機條碼、Google 識別碼怎樣都不顯示；帳號刪除了的訂單不顯示 Email。先記好結果才印，記不到就不印。
+- 要追查時加 `--ticket <內部單號>`：英數字與連字號，1 到 32 字，要有數字，數字合計少於 8 個（免得貼到電話）。
+- 結束碼：0 做完；1 沒做、沒做完或不確定；2 打錯，印用法，不連資料庫。多的、重複的、缺值的參數都算打錯。
+- 失敗只印固定的句子，不印資料庫的原文。印出來的字先去掉控制字元。
+
+### 每個動作都留紀錄
+- 三個交易：`ow.ops_begin` 先記一筆並提交 → 做 → `ow.ops_end` 記結果。開頭記不到就什麼都不做。成功是 `done`，只看不做是 `preview`，其他是拒絕或失敗的代碼。只有開頭沒有結果的，`log` 寫「沒有結果，要去查」。
+- `ow.ops_log` 只加不改，連資料庫擁有者也改不了：時間、誰（資料庫帳號）、動作、對象、理由代碼、單號、結果。每一欄都檢查格式，放不進文字與個資。對象是訂單編號、帳號編號、日期範圍或開關名稱；Email 換成帳號編號，找不到寫 `unknown`，不只一個寫 `multiple`。帳號刪除後編號還在，但已經查不到是誰。
+- 除了四個舊函式與 `pay_stuck`，每個函式都要帶 `run`：自己開的、已經提交、10 分鐘內、還沒結束、動作與對象都相同，不然是 `ops_run`。
+- 理由不對、單號不對也記一筆（`reason_code`、`bad_ticket`），不留下送來的內容。
+
+理由和公司版同一套代碼：
+| 動作 | 可以用 |
+|---|---|
+| 查詢（只有 `--reveal` 必填） | `customer_request`、`investigate`、`security`、`legal`、`other` |
+| `refund` | `customer_request`、`duplicate`、`our_error`、`legal`、`other` |
+| `account.stop` | `customer_request`、`abuse`、`security`、`legal`、`other` |
+| `account.start` | `customer_request`、`our_error`、`resolved`、`legal`、`other` |
+| `ai.stop` | `maintenance`、`cost`、`abuse`、`security`、`legal`、`other` |
+| `signup.stop` | `maintenance`、`abuse`、`security`、`legal`、`other` |
+| `ai.start`、`signup.start` | `resolved`、`maintenance`、`our_error`、`restored`、`other` |
+| `invoice-ecpay` | `barcode_invalid`、`ecpay_checked`、`customer_request`、`our_error`、`other` |
+| `close-refund`、`set-auth`、`invoice-hand` | `ecpay_checked`、`customer_request`、`duplicate`、`our_error`、`restored`、`legal`、`other` |
+
+訂單的 `closings` 存代碼對應的固定句子：客戶要求、重複付款、我們弄錯了、濫用、資安問題、維護、AI 費用異常、法律要求、問題已經處理好、查問題、已經在綠界後台核對過、手機條碼不能用、還原後照紀錄補記、其他（依序是 `customer_request`、`duplicate`、`our_error`、`abuse`、`security`、`maintenance`、`cost`、`legal`、`resolved`、`investigate`、`ecpay_checked`、`barcode_invalid`、`restored`、`other`）。
+
+### 代為退款
+1. 先呼叫 `flush`，讓還沒寫進資料庫的扣場寫好。不是 204 就停在這裡：`flush_failed`，什麼都沒改。
+2. `ow.ops_refund`：和使用者自己退款同一份規則、同一把鎖，時間用資料庫的。拆出共用的函式，不抄第二份。差別只有：停用的帳號也能退；帳號刪除了是 `account_gone`；`tried_at` 留空；`closings` 記一筆 `refund`。`done` 和退款同一個交易。
+3. 送到綠界、開折讓或作廢都由原本的排程做。營運的電腦沒有綠界金鑰，也不呼叫綠界，所以要說「錢還沒有退」。
+- 再做一次是 `refund_state`，不會退兩次。提交後斷線，用 `ops_end` 問有沒有做完；也問不到就說「不確定有沒有做完」，結束碼 1。
+
+### 停用與恢復帳號
+- `ow.ops_set_account` 改資料庫（`audit` 記 `disable` 或 `admin`），提交後呼叫原有的 `reload`，204 之後才記 `done`。
+- `reload` 沒成功：`reload_failed`，結束碼 1，說「還沒生效，請再執行同一行」。資料庫已經改好，再做一次不多記 `audit`、不改停用時間，但一定再呼叫 `reload`。
+- 恢復之後要重新登入。付款、退款與刪除帳號的規則不變。
+
+### 全站停止
+| | 停止 AI | 停止註冊 |
+|---|---|---|
+| 擋在哪裡 | 全站物件的 `reserve`，回 `ai_stopped` | `ow.sign_in`，沒有帳號的人回 `signup_stopped`，不留下帳號 |
+| 多久生效 | 指令說做完時，下一題就擋（呼叫 `site/reload`，8 秒內有結果） | 提交後馬上 |
+| 照常的 | 登入、開場、結束、付款、退款；已經送往 AI 的那一題答完、照樣記費用 | 已經有帳號的人登入與其他全部 |
+
+- `makeSite` 多一個選填的 `aiOn()`，由入口傳入，用一個交易問 `ow.switch_on('ai')`；沒傳就沒有這個開關（場次模組自己的檢查只套 0001）。開關存在全站物件的記憶體與儲存，每題不多等一趟、不查資料庫。重開後照上次的；從來沒讀到過就不放行（503）。
+- `site/reload` 每次都重新讀，不能共用更早開始的那一次，不然會讀到停止之前的。失敗時照上次的，工具記 `reload_failed`，再執行同一行。排程每 10 分鐘也重讀，所以最晚約 10 分鐘會生效。
+- `status` 顯示資料庫裡的設定；剛才的 `reload` 有沒有成功要看 `log`。
+- 少了開關那一列當作停止。資料庫連不上時這個工具不能停 AI，要到 Anthropic 後台停用金鑰。
+
+### 身分與設定
+- 每人一個資料庫登入，`NOINHERIT`、只屬於 `ow_ops`、沒有其他權限；工具連線後先查，不符就不做。`ow_ops` 沒有任何資料表權限。`ow_app`、`ow_pay`、`ow_admin` 都叫不到營運的函式；`ow_app` 只多一個唯讀的 `ow.switch_on(name)`。
+- 營運的電腦要設 `OPS_DATABASE_URL`、`OPS_SITE_URL`、`OPS_ADMIN_KEY`（就是 `ADMIN_KEY`）。缺一個就不連線，不改用別的變數；密鑰不能寫在指令裡，不印出來。不是這台電腦的，網站只收 `https`，資料庫一定驗證憑證；呼叫網站不跟轉址、最多等 10 秒。
+- `scripts/ops.ts` 匯出 `ops(args, { on, admin, say })`（回結束碼；`on.tx(做的事)` 是一個交易，做的事拿到 `q(SQL, 參數)`、已經切成 `ow_ops`，`admin(路徑)` 送 `POST`、回狀態碼，`say` 印一行）與 `openDb(網址)`（回 `{ tx, end }`，身分不符就丟錯）。
+
+### 資料庫
+`db/0003_ops.sql`（還沒寫，由寫程式的人提出，總控放進 `db/`）：
+- 新增 `ow.ops_log`、`ow.ops_switches`（`ai`、`signup` 兩列），都開 RLS。
+- 給 `ow_ops`：`ops_begin(action, target, reason, ticket)`（回 `run, code`）、`ops_end(run, code)`（已經有結果回 false）、`ops_account(run, key)`、`ops_orders(run, key)`、`ops_ai_cost(run, from, to)`、`ops_status(run)`、`ops_history(run, limit)`、`ops_refund(run, trade_no)`、`ops_set_account(run, key, active)`、`ops_switch(run, name, stopped)`。
+- 換掉 `ow.sign_in`（先看有沒有帳號，再看開關）、`ow.pay_refund_block` 與 `ow.pay_refund`（改叫共用的規則，結果不變）、`ow.pay_note`（理由只收代碼，存句子）。函式一律固定 `search_path`、收回 `public`。
+- 先套用 0003 再部署新程式：舊程式在 0003 上照常。
+- 回復檔 `db/rollback/0003_ops.sql` 要比 0002 的先執行：`ops_log` 有任何一列就拒絕，什麼都不動；不然刪掉上面的，四個函式換回原文。
+
 ## 範圍
-`src/contract.ts`、`src/fake/`、`test/contract/`、`db/`、`src/index.ts`、設定檔只由總控改。`cloud:auth`→`src/auth/`、`cloud:relay`→`src/relay/`、`cloud:quota`→`src/quota/`、`cloud:pay`→`src/pay/`、`cloud:ops`→`src/ops/`，各自的測試在 `test/<名稱>/`。
+`src/contract.ts`、`src/fake/`、`test/contract/`、`db/`、`src/index.ts`、設定檔只由總控改。`cloud:auth`→`src/auth/`、`cloud:relay`→`src/relay/`、`cloud:quota`→`src/quota/`、`cloud:pay`→`src/pay/`、`cloud:ops`→`scripts/ops.ts`，各自的測試在 `test/<名稱>/`。
