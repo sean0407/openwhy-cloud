@@ -28,6 +28,8 @@ export type SiteObject = {
   reserve(key: string, micros: number): Promise<Reply<null>>;
   /** 同一個 key 只算一次，金額不同時取大的；micros 是 0 就只放掉預扣 */
   settle(bills: Bill[]): Promise<Reply<null>>;
+  /** 重新讀 AI 的停止開關；讀不到就照上次的，回 unavailable */
+  reload(): Promise<Reply<null>>;
 };
 
 /** 帳號物件的遠端呼叫 */

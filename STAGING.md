@@ -35,11 +35,12 @@ npx --yes neon@9.25.0 connection-string --project-id <專案編號> \
   | npx wrangler secret bulk --env staging
 ```
 
-- 用專案擁有者、不經過連線池的連線。在同一個交易裡依序執行 `db/0001_core.sql`、`db/0002_pay.sql`，再用 SQL 開放 `ow_app` 登入。角色一律由 SQL 建立：從 Neon 後台或 API 建的會跳過每個帳號的資料隔離。
+- 用專案擁有者、不經過連線池的連線。在同一個交易裡依序執行 `db/` 裡還沒套用的 SQL 檔（`0001_core.sql`、`0002_pay.sql`、`0003_ops.sql`），再用 SQL 開放 `ow_app` 登入。角色一律由 SQL 建立：從 Neon 後台或 API 建的會跳過每個帳號的資料隔離。
 - `ow_admin`、`ow_ops`、`ow_pay` 都不能登入。要測付款時才開 `ow_pay`，並設定 `PAY_DATABASE_URL` 與綠界的測試金鑰。
 - 自動改成連線池的主機、只留 `sslmode=require`（Workers 做不到 `channel_binding`）。
 - `ADMIN_KEY` 隨機產生；`ANTHROPIC_API_KEY` 是假的字樣；Google 的兩個先放 `not-set-yet`，第一次才放。
 - Worker 還不存在時，wrangler 會先建一個空的。中途失敗就整行重跑：資料表已經有就不再建，只換密碼。
+- **資料庫早就建好、只差新的 SQL 檔時**：一樣先整行重跑，螢幕會說套用了哪幾份，看到 `0003_ops.sql` 再做指令 B。順序不能反：新程式在舊資料庫上讀不到停止開關，每一題都會回 503。密碼和 `ADMIN_KEY` 會跟著換。
 
 ### 指令 B：部署
 
@@ -69,6 +70,21 @@ npx --yes neon@9.25.0 connection-string --project-id <專案編號> | node scrip
 ```
 
 本機先跑一遍（真的 workerd 與 Postgres，不連外；資料夾用完自己清）：`node scripts/measure-staging.ts --local=<空的暫存資料夾>`。
+
+### 指令 E：營運工具（要試才做）
+
+1. 用資料庫擁有者連線，替每位營運人員各建一個登入。密碼用 psql 的 `\password` 設，不要寫在 SQL 裡：
+
+   ```sql
+   create role <英文代號> login noinherit;
+   grant ow_ops to <英文代號>;
+   ```
+
+   角色一樣只能用 SQL 建。代號只能用英數字、`-`、`_`，會永久留在操作紀錄，不要用 Email。
+2. 在自己的電腦設 `OPS_DATABASE_URL`（這個登入）、`OPS_SITE_URL`（`$STAGING_URL`）、`OPS_ADMIN_KEY`（和 Worker 的 `ADMIN_KEY` 一樣），執行 `node scripts/ops.ts status`。不加參數會印用法。
+3. 沒設定付款時這裡不跑排程，所以不會每 10 分鐘重讀停止開關。`ai stop` 說「還沒生效」時一定要再執行同一行。
+
+還原：`drop role <英文代號>`。有操作紀錄之後，`db/rollback/0003_ops.sql` 會拒絕執行。
 
 ## 假的 AI
 

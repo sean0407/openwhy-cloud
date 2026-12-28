@@ -14,6 +14,9 @@ const SWEEP_GAP_MS = 30 * 1000;
 /** 一次讀幾筆；刪除一次最多 128 個鍵 */
 const PAGE = 128;
 
+/** 營運停止註冊，而這個人還沒有帳號：資料庫丟的固定代碼 */
+const signupStopped = (e: unknown) => { const { code, message } = e as { code?: unknown; message?: unknown }; return code === 'P0001' && message === 'signup_stopped'; };
+
 export type GoogleUser = { sub: string; email: string };
 /** n：發出的順序，重新啟動後照它排 */
 type Code = GoogleUser & { challenge: string; until: number; n: number };
@@ -75,7 +78,7 @@ export class Signins {
       try {
         if (!same(challenge, found.challenge)) throw new ApiError('bad_request');
         const id = await this.#db.run(null, by, async (tx) => {
-          const [row] = await tx`select id from ow.sign_in(${sub}, ${email})`;
+          const [row] = await tx`select id from ow.sign_in(${sub}, ${email})`.catch((e) => { throw signupStopped(e) ? new ApiError('signup_stopped') : e; });
           await this.#check(key); // 在交易裡查：剛被刪除的話整個退回，不會留下新帳號
           return row!.id as string;
         });

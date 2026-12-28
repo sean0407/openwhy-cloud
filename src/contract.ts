@@ -49,6 +49,7 @@ export interface Relay {
 export const ERRORS = {
   bad_request: { status: 400, message: '送出的內容不對。' },
   signed_out: { status: 401, message: '請重新登入。' },
+  signup_stopped: { status: 403, message: '目前暫停新的註冊，已經有帳號的人照常登入。' },
   no_interviews_left: { status: 402, message: '場次已經用完。' },
   not_found: { status: 404, message: '找不到這個項目。' },
   conflict: { status: 409, message: '這一場已經結束，或編號已用在別的用途。' },
@@ -57,6 +58,7 @@ export const ERRORS = {
   spend_limit: { status: 429, message: '已到費用上限，AI 暫停使用。' },
   too_fast: { status: 429, message: '送得太快了，請稍後再試。' },
   ai_failed: { status: 502, message: 'AI 沒有回應，請再試一次。' },
+  ai_stopped: { status: 503, message: 'AI 目前暫停，其他功能照常。' },
   unavailable: { status: 503, message: '服務暫時不能用，請稍後再試。' },
 } as const;
 

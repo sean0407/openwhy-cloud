@@ -439,7 +439,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - `scripts/ops.ts` 匯出 `ops(args, { on, admin, say })`（回結束碼；`on.tx(做的事)` 是一個交易，做的事拿到 `q(SQL, 參數)`、已經切成 `ow_ops`，`admin(路徑)` 送 `POST`、回狀態碼，`say` 印一行）與 `openDb(網址)`（回 `{ tx, end }`，身分不符就丟錯）。
 
 ### 資料庫
-`db/0003_ops.sql`（還沒寫，由寫程式的人提出，總控放進 `db/`）：
+`db/0003_ops.sql`：
 - 新增 `ow.ops_log`、`ow.ops_switches`（`ai`、`signup` 兩列），都開 RLS。
 - 給 `ow_ops`：`ops_begin(action, target, reason, ticket)`（回 `run, code`）、`ops_end(run, code)`（已經有結果回 false）、`ops_account(run, key)`、`ops_orders(run, key)`、`ops_ai_cost(run, from, to)`、`ops_status(run)`、`ops_history(run, limit)`、`ops_refund(run, trade_no)`、`ops_set_account(run, key, active)`、`ops_switch(run, name, stopped)`。
 - 換掉 `ow.sign_in`（先看有沒有帳號，再看開關）、`ow.pay_refund_block` 與 `ow.pay_refund`（改叫共用的規則，結果不變）、`ow.pay_note`（理由只收代碼，存句子）。函式一律固定 `search_path`、收回 `public`。
