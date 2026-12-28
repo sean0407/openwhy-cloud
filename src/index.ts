@@ -3,10 +3,11 @@
 import { DurableObject } from 'cloudflare:workers';
 import postgres from 'postgres';
 import { createAuth, objects, session, type AuthEnv } from './auth/index.ts';
-import { UUID, deadline, json, limit, readObject, type Ctx } from './auth/common.ts';
+import { BACKGROUND_MS, UUID, bearer, deadline, empty, json, limit, readObject, same, type Ctx } from './auth/common.ts';
+import { Db } from './auth/db.ts';
 import { ApiError, CALL_MS, MAX_TOKENS, SPEND_GLOBAL_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS, type Auth, type ErrorBody, type Grant, type Kind, type Quota } from './contract.ts';
 import { createPay, payConfig, type PayEnv, type Swept } from './pay/index.ts';
-import { no, type Reply } from './quota/common.ts';
+import { no, transact, type Reply } from './quota/common.ts';
 import { makeAccount, makeQuota, makeSite, type AccountObject, type SiteObject, type Store } from './quota/index.ts';
 import { makeMessages } from './relay/index.ts';
 
@@ -138,7 +139,7 @@ export class Accounts extends DurableObject {
     this.store = sharing(ctx);
     this.now = clockOf(env);
     this.login = new objects.ACCOUNTS(half(ctx, this.store), authEnv(env));
-    const site: SiteObject = { flush: () => siteAt(env).flush(), reserve: (...a) => siteAt(env).reserve(...a), settle: (...a) => siteAt(env).settle(...a) };
+    const site: Pick<SiteObject, 'reserve' | 'settle'> = { reserve: (...a) => siteAt(env).reserve(...a), settle: (...a) => siteAt(env).settle(...a) };
     this.quota = makeAccount({
       id: ctx.id.name, store: this.store, sql: connect(env, 5, 1), now: this.now, perAccountMicros: micros(env.SPEND_PER_ACCOUNT_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS) ?? 0,
       site,
@@ -202,7 +203,7 @@ export class Signins extends DurableObject {
 }
 expose(Signins, 'login', methods(objects.SIGNINS));
 
-/** 全站今天的費用，全站一個 */
+/** 全站今天的費用與 AI 的停止開關，全站一個 */
 export class Site extends DurableObject {
   site: SiteObject;
   store: ReturnType<typeof sharing>;
@@ -211,11 +212,15 @@ export class Site extends DurableObject {
     super(ctx, env);
     this.store = sharing(ctx);
     this.now = clockOf(env);
-    this.site = makeSite({ store: this.store, sql: connect(env, 10, 2), now: this.now, globalMicros: micros(env.SPEND_GLOBAL_DAY_MICROS, SPEND_GLOBAL_DAY_MICROS) ?? 0 });
+    const sql = connect(env, 10, 2);
+    this.site = makeSite({
+      store: this.store, sql, now: this.now, globalMicros: micros(env.SPEND_GLOBAL_DAY_MICROS, SPEND_GLOBAL_DAY_MICROS) ?? 0,
+      aiOn: () => transact(sql, '', async (tx) => (await tx`select ow.switch_on('ai') as yes`)[0]!.yes === true),
+    });
   }
   async alarm() { await ring(this.store, this.now, [() => this.site.flush()]); }
 }
-expose(Site, 'site', ['flush', 'reserve', 'settle'] satisfies (keyof SiteObject)[]);
+expose(Site, 'site', ['flush', 'reserve', 'settle', 'reload'] satisfies (keyof SiteObject)[]);
 
 // ── 分路 ──
 function failure(e: unknown): Response {
@@ -278,6 +283,23 @@ async function interviews(env: Env, ctx: Context, request: Request, id: string, 
   return json({ id, kind, state: 'open', charged });
 }
 
+/** 營運工具用的三條：重讀 AI 的停止開關、補寫一個帳號的扣場、這個資料庫裡有沒有這一次營運動作。不對的一律 404，不透露有這條路 */
+const ADMIN = /^\/v1\/admin\/(?:site\/reload|accounts\/([^/]+)\/flush|runs\/([^/]+)\/check)$/;
+async function manage(env: Env, request: Request, [, account, run]: RegExpExecArray, by: number): Promise<Response> {
+  const id = (account ?? run)?.toLowerCase();
+  if (request.method !== 'POST' || !same(bearer(request), env.ADMIN_KEY!) || (id !== undefined && !UUID.test(id))) throw new ApiError('not_found');
+  if (id === undefined) {
+    if (!(await limit(by, siteAt(env).reload())).ok) throw new ApiError('unavailable');
+  } else if (account) {
+    if (await limit(by + 500, accountAt(env, id).flush(by)) !== true) throw new ApiError('unavailable');
+  } else if (!await runOpen(env, id, by)) throw new ApiError('conflict');
+  return empty();
+}
+async function runOpen(env: Env, run: string, by: number): Promise<boolean> {
+  const db = new Db(authEnv(env), 1, 1);
+  try { return await db.run(null, by, async (tx) => (await tx`select ow.run_open(${run}) as yes`)[0]!.yes === true); } finally { await db.close(); }
+}
+
 /** 限制器自己壞掉時照常放行：登入模組還有自己的名額 */
 async function tooFast(env: Env, request: Request, by: number): Promise<boolean> {
   try { return !(await limit(by, env.START_LIMIT.limit({ key: request.headers.get('cf-connecting-ip') ?? '' }))).success; } catch { return false; }
@@ -299,6 +321,8 @@ async function route(request: Request, env: Env, ctx: Context): Promise<Response
     complain(payProblems(env));
     return createPay({ ...payEnv(env), waitUntil: (p) => ctx.waitUntil(p) }).handle(request, by);
   }
+  const admin = ADMIN.exec(pathname);
+  if (admin) return manage(env, request, admin, by);
   const [, given = '', rest = ''] = /^\/v1\/interviews\/([^/]+)(\/end|\/messages)?$/.exec(pathname) ?? [], id = given.toLowerCase();
   const action = `${request.method} ${rest}`;
   if (UUID.test(id) && ['PUT ', 'POST /end', 'POST /messages'].includes(action)) return interviews(env, ctx, request, id, action, by);
@@ -318,6 +342,11 @@ async function sweep(env: Env): Promise<string[]> {
   found.push(...stuck.slice(0, LISTED).map((s) => `${s.kind} ${s.trade_no} since ${s.since.toISOString()}`));
   if (stuck.length > LISTED) found.push(`and ${stuck.length - LISTED} more`);
   return found;
+}
+/** 有人改了開關卻沒叫到 reload 時，最晚這時生效。讀不到就照上次的，不另外通知 */
+async function rereadSwitch(env: Env) {
+  if (problems(env).bad.length) return;
+  try { await limit(deadline(BACKGROUND_MS), siteAt(env).reload()); } catch { /* 下一次再讀 */ }
 }
 async function tick(env: Env) {
   const { bad, paying } = problems(env), url = text(env.ALERT_URL), usable = URL.canParse(url) && new URL(url).protocol === 'https:';
@@ -340,5 +369,8 @@ async function tick(env: Env) {
 
 export default {
   fetch: (request: Request, env: Env, ctx: Context): Promise<Response> => route(request, env, ctx).catch(failure),
-  scheduled: (_event: unknown, env: Env): Promise<void> => tick(env),
+  async scheduled(_event: unknown, env: Env): Promise<void> {
+    const reread = rereadSwitch(env);
+    try { await tick(env); } finally { await reread; }
+  },
 };

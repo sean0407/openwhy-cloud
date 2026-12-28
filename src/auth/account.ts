@@ -126,11 +126,12 @@ export class AccountHalf {
     });
   }
 
-  /** 照資料庫重讀；通知扣場失敗也算成功，鬧鐘會補 */
+  /** 照資料庫重讀。扣場沒收到就回 unavailable，登入這一半照樣改好了，鬧鐘會補送 */
   reload(id: string, by: number) {
     return answer(() => this.#queue(by, async () => {
       await this.#owe(id);
       await this.#apply(by, await this.#read(by));
+      if (this.#s.sync) throw new ApiError('unavailable');
       return null;
     }));
   }

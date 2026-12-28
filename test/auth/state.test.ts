@@ -24,7 +24,11 @@ async function out(h: RealHarness, p: Person) {
   await isError(await refresh(h, p.t.refresh), 'signed_out');
 }
 const act: Record<'disabled' | 'deleted', (h: RealHarness, p: Person) => Promise<void>> = {
-  disabled: async (h, p) => { await h.dbDisable(p.id); await reload(h, p.id); },
+  disabled: async (h, p) => {
+    await h.dbDisable(p.id);
+    const res = await h.handle(bearer(ADMIN_KEY, 'POST', `/v1/admin/accounts/${p.id}/reload`));
+    assert.equal(res.status, h.quota.answer === down ? 503 : 204, await res.text()); // 對方沒收到就還沒做完
+  },
   deleted: async (h, p) => { assert.equal((await erase(h, p)).status, 204); },
 };
 

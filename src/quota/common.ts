@@ -28,6 +28,8 @@ export type SiteObject = {
   reserve(key: string, micros: number): Promise<Reply<null>>;
   /** 同一個 key 只算一次，金額不同時取大的；micros 是 0 就只放掉預扣 */
   settle(bills: Bill[]): Promise<Reply<null>>;
+  /** 重新讀 AI 的停止開關；讀不到就照上次的，回 unavailable */
+  reload(): Promise<Reply<null>>;
 };
 
 /** 帳號物件的遠端呼叫 */
@@ -62,6 +64,8 @@ export const dayStart = (ms: number) => Date.parse(dayOf(ms)) - DAY_UTC_OFFSET_M
 /** 資料庫一次最多等多久；要比交易自己的逾時長 */
 export const DB_WAIT_MS = 15_000;
 export const SITE_WAIT_MS = 10_000;
+/** 剛部署、還沒讀到過 AI 的停止開關時，一題最多等它多久 */
+export const SWITCH_WAIT_MS = 3000;
 /** 有人在等、又沒說等到什麼時候的，最多等這麼久 */
 export const USER_WAIT_MS = 6500;
 /** 沒做完的事多久後由鬧鐘補做；一直失敗就加倍，最久 5 分鐘 */
