@@ -148,6 +148,84 @@ check('回答到一半帳號物件重開：這一題照樣答完，不會被當�
   assert.match(await r.all(), /第二段/);
   await w.settled();
 });
+for (const [when, wait] of [['馬上', 0], ['過一陣子', 1500]] as const)
+  check(`回答到一半帳號物件重開，${when}停用：這一題還是會停，費用照記`, async (w) => {
+    const p = await w.signIn(), id = (await w.credits(p, 2), await w.open(p)), { ai, r } = await talking(w, p, id), before = await w.spent(p);
+    let stopped = false;
+    w.objects.breakCalls(w.objects.at('ACCOUNTS', p.id));
+    await sleep(wait);
+    assert.equal(await w.disable(p), 204);
+    const watch = async () => { while (!stopped) await ai.aborted().then(() => { stopped = true; }, () => sleep(50)); };
+    await within(watch(), '重開之後停用，正在回答的要停', 5000);
+    await r.all().catch(() => {});
+    await w.settled();
+    assert.ok(await w.spent(p) > before, '費用要留下');
+  });
+for (const silent of [false, true])
+  check(`App 斷線（${silent ? 'AI 還沒回應' : '正在回答'}）：送往 AI 的請求馬上中止`, async (w) => {
+    const p = await w.signIn(), id = await w.open(p, 'practice');
+    await w.answer(p, id);
+    const ai = upstream({ silent }), app = new AbortController(), before = await w.spent(p);
+    w.answers.push(ai);
+    const asking = w.ask(p, id, app.signal);
+    await ai.called;
+    const r = silent ? undefined : reading(await asking);
+    if (r) { ai.push(start + textDelta('ANSWER-TEXT 第一段')); await r.until('第一段'); }
+    collect();
+    await sleep(20);
+    collect();
+    app.abort();
+    await ai.aborted();
+    await asking.then((x) => (r ? undefined : x.text()), () => {});
+    await w.settled();
+    assert.ok(await w.spent(p) > before, '可能已經收費，照估算記');
+  });
+
+// ── 共用的鬧鐘 ──
+/** 兩半同時設鬧鐘；第 slow 個（從 0 起）讀鬧鐘的，拿到的是舊的 */
+function race(w: World, room: unknown, slow: number) {
+  let n = 0;
+  w.objects.hook.alarm = (r) => (r === room && n++ === slow ? sleep(150) : undefined);
+}
+for (const slow of [0, 1, 2]) {
+  check(`登出和待辦同時設鬧鐘（第 ${slow + 1} 個讀到舊的）：留下較早的 10 秒那個`, async (w) => {
+    const p = await w.signIn(), other = await w.signIn(p.user), id = await w.open(p, 'practice'), room = w.objects.at('ACCOUNTS', p.id);
+    await w.settled();
+    room.alarm = null;
+    w.db.control.mode('error');
+    race(w, room, slow);
+    const at = w.now();
+    await Promise.all([w.api('POST', '/v1/auth/logout', other.t), w.api('POST', `/v1/interviews/${id}/end`, p.t)]);
+    for (const c of w.contexts) await Promise.all(c.jobs);
+    assert.ok(room.alarm !== null && room.alarm <= at + 10_000, `鬧鐘在 ${room.alarm === null ? '沒有' : room.alarm - at} 毫秒後`);
+  });
+  check(`登出和正在回答的題同時設鬧鐘（第 ${slow + 1} 個讀到舊的）：留下較早的 60 秒那個`, async (w) => {
+    const p = await w.signIn(), other = await w.signIn(p.user), id = await w.open(p, 'practice'), room = w.objects.at('ACCOUNTS', p.id), ai = upstream();
+    await w.answer(p, id);
+    await w.settled();
+    room.alarm = null;
+    w.answers.push(ai);
+    race(w, room, slow);
+    const at = w.now(), [, r] = await Promise.all([w.api('POST', '/v1/auth/logout', other.t), w.ask(p, id)]);
+    assert.ok(room.alarm !== null && room.alarm <= at + MIN, `鬧鐘在 ${room.alarm === null ? '沒有' : room.alarm - at} 毫秒後`);
+    ai.push(start + finish);
+    ai.close();
+    await r.text();
+  });
+}
+
+// ── 資料庫不出聲 ──
+check('場次的資料庫連線沒回應：約 10 秒後放手回 503，下一個請求照常', async (w) => {
+  const p = await w.signIn();
+  await w.settled();
+  w.db.stallNext();
+  const t = Date.now();
+  isCode(await w.api('PUT', `/v1/interviews/${randomUUID()}`, p.t, { kind: 'practice' }), 503, 'unavailable');
+  assert.ok(Date.now() - t < 14_000, `等了 ${Date.now() - t} 毫秒`);
+  const again = Date.now();
+  await w.open(p, 'practice');
+  assert.ok(Date.now() - again < 5000, `下一個等了 ${Date.now() - again} 毫秒`);
+});
 check('停用時場次正在等資料庫：通知照樣馬上到，不排隊', async (w) => {
   const p = await w.signIn(), id = await w.open(p, 'practice');
   await w.answer(p, id);

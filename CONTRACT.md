@@ -124,6 +124,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - 建立時可以給 `waitUntil?: (work: Promise<unknown>) => void`。Workers 上每個請求各建一個 `Relay`（或 `makeMessages`），傳 `(p) => ctx.waitUntil(p)`；不可以直接傳 `ctx.waitUntil`，也不可以跨請求共用。
 - `allow` 一通過、送往 AI 之前，就登記一個 `waitUntil`，直到這一題的 `firstText` 與 `settle` 都做完才結束，App 斷線時平台才不會先收掉。`allow` 沒過的，`settle` 帶 null 也要交給它。交出去的 promise 不可以失敗。
 - `waitUntil` 自己丟錯時：`settle` 照樣做完剛好一次、照樣停掉送往 AI 的請求、回應不變、沒有未處理的錯誤。
+- `makeMessages` 可以給 `admit?: (request, interview) => Promise<Grant>`，認人和找場次一次做完；沒給就先 `identify` 再 `grant`。拒絕的代碼與先後兩種都一樣：沒登入 401 → 不是自己的 404 → 已結束或到期 409，都過了才讀內容、檢查內容。
 - 金鑰只送往 `https://api.anthropic.com/v1/messages`，不跟轉址（`redirect: 'manual'`），3xx 對 App 是 502 `ai_failed`。後端不自己重試，由 App 決定。
 - 部署設定：相容日期要在 2026-11-17 以後，或開 `enable_request_signal`，否則 App 斷線時 `request.signal` 不會觸發。
 
@@ -267,13 +268,25 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 |---|---|
 | `/v1/auth/*`、`/v1/me`、`POST /v1/admin/accounts/<uuid>/reload` | 登入 `createAuth(env).handle` |
 | `PUT /v1/interviews/<uuid>`、`POST /v1/interviews/<uuid>/end` | 入口自己認人、讀內容，呼叫場次的 `open`、`end` |
-| `POST /v1/interviews/<uuid>/messages` | 轉送 `makeMessages(…)`，每個請求各建一個，傳 `waitUntil: (p) => ctx.waitUntil(p)` |
+| `POST /v1/interviews/<uuid>/messages` | 轉送 `makeMessages(…)`，用 `admit` 併成一趟（見「每題等幾趟」），每個請求各建一個，傳 `waitUntil: (p) => ctx.waitUntil(p)` |
 | `/v1/pay`、`/v1/pay/*`、`/pay`、`/pay/*` | 付款 `createPay(env).handle` |
 
 - 其他路徑或方法一律 404 `not_found`，不說明原因；`/v1/payments`、`/payment` 這種只是開頭像的也是。
 - 沒接住的錯誤回 503 `unavailable`，紀錄只寫錯誤種類，不寫 `message`（可能帶連線字串或內容）。
 - 紀錄裡不能有查詢字串、cookie、`code`、`state`、付款代碼、Email、憑證、題目與回答。
 - `GET /v1/auth/start` 先用 `START_LIMIT.limit({ key: <cf-connecting-ip> })` 限制每個 IP，超過回 429 `too_fast`、`retry-after: 60`，不碰登入物件；只限這一條路。限制器自己壞掉時照常放行，登入模組還有自己的名額。Cloudflare 的計數是各機房分開的大概值，擋得住狂送就好。
+
+### 每題等幾趟
+送往 AI 之前，先後只等下面這些，多一趟就算錯（`test/join/speed.test.ts` 數的是來回次數，不是秒數）：
+1. Worker → 帳號物件：認人，同一趟回這一場的 `Grant`。只查記憶體；登入那一半沒過就不看場次。
+2. Worker → 帳號物件：`allow`；裡面帳號物件 → 全站物件：`reserve`。
+
+- 等停用通知的那一個呼叫和第 2 趟同時送出，不另外等。送出之前 Worker 對帳號物件最多就這 3 個呼叫。
+- 第 1、2 趟不能再併：預扣要看內容多大，而內容要確認身分與場次之後才讀，不然沒登入的人也能叫後端收 6 MB。中間這段時間停用、刪除或結束場次的，由 `allow` 擋下。
+- `reserve` 一定要在送往 AI 之前有結果，不能先送再補：同時送很多題就會超過上限。
+- 帳號物件在 `reserve` 之前等自己的儲存寫完，不用改成同時：平台本來就會等寫入確認才讓呼叫離開物件，省不到，當機時反而可能少一筆預扣。
+- 全站物件每次 `get` 都帶 `{ locationHint: 'apac' }`（只有第一次建立時有用，不知道哪一次是第一次）。帳號物件不指定，平台會建在第一次登入的人附近。
+- 開場、結束、付款不在每一題的路上，不用併。
 
 ### 持久物件
 | 綁定 | 類別 | 名稱 | 裡面 |
@@ -284,15 +297,21 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 
 - 三個都從 `src/index.ts` 匯出、`extends DurableObject`、方法在類別的原型上（跨物件只叫得到原型上的方法），照 `test/workerd/outer.ts`。
 - `Accounts` 的儲存兩邊共用：登入的鍵 `a:`、場次的鍵 `q:`。不可以 `deleteAll()`、不可以刪鬧鐘或往後延。
+- 兩邊共用一個鬧鐘，「讀現在的、比較、再設」中間可能插進另一邊，後寫的會蓋掉較早的。所以入口交給兩邊（與自己補設時）的 `setAlarm` 要排隊做「讀、比、設」，只在沒有鬧鐘或新的更早時才真的設。
 - `alarm()`：登入的 `alarm()` 與場次的 `flush()` 同時跑，各自接住錯誤，一邊出錯或很慢都不擋另一邊；兩邊都做完才結束。有一邊出錯時，入口補設 60 秒內的鬧鐘再做一次，`alarm()` 本身不丟錯（平台只重試 6 次，之後就不再響）。`Site` 也一樣。
 - 登入模組改變帳號狀態時，會在自己的佇列裡等場次的 `setState`。所以 `setState` 直接交給場次，不可以排登入的隊，也不可以放進 `blockConcurrencyWhile`，不然兩邊互等。
-- 停用、刪除帳號後，下一個請求就被拒；正在轉送的那一題也立刻中止，當作 App 斷線（費用照記、該扣的場照扣）。做法由入口決定，例如帳號物件讓轉送中的題等在那裡，`setState` 收到停用或刪除時叫醒。等待不可以拖慢送往 AI；等待本身出錯（物件重開）不能中止回答；題做完就放掉，不能越積越多。登出一台裝置不中止正在轉送的那一題。另外組一個 `Request` 帶中止訊號時，做完之前要握著它：Node 會回收沒人握著的，中止就傳不到。
+- 停用、刪除帳號後，下一個請求就被拒；正在轉送的那一題也立刻中止，當作 App 斷線（費用照記、該扣的場照扣）。做法由入口決定，例如帳號物件讓轉送中的題等在那裡，`setState` 收到停用或刪除時叫醒。等待不可以拖慢送往 AI；等待本身出錯（物件重開）不能中止回答，要重新去等，之後才停用的一樣要停；題做完就放掉，不能越積越多。登出一台裝置不中止正在轉送的那一題。另外組一個 `Request` 帶中止訊號時，做完之前要握著它：Node 會回收沒人握著的，中止就傳不到。
 - 跨物件的代理出過錯就不能再用：每次都重新 `get`，不存起來跨請求用。場次物件拿到的 `site` 也是。
-- 每個物件給場次與全站費用用的資料庫連線最多 1 條，`prepare: false`、`fetch_types: false`，閒置就關。
+- 每個物件給場次與全站費用用的資料庫連線最多 1 條，`prepare: false`、`fetch_types: false`，閒置就關。對方不出聲時約 10 秒放手（`query_timeout: 10`、`cancel_timeout: 2`），那個請求回 503，下一個用新的連線。
+- 場次、全站費用與付款的連線都要設 `connect_timeout: 3` 與固定的 `backoff: 0.5`。資料庫接起連線又正常關掉時（連線池重啟、滿載），套件預設自己重試、間隔一路拉長到 20 秒：`connect_timeout: 10` 實際可能拖到 28 秒才放棄，恢復後還要再等最多 20 秒才肯連。設好後約 3 秒回 503，恢復後 2 秒內就能用。
+- 按退款時資料庫或帳號物件連不上，回 503 可以接受，但錢、場次、訂單都不能動；使用者再按一次就照正常規則：沒用過的退好而且只退一次，用過的回 409。只是慢、不是斷線時不可以回 503。
 - 付款用的 `quota(id)` 就是帳號物件的代理；退款前的 `flush()` 是真的跨物件呼叫。
 
 ### 排程
-每 10 分鐘（`*/10 * * * *`）呼叫一次 `sweep()`。`done` 是 false、`stuck` 有東西、或設定不對，就通知：`console.error` 一行，開頭是 `[alert]`；有設 `ALERT_URL` 再送一次 `POST`，內容是 `{"text": "…"}`（只有種類、訂單編號、時間、設定名稱），逾時 10 秒、不跟轉址。送不到只記 `[alert] not delivered`，不影響排程，也不寫網址。付款關閉、也沒有沒做完的訂單時不通知。一次都沒跑成功過就不能下單（見「付款」）。
+每 10 分鐘（`*/10 * * * *`）呼叫一次 `sweep()`。`done` 是 false、`stuck` 有東西、或設定不對，就通知：`console.error` 一行，開頭是 `[alert]`；有設 `ALERT_URL` 再送一次 `POST`，內容是 `{"text": "…"}`（只有種類、訂單編號、時間、設定名稱與固定的原因），逾時 10 秒、不跟轉址。送不到只記 `[alert] not delivered`，不影響排程，也不寫網址。付款關閉、也沒有沒做完的訂單時不通知。一次都沒跑成功過就不能下單（見「付款」）。
+- 一次最多列 20 張，超過的寫還有幾張（`and 5 more`）。`auth`（授權單號要不到或不符）排最前面，最近發現的先列；其他的從卡最久的列起。紀錄那一行用同樣的順序。
+- 和付款無關的設定不對（費用上限、AI、Google、管理密鑰、綁定）：網站照樣全部 503，但 `sweep()` 照跑，不然已經付的錢沒人補；通知同時列出設定與卡住的訂單。`ENVIRONMENT`、`DATABASE_URL` 付款也要用，不對時不跑，只通知。
+- 沒設 `ALERT_URL` 時不會有人主動收到通知，要自己去看：Cloudflare 後台 → Workers & Pages → 這個 Worker → Observability（Logs），搜尋 `[alert]`、`[config]`；或在終端機用 `wrangler tail --env <環境> --search "[alert]"` 看即時的。紀錄只留幾天（依方案，上線前確認），所以開放收款之前要設好 `ALERT_URL`。通知超過 20 張時，完整清單用 `select * from ow.pay_stuck(now())` 看。
 
 ### 設定
 | 名稱 | 沒有或不對時 |
@@ -302,8 +321,10 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 | `PAY_DATABASE_URL`、`PUBLIC_BASE_URL`、`ECPAY_*`、`PAY_SALES` | `ECPAY_*` 全空＝付款關閉；寫錯只關付款，其他照常 |
 | `ALERT_URL`（選填，https） | 沒有就只寫紀錄；不是 https 就不送，紀錄寫名稱 |
 
-- 缺什麼寫在紀錄：`[config] ` 加上全部有問題的名稱，一次列完，不寫值。給外面的 503 內容和平常一樣，不寫名稱。全是空白的也算沒有。
+- 缺什麼寫在紀錄：`[config] ` 加上全部有問題的名稱，一次列完，不寫值。名稱後面只有一種固定原因：`(channel_binding)`。給外面的 503 內容和平常一樣，不寫名稱。全是空白的也算沒有。
 - 不是 `development` 時，`DATABASE_URL` 與 `PAY_DATABASE_URL` 只收 Neon 的連線池（主機第一段以 `-pooler` 結尾、在 `neon.tech` 底下），而且要有剛好一個 `sslmode=require`；`host` 參數一律不收。
+- 兩個連線字串（開發環境也是）的 `channel_binding` 只能沒寫、`prefer` 或 `disable`；`require`、寫兩個或看不懂的都不收。資料庫套件（postgres 4.4.0）在 Workers 裡拿不到伺服器憑證，遇到 `require` 會丟 `CHANNEL_BINDING_REQUIRED`，每個要用資料庫的請求都變成 503。在真的 workerd 裡確認過，含加密連線；`test/join/binding.test.ts` 守著，哪天失敗就代表套件支援了。`DATABASE_URL` 不合全部 503；`PAY_DATABASE_URL` 不合只關付款並通知。
+- **上線設密鑰時**：Neon 後台複製的網址結尾通常是 `?sslmode=require&channel_binding=require`，要刪掉 `&channel_binding=require`、留下 `sslmode=require`，兩個連線字串都要。連線一樣加密。
 - `env.deps`（`{now, fetch}`）只給檢查用：正式的設定只有文字和綁定，給不了函式。
 
 ### `wrangler.jsonc`

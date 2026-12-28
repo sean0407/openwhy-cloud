@@ -1,6 +1,6 @@
 // 接線：設定缺了或寫錯。寫功能的人不能改 test/join。
 import assert from 'node:assert/strict';
-import { ADMIN_KEY, PAY, check, isCode, type Env, type World } from './kit.ts';
+import { ADMIN_KEY, ALERT_URL, PAY, check, isCode, type Env, type World } from './kit.ts';
 
 const NEON = 'postgres://ow_app:not-a-real-pass@ep-fake-1-pooler.ap-southeast-1.aws.neon.tech/ow?sslmode=require';
 const PAYDB = NEON.replace('ow_app:not-a-real-pass', 'ow_pay:not-a-real-pay');
@@ -35,9 +35,36 @@ for (const ENVIRONMENT of ['staging', 'production']) {
     ['沒有 sslmode', NEON.replace('?sslmode=require', '')], ['sslmode=prefer', NEON.replace('require', 'prefer')], ['sslmode=disable', NEON.replace('require', 'disable')],
     ['兩個 sslmode', `${NEON}&sslmode=disable`], ['不是連線池', NEON.replace('-pooler', '')], ['不是 Neon', NEON.replace('neon.tech', 'example.com')], ['像 Neon 的別人', NEON.replace('neon.tech', 'neon.tech.example.com')],
     ['結尾像 neon.tech', NEON.replace('aws.neon.tech', 'aws.notneon.tech')], ['-pooler 不在第一段', NEON.replace('ep-fake-1-pooler.', 'ep-fake-1.x-pooler.')],
-    ['host 參數', `${NEON}&host=evil.example.com`], ['這台電腦', 'postgres://ow_app:x@127.0.0.1:5432/ow?sslmode=require'], ['不是 postgres', NEON.replace('postgres:', 'https:')], ['看不懂', 'not a url'],
+    ['host 參數', `${NEON}&host=evil.example.com`], ['channel_binding=require', `${NEON}&channel_binding=require`], ['這台電腦', 'postgres://ow_app:x@127.0.0.1:5432/ow?sslmode=require'], ['不是 postgres', NEON.replace('postgres:', 'https:')], ['看不懂', 'not a url'],
   ] as const) bad(`${ENVIRONMENT} 的 DATABASE_URL：${what}`, { ENVIRONMENT, DATABASE_URL: url, ...OFF }, 'DATABASE_URL');
 }
+// 從 Neon 後台複製下來的網址就帶著它。Workers 裡的資料庫套件拿不到伺服器憑證，一定連不上（見 binding.test.ts）
+for (const [what, more] of [['require', 'channel_binding=require'], ['兩個', 'channel_binding=prefer&channel_binding=require'], ['看不懂的', 'channel_binding=sometimes']] as const) {
+  const add = (url: string) => `${url}${url.includes('?') ? '&' : '?'}${more}`;
+  const reason = (w: World, name: string) => {
+    const lines = configLines(w).filter((l) => l.includes(name));
+    assert.ok(lines.length > 0 && lines.every((l) => l.includes('channel_binding') && !/require|prefer|sometimes|postgres|neon/.test(l)), lines.join('\n') || w.logs());
+  };
+  check(`DATABASE_URL 帶 channel_binding（${what}）：開發環境也是全部 503，紀錄寫名稱與原因，不寫值`, async (w) => {
+    await refused(w, 'DATABASE_URL');
+    reason(w, 'DATABASE_URL');
+  }, (db) => ({ env: { DATABASE_URL: add(db.url) } }));
+  check(`PAY_DATABASE_URL 帶 channel_binding（${what}）：只關付款，紀錄與通知寫名稱與原因`, async (w) => {
+    const p = await w.signIn();
+    assert.equal((await w.api('GET', '/v1/pay', p.t)).body.open, false);
+    reason(w, 'PAY_DATABASE_URL');
+    await w.answer(p, await w.open(p, 'practice'));
+    await w.scheduled();
+    assert.equal(w.alerts.length, 1);
+    assert.match(w.alerts[0]!.body, /PAY_DATABASE_URL[^A-Z]*channel_binding/);
+  }, (db) => ({ env: { ALERT_URL, PAY_DATABASE_URL: add(db.url.replace('ow_app', 'ow_pay')) } }));
+}
+check('DATABASE_URL 沒問題的 channel_binding（prefer、disable）照收', async (w) => {
+  isCode(await probe(w), 404, 'not_found');
+  w.env.DATABASE_URL = `${NEON}&channel_binding=disable`;
+  isCode(await probe(w), 404, 'not_found');
+  assert.deepEqual(configLines(w), []);
+}, { env: { ENVIRONMENT: 'staging', DATABASE_URL: `${NEON}&channel_binding=prefer`, PAY_DATABASE_URL: PAYDB, ...OFF } });
 check('PAY_DATABASE_URL 不合：只關付款，其他照常；紀錄寫名稱', async (w) => {
   isCode(await probe(w), 404, 'not_found');
   await w.api('GET', '/pay', null);
