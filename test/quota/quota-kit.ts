@@ -137,7 +137,16 @@ const TEST_TODAY = "v_today date := (coalesce(nullif(current_setting('test.now',
 
 export type Bench = Awaited<ReturnType<Awaited<ReturnType<typeof openPostgres>>['make']>>;
 
+/** 中途出錯就把已經開的連線和資料庫收掉，不然測試程序永遠不會結束（--test-timeout 管不到）。 */
 export async function openPostgres() {
+  const undo: (() => Promise<unknown>)[] = [];
+  try { return await started(undo); }
+  catch (e) {
+    for (const stop of undo.reverse()) await stop().catch(() => {});
+    throw e;
+  }
+}
+async function started(undo: (() => Promise<unknown>)[]) {
   const dir = await mkdtemp(path.join(tmpdir(), 'openwhy-quota-')), password = randomBytes(12).toString('hex');
   const address = { host: '127.0.0.1', port: await freePort(), password };
   const server = new EmbeddedPostgres({
@@ -146,9 +155,14 @@ export async function openPostgres() {
     postgresFlags: ['-c', 'listen_addresses=127.0.0.1', '-c', 'unix_socket_directories=', '-c', 'fsync=off', '-c', 'max_connections=60', '-c', 'deadlock_timeout=200ms'],
     onLog: () => {}, onError: () => {},
   });
-  const connect = (user: string, database: string, max: number) => postgres({
-    ...address, user, database, max, onnotice: () => {}, connection: { TimeZone: ELSEWHERE, lock_timeout: 5000, statement_timeout: 7000 },
-  });
+  const connect = (user: string, database: string, max: number) => {
+    const client = postgres({
+      ...address, user, database, max, onnotice: () => {}, connection: { TimeZone: ELSEWHERE, lock_timeout: 5000, statement_timeout: 7000 },
+    });
+    undo.push(() => client.end({ timeout: 0 }));
+    return client;
+  };
+  undo.push(() => server.stop());
   await server.initialise();
   await server.start();
   const first = connect('postgres', 'postgres', 1);
