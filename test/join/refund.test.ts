@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { formTo, words } from '../pay/kit.ts';
 import { MIN, check, type World } from './kit.ts';
 
-const DOWN = /暫時不能使用|Temporarily unavailable/, UNSURE = /還不能確定[^]*不用再按一次/, CHANGED = /沒有變動/;
+const DOWN = /暫時不能使用|Temporarily unavailable/, UNSURE = /還不能確定[^]*重新整理付款頁[^]*仍是已付款，請再按一次[^]*不會退兩次/, CHANGED = /沒有變動/;
 async function bought(w: World, lang = 'zh') {
   const p = await w.signIn();
   await w.scheduled();
@@ -34,7 +34,7 @@ for (const [what, how] of [['連線斷掉', 'cut'], ['連線開著、一直沒�
     await onlyOnce(w, x);
   });
 for (const lang of ['zh', 'en'])
-  check(`退款已經收下、回覆遺失，連重讀也連不上（${lang}）：說還不能確定、不用再按一次；之後由排程退完`, async (w) => {
+  check(`退款已經收下、回覆遺失，連重讀也連不上（${lang}）：說還不能確定、怎麼確認；之後由排程退完`, async (w) => {
     const x = await bought(w, lang);
     w.db.loseCommit(1, 'silent');
     const pressing = x.press();
@@ -45,7 +45,7 @@ for (const lang of ['zh', 'en'])
     await w.db.settled();
     assert.equal(r.status, 503);
     assert.doesNotMatch(r.text, DOWN);
-    assert.match(r.text, lang === 'en' ? /cannot confirm[^]*do not need to press/i : UNSURE);
+    assert.match(r.text, lang === 'en' ? /cannot confirm[^]*reload the payment page[^]*still says Paid, press refund again[^]*not refund you twice/i : UNSURE);
     await onlyOnce(w, x);
   });
 for (const landed of [true, false])

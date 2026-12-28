@@ -49,7 +49,7 @@ export function measure(body: Checked): Measured {
 
 /** 上傳整個最多這麼久；這麼久完全沒有新資料就提早停。慢的網路傳 6 MB 截圖也要傳得完 */
 export const UPLOAD_MS = 60_000, STALL_MS = 15_000;
-/** 邊讀邊算，超過上限或太慢就停，不全部收下 */
+/** 邊讀邊算，超過上限、太慢或 App 斷線就停，不全部收下 */
 async function readText(request: Request): Promise<string> {
   if (Number(request.headers.get('content-length')) > MAX_BODY_BYTES) throw new ApiError('too_large');
   const reader = request.body?.getReader(), decoder = new TextDecoder('utf-8', { fatal: true });
@@ -57,7 +57,9 @@ async function readText(request: Request): Promise<string> {
   let text = '', size = 0;
   let stop!: () => void;
   const late = new Promise<never>((_, no) => { stop = () => no(new ApiError('unavailable')); });
-  const whole = setTimeout(stop, UPLOAD_MS);
+  const whole = setTimeout(stop, UPLOAD_MS), { signal } = request;
+  signal.addEventListener('abort', stop);
+  if (signal.aborted) stop();
   try {
     for (;;) {
       const stall = setTimeout(stop, STALL_MS), { done, value } = await Promise.race([reader.read(), late]).finally(() => clearTimeout(stall));
@@ -68,7 +70,7 @@ async function readText(request: Request): Promise<string> {
   } catch (e) {
     reader.cancel().catch(() => {});
     throw e;
-  } finally { clearTimeout(whole); }
+  } finally { clearTimeout(whole); signal.removeEventListener('abort', stop); }
 }
 
 /** 送往 AI 的是解析後重新寫出的內容，所以同一個欄位寫兩次時，沒檢查到的那個值不會跟著出去 */

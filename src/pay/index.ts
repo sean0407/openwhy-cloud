@@ -183,34 +183,34 @@ export function createPay(env: PayEnv): { handle(request: Request, by?: number):
   async function refund(config: PayConfig, mine: (until: number) => Tx, me: string, lang: Lang, id: string, show: Show, by: number): Promise<Response> {
     if (!UUID.test(id)) return show(404, 'not_found');
     const back = () => new Response(null, { status: 303, headers: { location: `/pay?lang=${lang}`, 'cache-control': 'no-store' } });
-    const order = id.toLowerCase();
     /** 這一次沒收成，或不知道收了沒有；連按兩下時前一次可能已經收了。拿同一把鎖重讀，還在路上的提交有了結果才讀得到。
-     * 讀到還是已付款才可以說沒有變動；收下的由排程送去綠界 */
-    const look = async (): Promise<Response> => {
+     * 讀到還是已付款才可以說沒有變動；收下的由排程送去綠界。紀錄用讀到的訂單編號；讀不到時，送來的 id 要標明沒核對過 */
+    const look = async (what: string, why: unknown): Promise<Response> => {
+      const unread = `未核對的訂單 id=${id.toLowerCase()}`;
       try {
         const seen = await mine(by)(async (q) => {
           await q`select pg_advisory_xact_lock(hashtextextended(${`quota:${me}`}, 0))`;
           return see(q);
         });
-        const status = seen.orders.find((x) => x.id === order)?.status;
-        if (status) return status === 'paid' ? await show(503, 'unavailable', seen) : back();
-      } catch (e) { note('refund', `${order} 重讀也沒有結果`, e); }
+        const o = seen.orders.find((x) => x.id === id.toLowerCase());
+        note('refund', `${o?.trade_no ?? unread} ${what}`, why);
+        if (o) return o.status === 'paid' ? await show(503, 'unavailable', seen) : back();
+      } catch (e) {
+        note('refund', `${unread} ${what}`, why);
+        note('refund', `${unread} 重讀也沒有結果`, e);
+      }
       return unsurePage(lang, config);
     };
     // 已經用過、還沒寫進資料庫的扣場要先補寫，不然會退掉用過的
     try {
-      if (await limit(by - FLUSH_MS, env.quota(me).flush(by - FLUSH_MS)) !== true) return look();
-    } catch (e) {
-      note('refund', `${order} 扣場補寫不進去`, e);
-      return look();
-    }
+      if (await limit(by - FLUSH_MS, env.quota(me).flush(by - FLUSH_MS)) !== true) return look('扣場還沒補寫完', null);
+    } catch (e) { return look('扣場補寫不進去', e); }
     let o: Row | undefined;
     try {
       [o] = await mine(by - RECORD_MS)((q) => q<Row[]>`select * from ow.pay_refund(${id}, ${at()})`);
     } catch (e) {
       if (raised(e)) throw e; // 資料庫說了不收
-      note('refund', `${order} 不知道收了沒有`, e);
-      return look(); // 舊的連線已經關了
+      return look('不知道收了沒有', e); // 舊的連線已經關了
     }
     // 場次已經收回並提交。之後出什麼錯都停在處理中，由排程接著做
     let result = 'refunding';

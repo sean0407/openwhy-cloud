@@ -8,7 +8,10 @@ import { formTo, words } from '../pay/kit.ts';
 import { MIN, QUESTION, check, isCode, type World } from './kit.ts';
 
 const CLAIMS = /沒有扣款|沒有退款|沒有變動|not been charged|have not changed/i;
-const UNSURE = { zh: /還不能確定[^]*不用再按一次/, en: /cannot confirm[^]*do not need to press/i };
+const UNSURE = {
+  zh: /還不能確定[^]*重新整理付款頁[^]*仍是已付款，請再按一次[^]*不會退兩次/,
+  en: /cannot confirm[^]*reload the payment page[^]*still says Paid, press refund again[^]*not refund you twice/i,
+};
 async function bought(w: World, lang: string) {
   const p = await w.signIn();
   await w.scheduled();
@@ -34,12 +37,35 @@ for (const lang of ['zh', 'en'] as const)
     assert.deepEqual([(await w.order(x.t)).status, x.t.refunded], ['refunded', 129]);
     assert.equal((await w.root`select 1 from ow.credits where order_id = ${x.order} and delta = -1`).length, 1);
   });
-check('退款不知道收了沒有：兩行紀錄都看得出是哪一張訂單，沒有個資', async (w) => {
+for (const lang of ['zh', 'en'] as const)
+  check(`按退款時一開始就連不上，其實沒有送出（${lang}）：請對方看訂單還是已付款就再按；照做就退好，連按也只退一次`, async (w) => {
+    const x = await bought(w, lang);
+    w.db.control.mode('error');
+    const r = await x.press();
+    w.db.control.mode('ok');
+    await w.db.settled();
+    assert.deepEqual([r.status, (await w.order(x.t)).status], [503, 'paid']);
+    assert.match(r.text, UNSURE[lang]);
+    assert.doesNotMatch(r.text, /不用再按|do not need/i);
+    for (let i = 0; i < 2; i++) await x.press();
+    for (let i = 0; i < 2; i++) { w.time.advance(11 * MIN); await w.scheduled(); }
+    assert.deepEqual([(await w.order(x.t)).status, x.t.refunded], ['refunded', 129]);
+    assert.equal((await w.root`select 1 from ow.credits where order_id = ${x.order} and delta = -1`).length, 1);
+  });
+check('退款不知道收了沒有、重讀到了：紀錄用資料庫讀到的訂單編號，不抄送來的 id', async (w) => {
+  const x = await bought(w, 'zh');
+  w.db.loseCommit(1, 'cut');
+  assert.equal((await x.press()).status, 200);
+  const lines = w.logs().split('\n').filter((l) => l.includes('[pay]') && l.includes('refund'));
+  assert.ok(lines.some((l) => l.includes(x.t.no)), w.logs());
+  assert.ok(!lines.join().includes(x.order));
+});
+check('退款不知道收了沒有：兩行紀錄都看得出是哪一張訂單、標明還沒核對，沒有個資', async (w) => {
   const x = await bought(w, 'zh');
   w.db.loseCommit(1, 'held');
   assert.equal((await x.press()).status, 503);
   w.db.land(true);
-  const lines = w.logs().split('\n').filter((l) => l.includes('[pay]') && l.includes(x.order));
+  const lines = w.logs().split('\n').filter((l) => l.includes('[pay]') && l.includes(`未核對的訂單 id=${x.order}`));
   assert.equal(lines.length, 2, w.logs());
   for (const s of [x.p.id, x.p.user.email, x.p.user.sub]) assert.ok(!lines.join().includes(s));
 });
