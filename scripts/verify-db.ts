@@ -151,7 +151,7 @@ export async function verify(owner: string, confirm: string, say: (line: string)
     const number = async (q: PromiseLike<readonly postgres.Row[]>) => Number((await q)[0]!.n);
     /** 等到有 n 個交易真的在資料庫裡等鎖；沒有就代表它們沒有排隊 */
     async function waiting(n: number) {
-      for (const until = Date.now() + (local ? 1000 : 4000); Date.now() < until; await new Promise((ok) => { setTimeout(ok, 30); })) if (await number(boss`select count(*) as n from pg_locks where not granted`) >= n) return;
+      for (const until = Date.now() + (local ? 1000 : 4000); Date.now() < until; await new Promise((ok) => { setTimeout(ok, 30); })) if (await number(boss`select count(*) as n from pg_locks l join pg_stat_activity a using (pid) where not l.granted and a.datname = current_database()`) >= n) return;
       need(false, 'did_not_wait');
     }
     /** 先占住鎖，讓 jobs 照順序一個一個排進去，都在等了才放開：每次都真的重疊，不靠運氣 */
@@ -207,8 +207,10 @@ export async function verify(owner: string, confirm: string, say: (line: string)
       need(!given.some((r) => r.startsWith('public ')), 'open_to_all');
       need(tables.every((t) => t.rls), 'rls_off');
     });
+    // 能登入的只有 ow_app 和 ow_pay，都是這支工具剛開的
     for (const role of want.roles) await check(`${role}：身分的屬性與每一項權限都和 db/*.sql 寫的一樣`, async () => {
-      const [r] = await boss`select rolsuper or rolbypassrls or rolcreaterole or rolcreatedb or rolreplication or exists (select 1 from pg_auth_members where member = r.oid) or exists (select 1 from pg_db_role_setting where setrole = r.oid) as extra,
+      const [r] = await boss`select rolsuper or rolbypassrls or rolcreaterole or rolcreatedb or rolreplication or exists (select 1 from pg_auth_members where member = r.oid) or exists (select 1 from pg_db_role_setting where setrole = r.oid)
+          or (rolcanlogin and rolname not in ('ow_app', 'ow_pay')) as extra,
         has_schema_privilege(oid, 'public', 'create') or has_database_privilege(oid, current_database(), 'create') or has_database_privilege(oid, current_database(), 'temporary') as creates from pg_roles r where rolname = ${role}`;
       need(!r!.extra, 'attributes');
       need(!r!.creates, 'creates');
@@ -242,6 +244,15 @@ export async function verify(owner: string, confirm: string, say: (line: string)
       const all = await attempt(A.id, [`select ${o} as who from ${at}`]);
       if (t.reads) need(typeof all !== 'string' && all.length && all.every((r) => r.who === A.id), typeof all === 'string' ? all : all.length ? 'read_other' : 'cannot_read_own'); else need(all === DENIED, 'read_other');
       for (const me of [null, undefined]) need(none(await attempt(me, [`select ${o} from ${at}`])), 'read_without_identity');
+      // 不讀任何欄位的寫法，只有修改、刪除自己的政策在擋：上面的「看不到」幫不上忙
+      const own = await number(boss.unsafe(`select count(*) as n from ${at} where ${o} = '${A.id}'`)), blind = async (q: string, values: string[] = []) => {
+        const got = await attempt(A.id, [q, values]);
+        need(got === DENIED || (typeof got !== 'string' && got.count <= own), typeof got === 'string' ? got : 'changed_other');
+        for (const me of [null, undefined]) need(none(await attempt(me, [q, values])), 'changed_other');
+        return got;
+      };
+      for (const c of t.columns) if (c.changes) { need(FILL[c.type], 'unknown_type'); need(((await blind(`update ${at} set "${c.name}" = $1::text::${c.type}`, [FILL[c.type]!()])) as { count?: number }).count, 'cannot_change_own'); }
+      await blind(`delete from ${at}`);
       const changes = t.columns.filter((c) => c.changes).map((c) => c.name), adds = t.columns.some((c) => c.adds);
       for (const me of [A.id, null, undefined]) {
         for (const c of changes) need(none(await attempt(me, [`update ${at} set "${c}" = null where ${o} = $1::text::uuid`, [B.id]])), 'changed_other');
@@ -335,17 +346,20 @@ export async function verify(owner: string, confirm: string, say: (line: string)
 
     // 放最後：前面每個模組留在連線上的都看得到
     await check('身分只到交易結束：同一條資料庫連線換人用，不會帶到下一個交易', async () => {
-      const clients = Array.from({ length: 10 }, () => pooled()), used = new Map<number, Set<string>>();
+      const clients = Array.from({ length: 10 }, () => pooled()), used = new Map<number, Set<string>>(), shared = new Map<number, Set<postgres.Sql>>();
       const look = (on: postgres.Sql, me: string | null) => on.begin(async (tx) => {
         if (me) await tx`select set_config('app.me', ${me}, true)`;
         const [r] = await tx`select pg_backend_pid() as pid, coalesce(current_setting('app.me', true), '') as me, (select coalesce(string_agg(id::text, ','), '') from ow.accounts) as sees`;
         need(r!.me === (me ?? '') && r!.sees === (me ?? ''), 'leaked');
         used.set(r!.pid, (used.get(r!.pid) ?? new Set()).add(me ?? ''));
+        shared.set(r!.pid, (shared.get(r!.pid) ?? new Set()).add(on));
         await tx`select pg_sleep(0.1)`; // 同時占著，才會分到不同的連線
       });
       await Promise.all(clients.map((c) => look(c, null)));
       for (let round = 0; round < 6; round++) await Promise.all(clients.map((c, i) => look(c, [A.id, null, B.id][(round + i) % 3]!)));
       need([...used.values()].some((who) => who.size === 3), 'not_reused'); // 沒有共用到同一條就等於沒測
+      for (const [i, c] of clients.entries()) await look(c, [A.id, null, B.id][i % 3]!); // 一個一個來，連線池會給同一條
+      need(local || [...shared.values()].some((who) => who.size > 1), 'not_pooled'); // 本機沒有連線池
     });
 
     if (!bad) say(`VERIFY cases=${cases}`);

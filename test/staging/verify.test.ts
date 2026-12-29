@@ -131,17 +131,17 @@ test('驗資料庫｜準備過的，之後拿去放別的帳號、記號不見�
 // ── 弄壞一條規則，就要剛好是那幾項沒過 ──
 const ALL = '只有 db/*.sql 建的身分';
 for (const [what, make, undo, want] of [
-  ['關掉一張表的 RLS、網站多一項權限、收款讀得到表、多一個屬性',
-    'alter table ow.spend disable row level security; grant delete on ow.logins to ow_app; grant select (id) on ow.accounts to ow_pay; alter role ow_ops createdb',
-    'alter table ow.spend enable row level security; revoke delete on ow.logins from ow_app; revoke select (id) on ow.accounts from ow_pay; alter role ow_ops nocreatedb',
-    [`${ALL} rls_off`, 'ow_app extra_right', 'ow_pay extra_right', 'ow_ops attributes', 'ow_pay 經過連線池 readable', '隔離 spend read_other']],
-  ['政策各壞一種：讀、改、加；新表忘了政策；函式開給所有人；少一項權限',
-    `create policy bad on ow.interviews for select to ow_app using (true); create policy bad on ow.agreements for insert to ow_app with check (true); drop policy app_read on ow.logins;
+  ['關掉一張表的 RLS、網站多一項權限、收款讀得到表、多一個屬性、營運身分能登入',
+    'alter table ow.spend disable row level security; grant delete on ow.logins to ow_app; grant select (id) on ow.accounts to ow_pay; alter role ow_ops createdb; alter role ow_admin login',
+    'alter table ow.spend enable row level security; revoke delete on ow.logins from ow_app; revoke select (id) on ow.accounts from ow_pay; alter role ow_ops nocreatedb; alter role ow_admin nologin',
+    [`${ALL} rls_off`, 'ow_app extra_right', 'ow_admin attributes', 'ow_pay extra_right', 'ow_ops attributes', 'ow_pay 經過連線池 readable', '隔離 spend read_other']],
+  ['政策各壞一種：讀、加、只有改；新表忘了政策；函式開給所有人；少一項權限',
+    `create policy bad on ow.spend for update to ow_app using (true) with check (true); create policy bad on ow.interviews for select to ow_app using (true); create policy bad on ow.agreements for insert to ow_app with check (true); drop policy app_read on ow.logins;
       create table ow.fresh (account_id uuid not null references ow.accounts (id), n integer not null); alter table ow.fresh owner to ow_boss; alter table ow.fresh enable row level security; grant select on ow.fresh to ow_app; create policy bad on ow.fresh using (true);
       grant execute on function ow.pay_held(uuid, timestamptz) to public; revoke select on ow.audit from ow_admin`,
-    `drop policy bad on ow.interviews; drop policy bad on ow.agreements; create policy app_read on ow.logins for select to ow_app using (account_id = (select ow.me())); drop table ow.fresh;
+    `drop policy bad on ow.spend; drop policy bad on ow.interviews; drop policy bad on ow.agreements; create policy app_read on ow.logins for select to ow_app using (account_id = (select ow.me())); drop table ow.fresh;
       revoke execute on function ow.pay_held(uuid, timestamptz) from public; grant select on ow.audit to ow_admin`,
-    [`${ALL} open_to_all`, 'ow_app extra_right', 'ow_admin missing_right', '隔離 agreements added_for_other', '隔離 fresh read_other', '隔離 interviews read_other', '隔離 logins cannot_read_own', '同一個 refresh 在兩個物件同時換 did_not_wait']],
+    [`${ALL} open_to_all`, 'ow_app extra_right', 'ow_admin missing_right', '隔離 agreements added_for_other', '隔離 fresh read_other', '隔離 interviews read_other', '隔離 logins cannot_read_own', '隔離 spend changed_other', '同一個 refresh 在兩個物件同時換 did_not_wait']],
   ['鎖不見了：每一把都拿得到',
     'create schema shadow; grant usage on schema shadow to public; create function shadow.pg_advisory_xact_lock(bigint) returns void language sql as $$ select $$; alter database ow set search_path = shadow, pg_catalog',
     'alter database ow reset search_path; drop schema shadow cascade',
