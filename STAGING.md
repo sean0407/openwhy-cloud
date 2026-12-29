@@ -1,6 +1,6 @@
 # 測試環境：從零到可用
 
-狀態：只準備好，還沒有建立任何雲端資源。約定以 `CONTRACT.md` 為準，這裡只寫步驟。
+狀態：2026-12-29 第一次建好並部署（步驟 1 到 6），`/v1/me` 回 401；Google 登入還沒設。約定以 `CONTRACT.md` 為準，這裡只寫步驟。
 
 - 只用 Cloudflare Workers 與 Neon 的免費方案，不升級、不綁信用卡。只放虛構資料，不登入真的使用者。
 - 只新增三樣東西：Worker `openwhy-cloud-staging`、Neon 專案 `openwhy-staging`、一個 Google OAuth 用戶端。帳號裡原有的都不動；名稱已經有人用就停手，不覆蓋。

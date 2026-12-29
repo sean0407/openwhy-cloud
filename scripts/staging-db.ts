@@ -4,6 +4,7 @@
 // 只開放 ow_app 登入。ow_admin、ow_ops 用不到；ow_pay 等要測付款再開。
 import { randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
+import { text } from 'node:stream/consumers';
 import postgres from 'postgres';
 
 const folder = new URL('../db/', import.meta.url);
@@ -49,7 +50,7 @@ if (import.meta.main) {
     process.exit(1);
   }
   try {
-    const owner = readFileSync(0, 'utf8').trim(), host = URL.canParse(owner) ? new URL(owner).hostname : '';
+    const owner = (await text(process.stdin)).trim(), host = URL.canParse(owner) ? new URL(owner).hostname : '';
     if (!host.endsWith('.neon.tech') || host.includes('-pooler.')) throw { code: '要 Neon 擁有者的連線字串，不經過連線池' };
     const { first, added, app } = await prepare(owner);
     process.stdout.write(JSON.stringify({

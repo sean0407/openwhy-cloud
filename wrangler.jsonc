@@ -8,6 +8,8 @@
   // 2026-11-17 起 App 斷線時 request.signal 才會中止
   "compatibility_date": "2026-11-17",
   "compatibility_flags": ["nodejs_compat"],
+  // 沒寫的話，有 workers.dev 的環境會替每一版多開一個公開網址
+  "preview_urls": false,
   "triggers": { "crons": ["*/10 * * * *"] },
   // 免費方案只有 SQLite 儲存
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Accounts", "Signins", "Site"] }],
