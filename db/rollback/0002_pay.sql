@@ -7,6 +7,8 @@
 -- 先鎖住，檢查之後才不會有新訂單
 lock table ow.accounts, ow.credits, ow.orders, ow.pay_invoices in access exclusive mode;
 do $$ begin
+  -- 換回舊的 ow.delete_account 之後，同意過的人會刪不了帳號
+  if to_regclass('ow.agreements') is not null then raise exception '要先回復 0004_agreements，才能回復 0002_pay'; end if;
   if exists (select 1 from ow.orders) or exists (select 1 from ow.pay_invoices) or exists (select 1 from ow.credits where order_id is not null) then
     raise exception '已經有訂單或付款紀錄，不能回復 0002_pay';
   end if;

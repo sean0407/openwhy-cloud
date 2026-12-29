@@ -15,7 +15,7 @@ create table ow.agreements (
   primary key (account_id, privacy, terms)
 );
 
--- 只加不改，連擁有者也擋。只有 ow.delete_account() 正在刪的那個帳號可以刪
+-- 只加不改，連擁有者也擋；防的是誤刪，擁有者刻意設 ow.deleting 或停用觸發器仍繞得過。只有 ow.delete_account() 正在刪的那個帳號可以刪
 create function ow.keep_agreement() returns trigger language plpgsql set search_path = pg_catalog, pg_temp as $$
 begin
   if tg_op = 'DELETE' and old.account_id::text = current_setting('ow.deleting', true) then return old; end if;

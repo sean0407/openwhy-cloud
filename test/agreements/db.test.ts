@@ -142,6 +142,8 @@ check('回復：已經有任何一筆同意就拒絕，什麼都不動，刪除�
   const p = await w.signIn(), rows = await kept(w), now = await shape(w.root), text = await sqlFile(`rollback/${FILE}`);
   assert.equal(rows.length, 1);
   await refused('P0001', asBoss(w, text), '有紀錄還是回復了');
+  // 更早的也要跟著拒絕：少了這張表的 ow.delete_account 會讓同意過的人刪不了帳號
+  for (const older of ['0003_ops.sql', '0002_pay.sql']) await refused('P0001', asBoss(w, await sqlFile(`rollback/${older}`)), `0004 還在，${older} 卻回復了`);
   assert.deepEqual([await kept(w), await shape(w.root)], [rows, now]);
   assert.equal((await w.api('DELETE', '/v1/me', p.t, { confirm: p.user.email })).status, 204);
   assert.deepEqual(await kept(w), []);

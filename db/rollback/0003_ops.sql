@@ -6,6 +6,8 @@
 
 lock table ow.ops_log, ow.ops_switches in access exclusive mode;
 do $$ begin
+  -- 換回舊的 ow.delete_account 之後，同意過的人會刪不了帳號
+  if to_regclass('ow.agreements') is not null then raise exception '要先回復 0004_agreements，才能回復 0003_ops'; end if;
   if exists (select 1 from ow.ops_log) then raise exception '已經有操作紀錄，不能回復 0003_ops'; end if;
 end $$;
 
