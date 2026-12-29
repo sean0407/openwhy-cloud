@@ -74,3 +74,7 @@ test('wrangler｜檔案裡沒有帳號代碼、金鑰、連線字串、真的網
   assert.doesNotMatch(t, /\b[\da-f]{32}\b/i, '像是帳號代碼');
   for (const [, host] of t.matchAll(/https?:\/\/([^/"\s]+)/g)) assert.match(host!, /(^|\.)(example\.com|cloudflare\.com)$/, '公開專案只用虛構的網域');
 });
+test('wrangler｜不開預覽網址：每次部署不會多一個公開的入口', () => {
+  for (const env of ENVS) assert.equal(wrangler(env).preview_urls, false, env);
+  assert.equal(rawWrangler().preview_urls, false); // 沒寫明時，有 workers.dev 就會自動打開
+});
