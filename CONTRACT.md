@@ -309,6 +309,9 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - 換文字的順序：先部署後端，把新版本加在最後、舊的留著；再發新的 App。中間新 App 還沒到的人開不了新的一場。拿掉舊版本之後，還拿著舊文字的 App 會收到 400。
 - 回復檔 `db/rollback/0004_agreements.sql` 要比 0003 的先執行，而且先把網站換回舊程式。已經有任何一筆同意就拒絕，什麼都不動：紀錄不能丟，而且舊程式在 0004 上照常，不用回復。
 
+### 上線前在真的 Neon 上驗一次
+`scripts/verify-db.ts` 在另一個用完就丟的 Neon 專案跑隔離與並行，走連線池，用後端真的三個物件；怎麼跑見 `STAGING.md`，檢查在 `test/staging/verify.test.ts`。只收空的或它自己準備過的資料庫，只放虛構資料，只印檢查名稱與代碼。最後一行是 `VERIFY cases=N` 才算過，上線前一定要有；加了新的 SQL 檔要重跑。每張表、每一項權限都從資料庫目錄和 `db/*.sql` 讀出來，新的表不用另外登記；必填欄位只收幾種值的，要在它的 `SAMPLE` 加一行，不然那張表會沒過。`grant`、`revoke` 要寫在行首、不放進函式或 `do`，它才讀得到。
+
 ## 接線
 四個模組接成同一個 Worker。入口是 `src/index.ts`，設定是 `wrangler.jsonc`，檢查在 `test/join/`。入口只負責分路、建物件、檢查設定與通知；規則都在各模組裡，不重寫一份。
 

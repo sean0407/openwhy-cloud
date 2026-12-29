@@ -111,6 +111,35 @@ npx --yes neon@9.25.0 connection-string --project-id <專案編號> | node scrip
 - Worker 中斷：假的 AI 故意把 CPU 用完，讓平台中斷它。平台沒有中斷時，腳本會寫明那兩行不算數。
 - 免費方案每個要求的 CPU 只有 10 毫秒、對外要求 50 個。後端本身超過時會看到中斷或 1102 錯誤，那就是「免費方案不夠」的答案，要回報，不要自己升級。
 
+## 上線前驗資料庫
+
+隔離與並行平常只在本機的 Postgres 測，沒有 Neon 的連線池（一個交易換一條連線）。上線前和每次加了新的 SQL 檔，在**另一個用完就丟的 Neon 專案**跑一次，約 5 分鐘、不用費用。不要用測試或正式環境的專案。
+
+1. 專案擁有者在 Neon 後台建專案 `openwhy-verify`（免費方案、新加坡、不開 Neon Auth），只記下專案編號。
+2. 在 repo 根目錄的同一個 zsh 視窗執行。第一行只取出主機名稱，要親眼和後台那個專案的對過，再貼到第二行：
+
+   ```sh
+   set -o pipefail
+   npx --yes neon@9.25.0 connection-string --project-id <專案編號> | sed -E 's#.*@([^/:?]+).*#\1#'
+   npx --yes neon@9.25.0 connection-string --project-id <專案編號> | node scripts/verify-db.ts --throwaway=<主機>
+   ```
+
+3. 最後一行是 `VERIFY cases=…` 才算過，把那一行記下來。沒過的那一項會寫 `沒過` 和代碼，結束碼 1；同一個專案可以直接重跑。
+4. 用完由專案擁有者在 Neon 後台刪掉 `openwhy-verify`。
+
+它用擁有者的直連網址照 `db/` 建資料表，再用 `ow_app`、`ow_pay` 走連線池的網址，跑後端真的登入與扣場程式。連線字串只在管線裡，不印、不存；只印檢查名稱與代碼。
+
+開始之前先確認是可以丟的資料庫，不是就印 `沒有做：` 和代碼，什麼都不改：
+
+| 代碼 | 意思 |
+|---|---|
+| `usage`、`confirm` | 沒有用管線、參數不對，或 `--throwaway=` 和主機不一樣 |
+| `not_neon`、`pooled`、`no_ssl` | 不是 Neon 的網址、是連線池的網址、沒有 `sslmode=require` |
+| `not_owner` | 不是這個資料庫的擁有者 |
+| `not_empty`、`ow_in_use` | 裡面有別的東西，或已經有 `ow_` 開頭的角色，而且不是這支工具準備的（它準備過的有一張 `public.openwhy_verify_only`） |
+| `real_data`、`shared` | 準備過之後又放了別的帳號，或同一個專案的別的資料庫也在用這些角色 |
+| `busy` | 另一次還在跑 |
+
 ## 免費額度（2026-12-28 查官方文件）
 
 | 服務 | 額度 | 超過時 |
