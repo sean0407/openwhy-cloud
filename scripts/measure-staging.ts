@@ -9,6 +9,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import postgres from 'postgres';
 import { unstable_readConfig } from 'wrangler';
@@ -282,11 +283,11 @@ async function local(dir: string): Promise<Place> {
 }
 
 /** 網址的名字裡要有 staging，正式環境的不收 */
-function remote(): Place {
+async function remote(): Promise<Place> {
   const url = process.env.STAGING_URL ?? '', key = process.env.MEASURE_ADMIN_KEY ?? '';
   assert.ok(URL.canParse(url) && new URL(url).protocol === 'https:' && /(^|[-.])staging[-.]/.test(new URL(url).hostname), 'STAGING_URL 要是測試環境的 https 網址');
   assert.ok(key && !process.stdin.isTTY, '管理密鑰放 MEASURE_ADMIN_KEY，擁有者的連線字串從標準輸入來，見 STAGING.md');
-  const db = readFileSync(0, 'utf8').trim();
+  const db = (await text(process.stdin)).trim();
   assert.ok(URL.canParse(db) && new URL(db).hostname.endsWith('.neon.tech'), '標準輸入不是 Neon 的連線字串');
   return { url, key, db, callMs: CALL_MS, idleMs: 6 * 60_000, replyMs: 60_000 };
 }
@@ -299,7 +300,7 @@ if (import.meta.main) {
   for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130]] as const) process.once(signal, () => { console.error(`被停下，正在「${step}」`); void leave(code); });
   try {
     // 收尾也算在總時限裡，先留 30 秒
-    await within(minutes * 60_000 - 30_000, `，總時限 ${minutes} 分鐘`, (async () => measure(dir ? await local(dir) : remote(), option('only')?.split(',') ?? []))());
+    await within(minutes * 60_000 - 30_000, `，總時限 ${minutes} 分鐘`, (async () => measure(dir ? await local(dir) : await remote(), option('only')?.split(',') ?? []))());
     await leave(Number(process.exitCode ?? 0));
   } catch (e) {
     // 資料庫的錯誤可能帶主機名稱，只印種類；自己寫的檢查才印原文

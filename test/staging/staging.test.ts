@@ -1,6 +1,8 @@
 // 假的 AI 只在測試環境有效：正式環境的程式裡沒有它；就算放錯環境也不回假的答案。
 import '../auth/durable.ts'; // 讓 cloudflare:workers 在 Node 裡找得到
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { readFileSync, readdirSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -80,3 +82,22 @@ test('測試環境｜量測腳本收尾：一個丟錯、一個卡住，其他�
   await closeAll([() => { throw new Error('同步丟錯'); }, async () => { throw new Error('起不來'); }, () => new Promise(() => {}), async () => { closed.push('資料庫'); }], 20);
   assert.deepEqual(closed, ['資料庫']);
 });
+
+// ---- 接在管線中間：前一個指令（neon）要幾秒才送出連線字串，不能沒等到就放棄 ----
+for (const script of ['staging-db.ts', 'measure-staging.ts']) {
+  test(`${script} 等得到慢一點才來的連線字串`, { timeout: 30_000 }, async () => {
+    const run = spawn(process.execPath, [fileURLToPath(new URL(`../../scripts/${script}`, import.meta.url))],
+      { stdio: 'pipe', env: { ...process.env, STAGING_URL: 'https://staging.example.com', MEASURE_ADMIN_KEY: 'k'.repeat(48) } });
+    let said = '';
+    run.stdout.on('data', (d) => { said += d; });
+    run.stderr.on('data', (d) => { said += d; });
+    const closed = once(run, 'close');
+    await new Promise((ok) => { setTimeout(ok, 2_000); });
+    run.stdin.on('error', () => {}); // 已經放棄的程式收不到
+    run.stdin.end('https://not-a-database.example.com');
+    const [code] = await closed;
+    assert.equal(code, 1);
+    assert.doesNotMatch(said, /EAGAIN/);
+    assert.match(said, /Neon (擁有者)?的連線字串/); // 讀到了，而且看得出不是資料庫
+  });
+}
