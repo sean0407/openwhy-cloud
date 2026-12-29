@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { CODE_MS, INTERVIEW_MS, MAX_IMAGES, MAX_TEXT_BYTES, MAX_TOKENS, MODELS } from '../../../src/contract.ts';
 import { clock, isError, until, within, type AiFetch, type AppHarness, type AppOptions, type GoogleUser, type MakeApp } from '../harness.ts';
-import { BASE, getCode, newUser, post, signIn } from '../signin.ts';
+import { agree, BASE, getCode, newUser, post, signIn, VERSIONS } from '../signin.ts';
 import { captureLogs, done, reading, start, textDelta } from '../sse.ts';
 
 const KEY = 'test-key-not-real-9876543210';
@@ -25,7 +25,7 @@ export function appContract(make: MakeApp) {
       let answer: AiFetch = async () => new Response(SSE, { headers: { 'content-type': 'text/event-stream' } });
       try {
         const h = await make({
-          now: time.now, apiKey: KEY, adminKey: ADMIN, perAccountMicros: 1_000_000_000, globalMicros: 10_000_000_000,
+          now: time.now, apiKey: KEY, adminKey: ADMIN, versions: VERSIONS, perAccountMicros: 1_000_000_000, globalMicros: 10_000_000_000,
           fetch: async (r) => { sent.push(await r.clone().text()); return answer(r); }, ...o,
         });
         try { await fn({ h, time, sent: () => sent, ai: (next) => { answer = next; } }); }
@@ -45,9 +45,10 @@ export function appContract(make: MakeApp) {
     assert.match(res.headers.get('content-type') ?? '', /^application\/json/);
     return JSON.parse(text);
   };
-  const user = async (h: AppHarness, credits = 0) => {
+  const user = async (h: AppHarness, credits = 0, agrees = true) => {
     const google = newUser(), t = await signIn((r) => h.fetch(r), h.approveGoogle, google);
     const me = await json(await call(h, 'GET', '/v1/me', t.access));
+    if (agrees) await agree((r) => h.fetch(r), t.access);
     if (credits) await h.addCredits(me.id, credits);
     return { ...t, id: me.id as string, email: google.email, google };
   };

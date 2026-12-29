@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { MAX_BODY_BYTES, MODELS, STREAM_ERROR } from '../../src/contract.ts';
 import { clock, HOUR, isError, sleep, until, within, type AiFetch, type AppHarness, type AppOptions, type MakeApp } from '../contract/harness.ts';
-import { BASE, post, signIn } from '../contract/signin.ts';
+import { agree, BASE, post, signIn, VERSIONS } from '../contract/signin.ts';
 import { done, ev, start, textDelta, thinkingDelta, upstream } from '../contract/sse.ts';
 import { clean, KEY, MARKS, watchOutput } from './relay-watch.ts';
 
@@ -56,7 +56,7 @@ export function relaySuite(make: MakeApp) {
       let answer: AiFetch = async () => sse(start + textDelta(MARKS.answer) + done);
       try {
         const h = await make({
-          now: time.now, apiKey: KEY, adminKey: ADMIN, perAccountMicros: 1_000_000_000, globalMicros: 10_000_000_000, ...o,
+          now: time.now, apiKey: KEY, adminKey: ADMIN, versions: VERSIONS, perAccountMicros: 1_000_000_000, globalMicros: 10_000_000_000, ...o,
           fetch: async (r) => { sent.push(r); bodies.push(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await r.clone().arrayBuffer())); return answer(r); },
         });
         try {
@@ -74,6 +74,7 @@ export function relaySuite(make: MakeApp) {
   const user = async (h: AppHarness, credits = CREDITS) => {
     const t = await signIn((r) => h.fetch(r), h.approveGoogle);
     const me = await (await h.fetch(new Request(`${BASE}/v1/me`, { headers: { authorization: `Bearer ${t.access}` } }))).json() as { id: string };
+    await agree((r) => h.fetch(r), t.access);
     await h.addCredits(me.id, credits);
     return { access: t.access, id: me.id };
   };

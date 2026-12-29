@@ -35,8 +35,8 @@ export type AuthHarness = {
 };
 export type MakeAuth = (o: { now: Now }) => Promise<AuthHarness>;
 
-/** 兩個上限沒給就用 contract.ts 的預設值 */
-export type QuotaOptions = { now: Now; perAccountMicros?: number; globalMicros?: number };
+/** 兩個上限沒給就用 contract.ts 的預設值。agreed＝這個帳號同意過現行的說明與條款沒有；沒給就不問 */
+export type QuotaOptions = { now: Now; perAccountMicros?: number; globalMicros?: number; agreed?: (accountId: string) => boolean };
 export type QuotaHarness = {
   quota: Quota;
   /** 建一個新帳號，帳上剛好有 credits 場（預設 0） */
@@ -68,8 +68,10 @@ export type MakeQuota = (o: QuotaOptions) => Promise<QuotaHarness>;
 export type AiFetch = (request: Request) => Promise<Response>;
 export type MakeRelay = (o: { now: Now; quota: Quota; fetch: AiFetch; apiKey: string }) => Promise<Relay>;
 
+/** 說明與條款認得的版本，最後一個是現行的 */
+export type Versions = { privacy: readonly string[]; terms: readonly string[] };
 /** adminKey：管理通道專用密鑰 */
-export type AppOptions = QuotaOptions & { fetch: AiFetch; apiKey: string; adminKey: string };
+export type AppOptions = QuotaOptions & { fetch: AiFetch; apiKey: string; adminKey: string; versions: Versions };
 export type AppHarness = {
   /** 整個後端的 HTTP 入口 */
   fetch(request: Request): Promise<Response>;

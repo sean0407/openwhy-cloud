@@ -2,6 +2,7 @@
 // src/relay/index.ts 要提供 makeRelay 與 makeMessages（形狀見 RelayModule）。
 import { existsSync } from 'node:fs';
 import { ApiError, MAX_TOKENS, type Auth, type Kind, type Quota, type Relay } from '../../src/contract.ts';
+import { agreementsOn } from '../../src/fake/agreements.ts';
 import { authOn } from '../../src/fake/auth.ts';
 import { makeDb } from '../../src/fake/db.ts';
 import { bearer, errorResponse, readObject, sameSecret } from '../../src/fake/http.ts';
@@ -36,7 +37,7 @@ const RELOAD = /^\/v1\/admin\/accounts\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12
 /** 除了 messages 交給真的 src/relay，其他路徑和 src/fake/app.ts 相同 */
 export const makeRelayApp: MakeApp = async (o) => {
   const { makeMessages } = await relayModule();
-  const db = makeDb(o.now), login = authOn(db, o.now), { quota, site, flush, held } = quotaOn(db, o);
+  const db = makeDb(o.now), login = authOn(db, o.now), { agree, agreed } = agreementsOn(db, o.versions), { quota, site, flush, held } = quotaOn(db, { ...o, agreed });
   await site.load();
   /** 交給平台等的事。answering：allow 過了、還沒開始結帳，也就是還在回答；這時本來就等不完 */
   type Job = { done: Promise<unknown>; request: { answering: boolean } };
@@ -71,9 +72,13 @@ export const makeRelayApp: MakeApp = async (o) => {
     const [, rawId, tail = ''] = INTERVIEW.exec(pathname) ?? [], id = rawId?.toLowerCase();
     const action = `${method} ${id ? `interview${tail}` : pathname}`;
     if (action === 'POST interview/messages') return messages(request, id!);
-    if (!['GET /v1/me', 'DELETE /v1/me', 'PUT interview', 'POST interview/end'].includes(action)) throw new ApiError('not_found');
+    if (!['GET /v1/me', 'DELETE /v1/me', 'POST /v1/agreements', 'PUT interview', 'POST interview/end'].includes(action)) throw new ApiError('not_found');
     const me = await login.auth.identify(request);
     if (!me) throw new ApiError('signed_out');
+    if (action === 'POST /v1/agreements') {
+      await agree(me.id, await readObject(request));
+      return new Response(null, { status: 204 });
+    }
     if (!id) {
       if (method === 'GET') return Response.json({ ...me, interviews_left: await db.query(() => db.left(me.id)) });
       if ((await readObject(request)).confirm !== me.email) throw new ApiError('bad_request');

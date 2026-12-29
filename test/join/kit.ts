@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { clock, sleep, until } from '../contract/harness.ts';
-import { BASE, getCode, newUser, post, tokens, type Tokens } from '../contract/signin.ts';
+import { agree, BASE, getCode, newUser, post, tokens, VERSION_ENV, VERSIONS, type Tokens } from '../contract/signin.ts';
 import { captureLogs, done, reading, start, textDelta, upstream } from '../contract/sse.ts';
 import { CLIENT_ID, CLIENT_SECRET, REAL, fakeGoogle } from '../auth/google.ts';
 import { makeDatabase, outside, type Database } from '../auth/pg.ts';
@@ -228,7 +228,7 @@ export async function world(db: Database, { env: more = {}, at }: Setup = {}) {
   }) as typeof fetch;
   const limiter = { keys: [] as string[], answer: async (_key: string) => true };
   const env: Env = {
-    ENVIRONMENT: 'development', DATABASE_URL: db.url, PAY_DATABASE_URL: await payUrl(db), GOOGLE_CLIENT_ID: CLIENT_ID, GOOGLE_CLIENT_SECRET: CLIENT_SECRET, ANTHROPIC_API_KEY: AI_KEY, ADMIN_KEY, ...PAY,
+    ENVIRONMENT: 'development', DATABASE_URL: db.url, PAY_DATABASE_URL: await payUrl(db), GOOGLE_CLIENT_ID: CLIENT_ID, GOOGLE_CLIENT_SECRET: CLIENT_SECRET, ANTHROPIC_API_KEY: AI_KEY, ADMIN_KEY, ...VERSION_ENV, ...PAY,
     START_LIMIT: { limit: async ({ key }: { key: string }) => { limiter.keys.push(key); return { success: await limiter.answer(key) }; } },
     deps: { now, fetch: fetcher },
   };
@@ -244,7 +244,7 @@ export async function world(db: Database, { env: more = {}, at }: Setup = {}) {
     }
     passThroughOnException() { objects.problems.push('不可以用 passThroughOnException'); }
   }
-  const contexts: Context[] = [], secrets = new Set<string>([CLIENT_SECRET, ADMIN_KEY, AI_KEY, SHOP.key, SHOP.iv, BILL.key, BILL.iv, ALERT_URL, new URL(db.url).password, new URL(String(env.PAY_DATABASE_URL ?? db.url)).password]);
+  const contexts: Context[] = [], secrets = new Set<string>([CLIENT_SECRET, ADMIN_KEY, AI_KEY, SHOP.key, SHOP.iv, BILL.key, BILL.iv, ALERT_URL, new URL(db.url).password, new URL(String(env.PAY_DATABASE_URL ?? db.url)).password, ...VERSIONS.privacy, ...VERSIONS.terms]);
   /** 網址、cookie 和回應裡看得到的秘密都記下來，最後檢查紀錄裡沒有 */
   const spot = (v: string | null | undefined) => { if (v && v.length >= 12) secrets.add(v).add(encodeURIComponent(v)); };
   async function send(request: Request): Promise<Response> {
@@ -264,11 +264,13 @@ export async function world(db: Database, { env: more = {}, at }: Setup = {}) {
     entry, db, env, time, now, google, ec, objects, answers, asked, sent, alerts, strays, limiter, secrets, contexts, send, root: db.root,
     alertAnswers: (f: () => Response) => { alertAnswer = f; },
     logs: () => logs.text(),
-    async signIn(user = newUser()): Promise<Person> {
+    /** agrees＝順便同意現行的說明與條款；沒有的話開不了場 */
+    async signIn(user = newUser(), agrees = true): Promise<Person> {
       const c = await getCode(send, w.approve, user), t = await tokens(await send(post('/v1/auth/token', { code: c.code, verifier: c.verifier })));
       for (const s of [c.verifier, t.access, t.refresh, user.sub, user.email]) secrets.add(s);
       const me = await w.api('GET', '/v1/me', t);
       assert.equal(me.status, 200, me.text);
+      if (agrees) await agree(send, t.access);
       return { id: me.body.id, user, t };
     },
     async approve(location: string, user: { sub: string; email: string }) {

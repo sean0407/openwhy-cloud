@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { build } from 'esbuild';
 import { Miniflare, Response as MfResponse, convertV4MiniflareOptions } from 'miniflare';
 import { sleep, until } from '../contract/harness.ts';
-import { BASE, getCode, newUser, post, tokens, type Send } from '../contract/signin.ts';
+import { agree, BASE, getCode, newUser, post, tokens, VERSION_ENV, VERSIONS, type Send } from '../contract/signin.ts';
 import { done, start, textDelta } from '../contract/sse.ts';
 import { CLIENT_ID, CLIENT_SECRET, REAL, fakeGoogle } from '../auth/google.ts';
 import { makeDatabase } from '../auth/pg.ts';
@@ -52,7 +52,7 @@ async function open(t: TestContext) {
     durableObjects: Object.fromEntries(c.durable_objects!.bindings!.map((b) => [b.name, { className: b.class_name, useSQLite: sqlite.includes(b.class_name) }])),
     ratelimits: Object.fromEntries(c.ratelimits!.map((r) => [r.name, { namespace_id: r.namespace_id, simple: r.simple }])),
     // 只有這台電腦的資料庫才要 development；其他設定和正式的一樣
-    bindings: { ENVIRONMENT: 'development', DATABASE_URL: db.url, PAY_DATABASE_URL: await payUrl(db), GOOGLE_CLIENT_ID: CLIENT_ID, GOOGLE_CLIENT_SECRET: CLIENT_SECRET, ANTHROPIC_API_KEY: AI_KEY, ADMIN_KEY, ...PAY },
+    bindings: { ENVIRONMENT: 'development', DATABASE_URL: db.url, PAY_DATABASE_URL: await payUrl(db), GOOGLE_CLIENT_ID: CLIENT_ID, GOOGLE_CLIENT_SECRET: CLIENT_SECRET, ANTHROPIC_API_KEY: AI_KEY, ADMIN_KEY, ...VERSION_ENV, ...PAY },
     outboundService: answer as any,
     handleStructuredLogs: ({ message }: { message: string }) => { lines.push(message); },
   } as any));
@@ -74,9 +74,10 @@ async function open(t: TestContext) {
   const at = (path: string, access: string, method = 'GET', body?: unknown) => send(new Request(BASE + path, { method, headers: { authorization: `Bearer ${access}`, 'content-type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }) }));
   const w = {
     db, google, ec, strays, asks, lines, send, at, mf,
-    async signIn(user = newUser()) {
+    async signIn(user = newUser(), agrees = true) {
       const code = await getCode(send, approve, user), { access } = await tokens(await send(post('/v1/auth/token', { code: code.code, verifier: code.verifier })));
       const { id } = await (await at('/v1/me', access)).json() as { id: string };
+      if (agrees) await agree(send, access);
       await db.root`insert into ow.credits (account_id, delta) values (${id}, 2)`;
       return { access, id, email: user.email };
     },
@@ -111,7 +112,7 @@ async function open(t: TestContext) {
     async clean() {
       assert.deepEqual([strays, google.strays, ec.problems], [[], [], []]);
       const text = lines.join('\n');
-      for (const s of [...google.secrets, AI_KEY, ADMIN_KEY, CLIENT_SECRET, 'QUESTION-TEXT', 'ANSWER-TEXT', '@example.com', 'code=', 'state=', 'ticket=']) assert.ok(!text.includes(s), `紀錄裡有 ${s.slice(0, 40)}`);
+      for (const s of [...google.secrets, AI_KEY, ADMIN_KEY, CLIENT_SECRET, ...VERSIONS.privacy, ...VERSIONS.terms, 'QUESTION-TEXT', 'ANSWER-TEXT', '@example.com', 'code=', 'state=', 'ticket=']) assert.ok(!text.includes(s), `紀錄裡有 ${s.slice(0, 40)}`);
     },
   };
   return w;
