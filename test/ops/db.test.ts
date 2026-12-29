@@ -226,6 +226,9 @@ check('回復檔：有紀錄就拒絕、什麼都不動；沒有就回到 0002 �
   const undo = await readFile(ROLLBACK, 'utf8').catch(() => assert.fail('還沒有 db/rollback/0003_ops.sql'));
   const read = (name: string) => readFile(new URL(`../../db/${name}`, import.meta.url), 'utf8');
   const go = (sql: string) => w.root.begin(async (x) => { await x`set local role ow_boss`; await x.unsafe(sql); });
+  // 新的先回復：0004 換過 ow.delete_account
+  const newer = await readFile(new URL('../../db/rollback/0004_agreements.sql', import.meta.url), 'utf8').catch(() => null);
+  if (newer !== null) await go(newer);
   const o = await operator(w);
   try {
     // 超級使用者清得掉的只有這裡：先記一筆再放棄
@@ -237,7 +240,7 @@ check('回復檔：有紀錄就拒絕、什麼都不動；沒有就回到 0002 �
     const before = await read('0001_core.sql') + await read('0002_pay.sql');
     for (const { proname, prosrc } of await w.root`select proname, prosrc from pg_proc where pronamespace = 'ow'::regnamespace`) assert.ok(before.includes(prosrc), `${proname} 不是原文`);
     assert.deepEqual((await w.root`select relname from pg_class where relnamespace = 'ow'::regnamespace and relname like 'ops%'`).length, 0);
-    const p = await w.signIn(), t = await w.paid(p);
+    const p = await w.signIn(undefined, false), t = await w.paid(p);
     assert.equal(await site(w, p.id, t.no), null);
     await go(await read('0003_ops.sql'));
     assert.equal((await o.begin('status')).code, null);
