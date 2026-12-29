@@ -131,10 +131,10 @@ test('驗資料庫｜準備過的，之後拿去放別的帳號、記號不見�
 // ── 弄壞一條規則，就要剛好是那幾項沒過 ──
 const ALL = '只有 db/*.sql 建的身分';
 for (const [what, make, undo, want] of [
-  ['關掉一張表的 RLS、網站多一項權限、收款讀得到表、多一個屬性、營運身分能登入',
-    'alter table ow.spend disable row level security; grant delete on ow.logins to ow_app; grant select (id) on ow.accounts to ow_pay; alter role ow_ops createdb; alter role ow_admin login',
-    'alter table ow.spend enable row level security; revoke delete on ow.logins from ow_app; revoke select (id) on ow.accounts from ow_pay; alter role ow_ops nocreatedb; alter role ow_admin nologin',
-    [`${ALL} rls_off`, 'ow_app extra_right', 'ow_admin attributes', 'ow_pay extra_right', 'ow_ops attributes', 'ow_pay 經過連線池 readable', '隔離 spend read_other']],
+  ['關掉一張表的 RLS、網站多一項權限、收款讀得到表、多一個屬性、營運身分能登入、修改的政策寫反',
+    'alter policy app_change on ow.interviews using (account_id <> (select ow.me())) with check (true); alter table ow.spend disable row level security; grant delete on ow.logins to ow_app; grant select (id) on ow.accounts to ow_pay; alter role ow_ops createdb; alter role ow_admin login',
+    'alter policy app_change on ow.interviews using (account_id = (select ow.me())) with check (account_id = (select ow.me())); alter table ow.spend enable row level security; revoke delete on ow.logins from ow_app; revoke select (id) on ow.accounts from ow_pay; alter role ow_ops nocreatedb; alter role ow_admin nologin',
+    [`${ALL} rls_off`, 'ow_app extra_right', 'ow_admin attributes', 'ow_pay extra_right', 'ow_ops attributes', 'ow_pay 經過連線池 readable', '隔離 interviews changed_other', '隔離 spend read_other', '同一場 books']],
   ['政策各壞一種：讀、加、只有改；新表忘了政策；函式開給所有人；少一項權限',
     `create policy bad on ow.spend for update to ow_app using (true) with check (true); create policy bad on ow.interviews for select to ow_app using (true); create policy bad on ow.agreements for insert to ow_app with check (true); drop policy app_read on ow.logins;
       create table ow.fresh (account_id uuid not null references ow.accounts (id), n integer not null); alter table ow.fresh owner to ow_boss; alter table ow.fresh enable row level security; grant select on ow.fresh to ow_app; create policy bad on ow.fresh using (true);

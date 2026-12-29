@@ -248,7 +248,7 @@ export async function verify(owner: string, confirm: string, say: (line: string)
       const own = await number(boss.unsafe(`select count(*) as n from ${at} where ${o} = '${A.id}'`)), blind = async (q: string, values: string[] = []) => {
         const got = await attempt(A.id, [q, values]);
         need(got === DENIED || (typeof got !== 'string' && got.count <= own), typeof got === 'string' ? got : 'changed_other');
-        for (const me of [null, undefined]) need(none(await attempt(me, [q, values])), 'changed_other');
+        for (const me of [randomUUID(), null, undefined]) need(none(await attempt(me, [q, values])), 'changed_other'); // 第一個是什麼都沒有的帳號
         return got;
       };
       for (const c of t.columns) if (c.changes) { need(FILL[c.type], 'unknown_type'); need(((await blind(`update ${at} set "${c.name}" = $1::text::${c.type}`, [FILL[c.type]!()])) as { count?: number }).count, 'cannot_change_own'); }
