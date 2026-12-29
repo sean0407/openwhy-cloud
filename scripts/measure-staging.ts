@@ -287,6 +287,7 @@ async function remote(): Promise<Place> {
   const url = process.env.STAGING_URL ?? '', key = process.env.MEASURE_ADMIN_KEY ?? '';
   assert.ok(URL.canParse(url) && new URL(url).protocol === 'https:' && /(^|[-.])staging[-.]/.test(new URL(url).hostname), 'STAGING_URL 要是測試環境的 https 網址');
   assert.ok(key && !process.stdin.isTTY, '管理密鑰放 MEASURE_ADMIN_KEY，擁有者的連線字串從標準輸入來，見 STAGING.md');
+  step = '等標準輸入的連線字串';
   const db = (await text(process.stdin)).trim();
   assert.ok(URL.canParse(db) && new URL(db).hostname.endsWith('.neon.tech'), '標準輸入不是 Neon 的連線字串');
   return { url, key, db, callMs: CALL_MS, idleMs: 6 * 60_000, replyMs: 60_000 };
