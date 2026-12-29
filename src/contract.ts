@@ -50,6 +50,7 @@ export const ERRORS = {
   bad_request: { status: 400, message: '送出的內容不對。' },
   signed_out: { status: 401, message: '請重新登入。' },
   signup_stopped: { status: 403, message: '目前暫停新的註冊，已經有帳號的人照常登入。' },
+  agreement_required: { status: 403, message: '請先在 App 閱讀並同意最新的隱私權告知與服務條款。' },
   no_interviews_left: { status: 402, message: '場次已經用完。' },
   not_found: { status: 404, message: '找不到這個項目。' },
   conflict: { status: 409, message: '這一場已經結束，或編號已用在別的用途。' },

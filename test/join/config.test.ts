@@ -1,5 +1,6 @@
 // 接線：設定缺了或寫錯。寫功能的人不能改 test/join。
 import assert from 'node:assert/strict';
+import { VERSIONS, VERSION_ENV } from '../contract/signin.ts';
 import { ADMIN_KEY, ALERT_URL, PAY, check, isCode, type Env, type World } from './kit.ts';
 
 const NEON = 'postgres://ow_app:not-a-real-pass@ep-fake-1-pooler.ap-southeast-1.aws.neon.tech/ow?sslmode=require';
@@ -10,7 +11,7 @@ const probe = (w: World) => w.api('GET', '/nope', null);
 const configLines = (w: World) => w.logs().split('\n').filter((l) => l.startsWith('[config]'));
 async function refused(w: World, ...names: string[]) {
   const plain = { error: { code: 'unavailable' } };
-  for (const [method, path] of [['GET', '/nope'], ['GET', '/v1/me'], ['GET', '/v1/auth/start'], ['GET', '/pay'], ['POST', '/pay/notify']] as const) {
+  for (const [method, path] of [['GET', '/nope'], ['GET', '/v1/me'], ['GET', '/v1/auth/start'], ['GET', '/pay'], ['POST', '/pay/notify'], ['POST', '/v1/agreements']] as const) {
     const r = await w.api(method, path, null);
     assert.deepEqual([r.status, r.body.error.code], [503, plain.error.code], path);
     for (const n of names) assert.ok(!r.text.includes(n), '回應裡不寫名稱');
@@ -25,6 +26,20 @@ bad('只有空白', { ANTHROPIC_API_KEY: '  ', ADMIN_KEY: '' }, 'ANTHROPIC_API_K
 bad('環境名稱不認得', { ENVIRONMENT: 'prod', DATABASE_URL: NEON }, 'ENVIRONMENT');
 for (const value of ['0', '-1', '1.5', '3 dollars', '1e9', 'Infinity']) bad(`個人費用上限寫成「${value}」`, { SPEND_PER_ACCOUNT_DAY_MICROS: value }, 'SPEND_PER_ACCOUNT_DAY_MICROS');
 bad('全站費用上限寫錯', { SPEND_GLOBAL_DAY_MICROS: 'NaN' }, 'SPEND_GLOBAL_DAY_MICROS');
+// 說明與條款的版本：沒有核准的文字就開不起來
+const [[P1, P2], [T1, T2]] = [VERSIONS.privacy, VERSIONS.terms] as [string[], string[]];
+for (const [what, value] of [
+  ['沒有', undefined], ['空的', ''], ['只有空白', '  '], ['只有逗號', ','], ['最後多一個逗號', `${P1},`], ['前面多一個逗號', `,${P1}`], ['中間空一格', `${P1},,${P2}`], ['逗號後面有空白', `${P1}, ${P2}`], ['最後換行', `${P1}\n`], ['重複', `${P1},${P1}`], ['隔著重複', `${P2},${P1},${P2}`],
+  ['少一個字', P1!.slice(1)], ['多一個字', `${P1}A`], ['有不能用的字', `${P1},${P2!.slice(0, 42)}+`], ['補了等號', `${P1!.slice(0, 42)}=`], ['用分號隔開', `${P1};${P2}`], ['加了引號', `"${P1}"`], ['還沒填的字樣', 'TODO'],
+] as const) for (const name of ['PRIVACY_VERSIONS', 'TERMS_VERSIONS']) bad(`${name}：${what}`, { [name]: value }, name);
+bad('兩份版本都沒有', { PRIVACY_VERSIONS: undefined, TERMS_VERSIONS: undefined }, 'PRIVACY_VERSIONS', 'TERMS_VERSIONS');
+for (const ENVIRONMENT of ['staging', 'production']) bad(`${ENVIRONMENT} 沒有核准的版本`, { ENVIRONMENT, DATABASE_URL: NEON, ...OFF, PRIVACY_VERSIONS: undefined, TERMS_VERSIONS: undefined }, 'PRIVACY_VERSIONS', 'TERMS_VERSIONS');
+check('版本只有一個、或有好幾個：都收，不寫紀錄', async (w) => {
+  isCode(await probe(w), 404, 'not_found');
+  Object.assign(w.env, VERSION_ENV, { TERMS_VERSIONS: `${T1},${T2},${P1}` });
+  isCode(await probe(w), 404, 'not_found');
+  assert.deepEqual(configLines(w), []);
+}, { env: { PRIVACY_VERSIONS: P1, TERMS_VERSIONS: T1 } });
 
 for (const ENVIRONMENT of ['staging', 'production']) {
   check(`${ENVIRONMENT}：Neon 連線池加 sslmode=require 才收`, async (w) => {

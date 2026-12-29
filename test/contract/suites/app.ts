@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { CODE_MS, INTERVIEW_MS, MAX_IMAGES, MAX_TEXT_BYTES, MAX_TOKENS, MODELS } from '../../../src/contract.ts';
 import { clock, isError, until, within, type AiFetch, type AppHarness, type AppOptions, type GoogleUser, type MakeApp } from '../harness.ts';
-import { BASE, getCode, newUser, post, signIn } from '../signin.ts';
+import { agree, BASE, getCode, IN_FORCE, newUser, post, signIn, VERSIONS } from '../signin.ts';
 import { captureLogs, done, reading, start, textDelta } from '../sse.ts';
 
 const KEY = 'test-key-not-real-9876543210';
@@ -25,7 +25,7 @@ export function appContract(make: MakeApp) {
       let answer: AiFetch = async () => new Response(SSE, { headers: { 'content-type': 'text/event-stream' } });
       try {
         const h = await make({
-          now: time.now, apiKey: KEY, adminKey: ADMIN, perAccountMicros: 1_000_000_000, globalMicros: 10_000_000_000,
+          now: time.now, apiKey: KEY, adminKey: ADMIN, versions: VERSIONS, perAccountMicros: 1_000_000_000, globalMicros: 10_000_000_000,
           fetch: async (r) => { sent.push(await r.clone().text()); return answer(r); }, ...o,
         });
         try { await fn({ h, time, sent: () => sent, ai: (next) => { answer = next; } }); }
@@ -45,9 +45,10 @@ export function appContract(make: MakeApp) {
     assert.match(res.headers.get('content-type') ?? '', /^application\/json/);
     return JSON.parse(text);
   };
-  const user = async (h: AppHarness, credits = 0) => {
+  const user = async (h: AppHarness, credits = 0, agrees = true) => {
     const google = newUser(), t = await signIn((r) => h.fetch(r), h.approveGoogle, google);
     const me = await json(await call(h, 'GET', '/v1/me', t.access));
+    if (agrees) await agree((r) => h.fetch(r), t.access);
     if (credits) await h.addCredits(me.id, credits);
     return { ...t, id: me.id as string, email: google.email, google };
   };
@@ -108,6 +109,73 @@ export function appContract(make: MakeApp) {
     await isError(await put(h, u.access, id), 'conflict');
     await isError(await say(h, u.access, id), 'conflict');
     assert.equal(await left(h, u.access), 1);
+  });
+
+  const accept = (h: AppHarness, access: string | undefined, body: unknown = IN_FORCE) => call(h, 'POST', '/v1/agreements', access, body);
+  const accepted = async (res: Response) => assert.deepEqual([res.status, await res.text()], [204, '']);
+  const refused = async (res: Response) => assert.equal((await isError(res, 'agreement_required')).body.error.message, '請先在 App 閱讀並同意最新的隱私權告知與服務條款。');
+  const OLD = { privacy: VERSIONS.privacy[0]!, terms: VERSIONS.terms[0]! };
+  run('同意｜沒同意就開場（三種都是）：403，不扣場、不算次數；同意後同一個 id 就開得了', async ({ h }) => {
+    const u = await user(h, 1, false), id = randomUUID();
+    for (let i = 0; i < 4; i++) for (const kind of ['interview', 'practice', 'prep']) await refused(await put(h, u.access, randomUUID(), kind));
+    await refused(await put(h, u.access, id));
+    await isError(await call(h, 'POST', path(id, '/end'), u.access), 'not_found');
+    await isError(await say(h, u.access, id), 'not_found');
+    assert.equal(await left(h, u.access), 1);
+    await accepted(await accept(h, u.access));
+    assert.deepEqual(await json(await put(h, u.access, id)), { id, kind: 'interview', state: 'open', charged: false });
+    for (let i = 0; i < 3; i++) {
+      const practice = randomUUID();
+      await json(await put(h, u.access, practice, 'practice'));
+      await json(await call(h, 'POST', path(practice, '/end'), u.access));
+    }
+  });
+  run('同意｜先後：401、400、403，再來才是沒有場次的 402', async ({ h }) => {
+    const u = await user(h, 0, false);
+    for (const access of [undefined, 'garbage']) for (const body of [IN_FORCE, {}]) await isError(await accept(h, access, body), 'signed_out');
+    await isError(await call(h, 'PUT', path(randomUUID()), u.access, { kind: 'exam' }), 'bad_request');
+    await refused(await put(h, u.access, randomUUID()));
+    await accepted(await accept(h, u.access));
+    await isError(await put(h, u.access, randomUUID()), 'no_interviews_left');
+  });
+  run('同意｜內容不是剛好兩個認得的版本：400，不算同意', async ({ h }) => {
+    const u = await user(h, 0, false), { privacy, terms } = IN_FORCE;
+    for (const b of [{}, { privacy }, { terms }, { ...IN_FORCE, more: 1 }, { ...IN_FORCE, more: null }, [privacy, terms], '{', 'null', '', { privacy: terms, terms: privacy }, { privacy: null, terms }, { privacy: [privacy], terms }, { privacy, terms: 43 },
+      { privacy: privacy.slice(1), terms }, { privacy, terms: `${terms}A` }, { privacy, terms: `${terms}\n` }, { privacy: 'x'.repeat(43), terms }, { privacy, terms: VERSIONS.terms.join(',') }, { privacy: 'constructor', terms }])
+      await isError(await accept(h, u.access, b), 'bad_request');
+    await refused(await put(h, u.access, randomUUID(), 'practice'));
+  });
+  run('同意｜認得但不是現行的：204，但開不了場；分在兩筆也不算；別人同意不算', async ({ h }) => {
+    const u = await user(h, 0, false), other = await user(h);
+    for (const b of [OLD, { ...OLD, privacy: IN_FORCE.privacy }, { ...OLD, terms: IN_FORCE.terms }]) {
+      await accepted(await accept(h, u.access, b));
+      await refused(await put(h, u.access, randomUUID(), 'practice'));
+    }
+    await json(await put(h, other.access, randomUUID(), 'practice'));
+    await accepted(await accept(h, u.access));
+    await json(await put(h, u.access, randomUUID(), 'practice'));
+  });
+  run('同意｜同一組重送、同時送：都是 204，只記一筆；刪除帳號就沒了，再登入要重新同意', async ({ h }) => {
+    const u = await user(h, 0, false), times = async () => (await h.dump()).split(IN_FORCE.privacy).length - 1;
+    for (const res of await Promise.all(Array.from({ length: 5 }, () => accept(h, u.access)))) await accepted(res);
+    await accepted(await accept(h, u.access));
+    assert.equal(await times(), 1);
+    assert.equal((await call(h, 'DELETE', '/v1/me', u.access, { confirm: u.email })).status, 204);
+    await h.flush();
+    assert.equal(await times(), 0);
+    await isError(await accept(h, u.access), 'signed_out');
+    const again = await signIn((r) => h.fetch(r), h.approveGoogle, u.google);
+    await refused(await put(h, again.access, randomUUID(), 'practice'));
+  });
+  run('同意｜資料庫連不上：同意與開場都是 503，沒有記一半；恢復後再送就好', async ({ h }) => {
+    const u = await user(h, 0, false);
+    h.db.mode('error');
+    await isError(await accept(h, u.access), 'unavailable');
+    await isError(await put(h, u.access, randomUUID(), 'practice'), 'unavailable');
+    h.db.mode('ok');
+    await refused(await put(h, u.access, randomUUID(), 'practice'));
+    await accepted(await accept(h, u.access));
+    await json(await put(h, u.access, randomUUID(), 'practice'));
   });
 
   run('PUT：kind 不對或內容不是 JSON 回 400', async ({ h }) => {

@@ -1,4 +1,4 @@
--- 回復 db/0003_ops.sql，資料庫回到只套過 0001、0002 的樣子。要比 0002 的先執行：
+-- 回復 db/0003_ops.sql，資料庫回到只套過 0001、0002 的樣子。套過 0004 的要先回復 0004；這一份要比 0002 的先執行：
 --   psql --single-transaction -v ON_ERROR_STOP=1 -f db/rollback/0003_ops.sql
 -- 先把網站換回不用 0003 的版本：新程式讀不到停止開關，全站物件重新讀取會一直失敗。
 -- 有任何一筆操作紀錄就拒絕，什麼都不動：誰退了款、停了誰，紀錄不能丟，之後只能往前改。沒有紀錄就代表沒有人用工具動過開關與帳號。
@@ -6,6 +6,8 @@
 
 lock table ow.ops_log, ow.ops_switches in access exclusive mode;
 do $$ begin
+  -- 換回舊的 ow.delete_account 之後，同意過的人會刪不了帳號
+  if to_regclass('ow.agreements') is not null then raise exception '要先回復 0004_agreements，才能回復 0003_ops'; end if;
   if exists (select 1 from ow.ops_log) then raise exception '已經有操作紀錄，不能回復 0003_ops'; end if;
 end $$;
 

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { ApiError, CALL_MS, ERRORS, INTERVIEW_MS, type Account, type Grant, type Kind, type Usage } from '../../../src/contract.ts';
-import { clock, HOUR, rejectsWith, sleep, within, type MakeQuota, type QuotaHarness, type QuotaOptions } from '../harness.ts';
+import { clock, HOUR, rejectsWith, sleep, until, within, type MakeQuota, type QuotaHarness, type QuotaOptions } from '../harness.ts';
 
 // 剛好值 micros 的用量（sonnet 快取讀每 10 個 token 是 1 micro）。micros 欄位故意給 0：金額要由 quota 自己算
 const usage = (micros: number): Usage => ({ model: 'claude-sonnet-5-6', input: 0, output: 0, cacheRead: micros * 10, cacheWrite: 0, micros: 0 });
@@ -613,7 +613,9 @@ export function quotaContract(make: MakeQuota) {
     const a = await h.account({ credits: 1 }), g = (await open(h, a)).grant;
     const call = await ask(h, g);
     h.db.mode('hang');
-    const removed = h.remove(a.id), settled = h.quota.settle(g, call, usage(400), false);
+    const before = h.db.calls(), removed = h.remove(a.id), settled = h.quota.settle(g, call, usage(400), false);
+    // 兩件都停在資料庫前面、刪除在前，才放行；太早放行的話先後不一定，先記費用再刪除就會照記
+    await until(() => h.db.calls() >= before + 2, '刪除和費用都在等資料庫');
     time.advance(48 * HOUR);
     h.db.mode('ok');
     await within(Promise.all([removed, settled]), 'settle');

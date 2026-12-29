@@ -1,7 +1,7 @@
 // 營運工具：連線身分的死角、停止開關重讀的先後、排程什麼時候不讀、既有的測試資料庫怎麼補上 0003。寫程式的人補的檢查。
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { createServer as listen, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -70,7 +70,7 @@ test('營運｜全站物件：較早開始的重讀晚回來，不能蓋掉較�
   for (const s of [site, make()]) assert.deepEqual(await s.reserve('x', 1), { ok: false, code: 'ai_stopped' });
 });
 
-test('營運｜準備測試資料庫：只有 0001、0002 的補上 0003，資料還在；再跑一次什麼都不套用', { timeout: 60_000 }, async (t) => {
+test('營運｜準備測試資料庫：只有 0001、0002 的補上後面每一份，資料還在；再跑一次什麼都不套用', { timeout: 60_000 }, async (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), 'openwhy-ops-')), password = randomBytes(12).toString('hex');
   const port = await new Promise<number>((ok) => { const s = listen().listen(0, '127.0.0.1', () => { const { port } = s.address() as AddressInfo; s.close(() => ok(port)); }); });
   const pg = new EmbeddedPostgres({ databaseDir: path.join(dir, 'data'), port, user: 'postgres', password, authMethod: 'scram-sha-256', persistent: false, initdbFlags: ['--encoding=UTF8', '--locale=C', '--no-sync'], postgresFlags: ['-c', 'fsync=off'], onLog: () => {}, onError: () => {} });
@@ -83,10 +83,12 @@ test('營運｜準備測試資料庫：只有 0001、0002 的補上 0003，資�
   await root.end();
   const url = `postgres://ow_boss:${password}@127.0.0.1:${port}/ow`, boss = postgres(url, { max: 1, onnotice: () => {} });
   try {
+    const later = readdirSync(new URL('../../db/', import.meta.url)).filter((f) => f.endsWith('.sql')).sort().slice(2); // 0003 之後的每一份
+    assert.equal(later[0], '0003_ops.sql');
     for (const f of ['0001_core.sql', '0002_pay.sql']) await boss.begin((tx) => tx.unsafe(readFileSync(new URL(`../../db/${f}`, import.meta.url), 'utf8')));
     await boss`select * from ow.sign_in('sub-1', 'someone@example.com')`;
     const { first, added } = await prepare(url);
-    assert.deepEqual([first, added], [false, ['0003_ops.sql']]);
+    assert.deepEqual([first, added], [false, later]);
     assert.deepEqual((await prepare(url)).added, []);
     assert.deepEqual([...await boss`select a.email, ow.switch_on('ai') as ai from ow.accounts a`], [{ email: 'someone@example.com', ai: true }]);
   } finally { await boss.end(); }

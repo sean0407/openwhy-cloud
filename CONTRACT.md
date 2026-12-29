@@ -4,7 +4,7 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 
 ## 不變的規則
 1. AI 金鑰只在後端。App 拿不到，也不出現在回應、錯誤訊息或紀錄。
-2. 題目、回答、履歷、截圖只經過，不寫進資料庫、紀錄或錯誤回報。資料庫只有帳號、登入、場次、金額與用量數字。
+2. 題目、回答、履歷、截圖只經過，不寫進資料庫、紀錄或錯誤回報。資料庫只有帳號、登入、同意的版本、場次、金額與用量數字。
 3. 每題之前不等資料庫：場次開始時一次核准；之後每題只查記憶體中的帳號狀態（每個帳號一個 Durable Object），查過才送往 AI；沒過的一律不送。
 4. 登出、停用、刪除帳號後，下一個請求就失效，不等憑證過期。
 5. 一個帳號只看得到自己的資料。資料庫也用 RLS 擋，不只靠程式。
@@ -21,7 +21,8 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | `POST /v1/auth/logout` | | 204；立即失效，不等資料庫，寫不成的之後自己補 |
 | `GET /v1/me` | | `{id, email, interviews_left}` |
 | `DELETE /v1/me` | `{confirm: "<自己的 email>"}` | 204；雲端資料全部刪除，付款紀錄只留依法要留的欄位並切斷和帳號的關聯 |
-| `PUT /v1/interviews/<uuid>` | `{kind: "interview"｜"practice"｜"prep"}` | `{id, kind, state: "open", charged}`；同一個 id 重送結果相同，不多扣；回 503、逾時或回覆遺失時，App 要用同一個 id 再送，不可以換新的；kind 不同回 409 |
+| `POST /v1/agreements` | `{privacy: <43 字>, terms: <43 字>}`，多的欄位、型別或長度不對、不認得的版本都回 400 | 204，沒有內容；重送也是 204，不多記。見「同意說明與條款」 |
+| `PUT /v1/interviews/<uuid>` | `{kind: "interview"｜"practice"｜"prep"}` | `{id, kind, state: "open", charged}`；同一個 id 重送結果相同，不多扣；回 503、逾時或回覆遺失時，App 要用同一個 id 再送，不可以換新的；kind 不同回 409；新的一場要先同意現行的說明與條款，不然 403 `agreement_required` |
 | `POST /v1/interviews/<uuid>/messages` | Claude Messages API 的內容 | 成功時逐段原樣轉送 SSE |
 | `POST /v1/interviews/<uuid>/end` | | `{id, state: "ended", charged}`；重送結果相同 |
 | `POST /v1/admin/accounts/<uuid>/reload` | `Authorization: Bearer <管理通道專用密鑰>` | 204；重新從資料庫讀這個帳號的停用與登入狀態，立即生效。只給管理指令用；沒帶或不對回 404，不透露有這條路徑；不會改任何資料，可重複呼叫。場次那一半還沒收到（要靠鬧鐘補送）就回 503 |
@@ -41,6 +42,7 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 | 404 | `not_found` | 沒有，或不是自己的（兩者回應相同） |
 | 409 | `conflict` | 同一個 id 用在不同用途，或場次已結束 |
 | 413 | `too_large` | 太大 |
+| 403 | `agreement_required` | 還沒同意現行的說明與條款；只有開新的一場會遇到。訊息「請先在 App 閱讀並同意最新的隱私權告知與服務條款。」 |
 | 403 | `signup_stopped` | 營運停止新的註冊；只有 `POST /v1/auth/token` 的新使用者會遇到 |
 | 429 | `daily_limit` | 今天的次數用完（`interview` 20 場、`practice` 3 次、`prep` 10 次），明天就能再開；不帶 `retry-after` |
 | 429 | `spend_limit` | 到達個人或全站費用上限；AI 停止，App 其他功能照常 |
@@ -104,6 +106,20 @@ App 與後端、後端各模組之間的約定。改這份要先經總控，並�
 - AI 沒送 `message_stop` 就斷線，算中途出錯。
 - 單價寫在 `src/contract.ts` 的 `PRICES`（每百萬 token 的美元：輸入、輸出、快取讀、快取寫），兩個模型都要有，金額由它計算，不接受呼叫端給的金額。
 - 已知限制：刪除帳號再重新登入，每日次數與個人費用會歸零；全站上限仍然有效（`deleted_spend` 只留每日總數，不含身分；刪除後才到的費用由 `ow.add_deleted_spend(day, micros)` 加進 `settle` 那一天（台灣日期，只收今天與昨天）；拖到更晚才補得進去的就不記，只影響每日總數的統計，不影響當天的上限）。扣場時帳號已刪除就停止，不重試。
+
+## 同意說明與條款
+App 裡有兩份文字：隱私權告知（`privacy`）與服務條款（`terms`）。版本是那份文字的雜湊，43 個 base64url 的字（`A-Z a-z 0-9 - _`）。後端只認版本，不存文字，也不放草稿。檢查在 `test/agreements/`。
+
+- `POST /v1/agreements` 先認人再看內容：沒登入一律 401。入口認人之後直接寫資料庫，不經過場次那一半。寫到一半帳號剛好被刪除也是 401。資料庫連不上回 503，兩個版本是同一列，不會只記一個；回覆遺失就再送一次。
+- 內容超過 16 KB 和其他路徑一樣回 413。
+- 認得的版本由設定決定（見「設定」），最後一個是現行的。不認得的回 400，什麼都不記。認得但不是現行的：204，照樣記下（那是他看到的版本），但不能拿來開場。
+- 記的是帳號、兩個版本、資料庫自己的時間。只加不改，只有刪除帳號會刪：網站和營運沒有權限改或刪，資料庫擁有者會被觸發器擋下。觸發器防的是誤刪，擁有者刻意要繞過仍然做得到。同一組再送一次不多記，留著第一次的時間。
+- **開新的一場**（三種 kind 都是）：要有一筆紀錄，兩個版本都是現行的；分在兩筆不算。沒有就 403 `agreement_required`，不扣場、不留場次、不算今天的次數。先後是 401 → 400 → 同一個 id 已經有的場次（照舊，不問）→ 403 → 其他（402、409、429）。查同意和寫場次在同一個交易。資料庫問不到是 503，不能當成同意過。
+- 同一個 id 重送、`messages`、`end`、`me`、換新、登出、刪除帳號、付款與退款都不問。換了現行版本，開著的那一場可以繼續到結束，`messages` 不多等一趟、不查資料庫。
+- 204 之後的下一次開場就生效，同一個帳號的每台裝置都算。部署了新的現行版本就要重新同意；設定改回舊的版本，以前同意過那一組的不用再同意。
+- 刪除帳號時整列刪掉，重新登入是新帳號，要再同意。**還沒決定**：法律是不是要求帳號刪除後仍留下同意的紀錄，要問律師；要留的話得另外寫新的 SQL 檔。
+- 營運工具不顯示同意的紀錄。紀錄（log）裡不能有版本、Email、帳號編號。
+- 場次模組自己不知道有這件事：`makeAccount` 多一個選填的設定，由入口傳入現行的兩個版本；沒傳就不問（場次模組自己的檢查只套 0001）。入口一定要傳。
 
 ## 內部模組
 ```ts
@@ -279,11 +295,18 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 6. 用正式金鑰小額實付、實退一次，看到發票開立與作廢，再公開。
 
 ## 資料表（schema `ow`，一次建好）
-`accounts(id, email, google_sub, disabled_at)`、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id, trade_no, amount, status, …)`、`pay_invoices(order_id, status, number)`、`pay_links(hash, account_id, kind, expires_at)`、`pay_barcode_checks(account_id, at)`（只留一小時內的，不存條碼；刪除帳號時一起刪）、`pay_state`（見「付款」）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；`action` 是 `login`、`logout`、`disable`、`delete`、`charge`、`admin`；不含內容；資料庫限定只能是這些值）、`deleted_spend(day, micros)`。各表另有時間欄位。`credits.interview_id` 有值時一定是同一帳號真的場次（外鍵）；`open` 要先寫好場次。
+`accounts(id, email, google_sub, disabled_at)`、`agreements(account_id, privacy, terms, created_at)`（同意了哪兩個版本；同一個帳號同一組只有一列；網站只能讀自己的、新增前三欄，時間由資料庫填，其他身分都沒有權限）、`logins(account_id, refresh_hash, family, revoked_at)`、`interviews(id, account_id, kind, ended_at, charged_at)`（主鍵 `account_id＋id`）、`credits(account_id, delta, interview_id)`（場次帳，網站只能新增 -1；`unique(account_id, interview_id)` 確保只扣一次）、`spend(account_id, day, micros)`、`orders(account_id, trade_no, amount, status, …)`、`pay_invoices(order_id, status, number)`、`pay_links(hash, account_id, kind, expires_at)`、`pay_barcode_checks(account_id, at)`（只留一小時內的，不存條碼；刪除帳號時一起刪）、`pay_state`（見「付款」）、`audit(account_id, action)`（登入、登出、停用、刪除、扣場、管理動作；`action` 是 `login`、`logout`、`disable`、`delete`、`charge`、`admin`；不含內容；資料庫限定只能是這些值）、`deleted_spend(day, micros)`。各表另有時間欄位。`credits.interview_id` 有值時一定是同一帳號真的場次（外鍵）；`open` 要先寫好場次。
 - 交易裡一律先寫 `credits` 再改 `interviews`，和刪除帳號的順序一致。同一帳號的開場與扣場由它的 Durable Object 排隊。
-- 「只加不改」是對網站帳號而言。刪除帳號由 `ow.delete_account()` 執行：場次帳、登入、場次、費用整列刪除，`orders` 留下依法要留的欄位並清空 `account_id`，`audit` 留一筆不含身分的刪除紀錄。
+- 「只加不改」是對網站帳號而言。刪除帳號由 `ow.delete_account()` 執行：場次帳、登入、同意的版本、場次、費用整列刪除，`orders` 留下依法要留的欄位並清空 `account_id`，`audit` 留一筆不含身分的刪除紀錄。
 - 建帳號、用 Google 識別碼或 refresh 找人、加總全站費用，都走 `security definer` 函式，`search_path` 固定為 `pg_catalog, pg_temp`（`pg_temp` 一定在最後），並收回所有人建立暫存物件的權限。刪除帳號時，費用從實際刪掉的列加總，不能先讀再刪。
 角色：`ow_app` 只能經 RLS 存取 `app.me` 那個帳號；`ow_admin` 給管理指令，每個動作都記一筆；停用記 `disable`，其他記 `admin`；網站不能用管理員連線。
+
+### `db/0004_agreements.sql`
+- 新增 `ow.agreements`，開 RLS；兩個版本由資料庫限定是 43 個 base64url 的字。改、刪、清空用觸發器擋，連擁有者與超級使用者也擋（防誤刪，防不了擁有者刻意繞過）。換掉 `ow.delete_account`：多刪這張表，其他不變。別的表、函式、權限都不動。
+- **先套用 0004 再部署新程式**：舊程式在 0004 上照常（資料庫不擋沒同意的場次，由程式擋）。順序反了，`POST /v1/agreements` 與開新的一場回 503，不會不問就開；其他照常，補套用之後不用重新部署。
+- 先設好 `PRIVACY_VERSIONS`、`TERMS_VERSIONS` 再部署：沒有的話新程式全部 503。
+- 換文字的順序：先部署後端，把新版本加在最後、舊的留著；再發新的 App。中間新 App 還沒到的人開不了新的一場。拿掉舊版本之後，還拿著舊文字的 App 會收到 400。
+- 回復檔 `db/rollback/0004_agreements.sql` 要比 0003 的先執行，而且先把網站換回舊程式。已經有任何一筆同意就拒絕，什麼都不動：紀錄不能丟，而且舊程式在 0004 上照常，不用回復。
 
 ## 接線
 四個模組接成同一個 Worker。入口是 `src/index.ts`，設定是 `wrangler.jsonc`，檢查在 `test/join/`。入口只負責分路、建物件、檢查設定與通知；規則都在各模組裡，不重寫一份。
@@ -292,7 +315,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 | 路徑 | 交給 |
 |---|---|
 | `/v1/auth/*`、`/v1/me`、`POST /v1/admin/accounts/<uuid>/reload` | 登入 `createAuth(env).handle` |
-| `PUT /v1/interviews/<uuid>`、`POST /v1/interviews/<uuid>/end` | 入口自己認人、讀內容，呼叫場次的 `open`、`end` |
+| `POST /v1/agreements`、`PUT /v1/interviews/<uuid>`、`POST /v1/interviews/<uuid>/end` | 入口自己認人、讀內容，呼叫場次的 `open`、`end`；`agreements` 直接寫資料庫 |
 | `POST /v1/interviews/<uuid>/messages` | 轉送 `makeMessages(…)`，用 `admit` 併成一趟（見「每題等幾趟」），每個請求各建一個，傳 `waitUntil: (p) => ctx.waitUntil(p)` |
 | `POST /v1/admin/accounts/<uuid>/flush`、`POST /v1/admin/site/reload`、`POST /v1/admin/runs/<uuid>/check` | 入口自己比對 `ADMIN_KEY`，呼叫帳號物件的 `flush`、全站物件的 `reload`；`check` 只用 `DATABASE_URL` 問 `ow.run_open(run)` |
 | `/v1/pay`、`/v1/pay/*`、`/pay`、`/pay/*` | 付款 `createPay(env).handle` |
@@ -332,7 +355,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 - 每個物件給場次與全站費用用的資料庫連線最多 1 條，`prepare: false`、`fetch_types: false`，閒置就關。對方不出聲時要放手，那個請求回 503，下一個用新的連線：帳號物件的要比 8 秒短（例如 `query_timeout: 5`、`cancel_timeout: 1`），全站費用與排程的可以約 10 秒。
 - 場次、全站費用與付款的連線都要設 `connect_timeout: 3` 與固定的 `backoff: 0.5`。資料庫接起連線又正常關掉時（連線池重啟、滿載），套件預設自己重試、間隔一路拉長到 20 秒：`connect_timeout: 10` 實際可能拖到 28 秒才放棄，恢復後還要再等最多 20 秒才肯連。設好後約 3 秒回 503，恢復後 2 秒內就能用。
 - `connect_timeout: 3` 還沒有對過免費資料庫的冷啟動：休眠後喚醒可能超過 3 秒，第一個請求會回 503。放上測試環境要實測（放著等它休眠再打，量幾次），超過就調整，但整個請求仍在 8 秒內。
-- **最多等 8 秒**：使用者按下去的每一條路，從收到要求到回覆最多 8 秒，含登入、開場、結束、看訂單、付款頁、下單與退款，不論資料庫是連不上、連著但不出聲，或綠界不回。用收到要求的時間算一個時限，每一步都拿它，不是每一步各有自己的上限。
+- **最多等 8 秒**：使用者按下去的每一條路，從收到要求到回覆最多 8 秒，含登入、同意、開場、結束、看訂單、付款頁、下單與退款，不論資料庫是連不上、連著但不出聲，或綠界不回。用收到要求的時間算一個時限，每一步都拿它，不是每一步各有自己的上限。
 - `POST /messages` 的 8 秒只算認人、找場次與 `allow`，算到被拒或送往 AI 為止，**不含 App 上傳內容的時間**。上傳另外最多 60 秒，連續 15 秒完全沒有新資料就提早停，兩種都回 503 `unavailable`；讀完才接著算 `allow` 剩下的時間。上傳時不佔資料庫連線、場次的鎖與預扣。App 斷線就立刻停。
 - **同一個帳號同時最多上傳 4 條**，第 5 條不讀內容，回 429 `too_fast`、`retry-after: 2`。讀完並檢查完、內容不對、逾時、斷線都馬上空出來，等 AI 回答時不算。4 的理由：同一個帳號最多開著 2 場 `interview`／`practice` 加 2 個 `prep`，一場一次只問一題；設 2 的話，面試中同時整理職缺就可能擋到答案。**只算同一個 Worker 執行個體裡的**（Cloudflare 可能把同一個帳號分到好幾個），用來保護那一個的記憶體，不是全站準確的上限；全站的量由費用上限與每 60 秒的題數管。
 - 關連線不可以再多等。排程與鬧鐘可以較長。
@@ -346,13 +369,14 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 ### 排程
 每 10 分鐘（`*/10 * * * *`）呼叫一次 `sweep()`，也叫全站物件重讀一次 AI 的停止開關（各做各的，一邊出錯不影響另一邊；讀不到不另外通知，設定不對時不讀）。`done` 是 false、`stuck` 有東西、或設定不對，就通知：`console.error` 一行，開頭是 `[alert]`；有設 `ALERT_URL` 再送一次 `POST`，內容是 `{"text": "…"}`（只有種類、訂單編號、時間、設定名稱與固定的原因），逾時 10 秒、不跟轉址。送不到只記 `[alert] not delivered`，不影響排程，也不寫網址。付款關閉、也沒有沒做完的訂單時不通知。一次都沒跑成功過就不能下單（見「付款」）。
 - 一次最多列 20 張，超過的寫還有幾張（`and 5 more`）。`auth`（授權單號要不到或不符）排最前面，最近發現的先列；其他的從卡最久的列起。紀錄那一行用同樣的順序。
-- 和付款無關的設定不對（費用上限、AI、Google、管理密鑰、綁定）：網站照樣全部 503，但 `sweep()` 照跑，不然已經付的錢沒人補；通知同時列出設定與卡住的訂單。`ENVIRONMENT`、`DATABASE_URL` 付款也要用，不對時不跑，只通知。
+- 和付款無關的設定不對（費用上限、AI、Google、管理密鑰、同意的版本、綁定）：網站照樣全部 503，但 `sweep()` 照跑，不然已經付的錢沒人補；通知同時列出設定與卡住的訂單。`ENVIRONMENT`、`DATABASE_URL` 付款也要用，不對時不跑，只通知。
 - 沒設 `ALERT_URL` 時不會有人主動收到通知，要自己去看：Cloudflare 後台 → Workers & Pages → 這個 Worker → Observability（Logs），搜尋 `[alert]`、`[config]`；或在終端機用 `wrangler tail --env <環境> --search "[alert]"` 看即時的。紀錄只留幾天（依方案，上線前確認），所以開放收款之前要設好 `ALERT_URL`。通知超過 20 張時，完整清單用 `select * from ow.pay_stuck(now())` 看。
 
 ### 設定
 | 名稱 | 沒有或不對時 |
 |---|---|
 | `ENVIRONMENT`（`development`、`staging`、`production`）、`DATABASE_URL`、`GOOGLE_CLIENT_ID`、`GOOGLE_CLIENT_SECRET`、`ANTHROPIC_API_KEY`、`ADMIN_KEY`、綁定 `ACCOUNTS`、`SIGNINS`、`SITE`、`START_LIMIT` | 所有路徑都回 503 `unavailable` |
+| `PRIVACY_VERSIONS`、`TERMS_VERSIONS`（認得的版本，用逗號分開，最後一個是現行的） | 同上。中間有空白、空的一格、長度或字不對、重複都算寫錯 |
 | `SPEND_PER_ACCOUNT_DAY_MICROS`、`SPEND_GLOBAL_DAY_MICROS`（選填，正整數，百萬分之一美元） | 沒有就用 `src/contract.ts` 的預設；寫錯同上，不能當成沒有上限 |
 | `PAY_DATABASE_URL`、`PUBLIC_BASE_URL`、`ECPAY_*`、`PAY_SALES` | `ECPAY_*` 全空＝付款關閉；寫錯只關付款，其他照常 |
 | `ALERT_URL`（選填，https） | 沒有就只寫紀錄；不是 https 就不送，紀錄寫名稱 |
@@ -366,6 +390,7 @@ class ApiError extends Error { status: number; code: string; retryAfter?: number
 ### `wrangler.jsonc`
 - `main` 是 `src/index.ts`；相容日期在 2026-11-17 以後（App 斷線才停得掉；本機的 miniflare 要到下一段資料送不出去才知道斷了，馬上知道與否要在測試環境實測）；`nodejs_compat`；每 10 分鐘的排程；三個類別用 `new_sqlite_classes` 建立（免費方案只有這種）。
 - 有 `staging` 與 `production` 兩個環境，沒有不分環境的正式設定。綁定、變數、必要密鑰的名稱兩邊都要寫（wrangler 不會從上層帶下來），`START_LIMIT` 的 `namespace_id` 兩邊不同，每 60 秒最多 20 次。
+- `PRIVACY_VERSIONS`、`TERMS_VERSIONS` 不是密鑰，寫在 `vars`。`staging` 用編的版本；`production` 在文字核准之前不寫，所以正式環境開不起來。編的版本不能放進 `production`。
 - 密鑰只在 `secrets.required` 列名稱，值用 `wrangler secret put` 設定。檔案裡沒有帳號代碼、金鑰、連線字串。
 - 平台自己的紀錄會帶完整網址：`observability` 要關掉 `invocation_logs` 與 `traces`，並開 `redact_query_string`；不開 `logpush`、不接其他紀錄服務。
 

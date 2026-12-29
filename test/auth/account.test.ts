@@ -32,7 +32,9 @@ const SAMPLE: Record<string, Record<string, unknown>> = {
   interviews: { kind: 'interview' }, credits: { delta: 5 }, audit: { action: 'login' }, pay_links: { kind: 'ticket' },
 };
 /** 長度或格式有限制、每次又要不同的 */
-const FRESH: Record<string, Record<string, () => unknown>> = { pay_links: { hash: () => randomBytes(32).toString('base64url') } };
+const FRESH: Record<string, Record<string, () => unknown>> = {
+  pay_links: { hash: () => randomBytes(32).toString('base64url') }, agreements: { privacy: () => randomBytes(32).toString('base64url'), terms: () => randomBytes(32).toString('base64url') },
+};
 const byType: Record<string, () => unknown> = {
   uuid: randomUUID, text: () => `sample-${randomUUID()}`, 'character varying': () => `sample-${randomUUID()}`, date: () => '2027-01-05',
   'timestamp with time zone': () => '2027-01-05T00:00:00Z', boolean: () => false, smallint: () => 1, integer: () => 1, bigint: () => 1, numeric: () => 1, jsonb: () => ({}),

@@ -1,5 +1,6 @@
 import { ApiError, MAX_IMAGES, MAX_TEXT_BYTES, MAX_TOKENS, MESSAGE_FIELDS, MODELS, THINKING_TYPES, type Checked, type Kind } from '../contract.ts';
 import type { MakeApp } from '../../test/contract/harness.ts';
+import { agreementsOn } from './agreements.ts';
 import { authOn } from './auth.ts';
 import { makeDb } from './db.ts';
 import { bearer, errorResponse, readObject, sameSecret } from './http.ts';
@@ -41,7 +42,7 @@ function check(body: Record<string, unknown>, kind: Kind): Checked {
 }
 
 export const makeApp: MakeApp = async (o) => {
-  const db = makeDb(o.now), login = authOn(db, o.now), { quota, site, flush, held } = quotaOn(db, o);
+  const db = makeDb(o.now), login = authOn(db, o.now), { agree, agreed } = agreementsOn(db, o.versions), { quota, site, flush, held } = quotaOn(db, { ...o, agreed });
   await site.load();
   const relay = await makeRelay({ now: o.now, quota, fetch: o.fetch, apiKey: o.apiKey });
 
@@ -58,10 +59,14 @@ export const makeApp: MakeApp = async (o) => {
 
     const [, rawId, tail = ''] = INTERVIEW.exec(pathname) ?? [], id = rawId?.toLowerCase();
     const action = `${method} ${id ? `interview${tail}` : pathname}`;
-    if (!['GET /v1/me', 'DELETE /v1/me', 'PUT interview', 'POST interview/messages', 'POST interview/end'].includes(action)) throw new ApiError('not_found');
+    if (!['GET /v1/me', 'DELETE /v1/me', 'POST /v1/agreements', 'PUT interview', 'POST interview/messages', 'POST interview/end'].includes(action)) throw new ApiError('not_found');
     const me = await login.auth.identify(request);
     if (!me) throw new ApiError('signed_out');
 
+    if (action === 'POST /v1/agreements') {
+      await agree(me.id, await readObject(request));
+      return new Response(null, { status: 204 });
+    }
     if (!id) {
       if (method === 'GET') return Response.json({ ...me, interviews_left: await db.query(() => db.left(me.id)) });
       if ((await readObject(request)).confirm !== me.email) throw new ApiError('bad_request');

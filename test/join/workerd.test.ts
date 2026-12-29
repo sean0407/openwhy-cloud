@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { build } from 'esbuild';
 import { Miniflare, Response as MfResponse, convertV4MiniflareOptions } from 'miniflare';
 import { sleep, until } from '../contract/harness.ts';
-import { BASE, getCode, newUser, post, tokens, type Send } from '../contract/signin.ts';
+import { agree, BASE, getCode, IN_FORCE, newUser, post, tokens, VERSION_ENV, VERSIONS, type Send } from '../contract/signin.ts';
 import { done, start, textDelta } from '../contract/sse.ts';
 import { CLIENT_ID, CLIENT_SECRET, REAL, fakeGoogle } from '../auth/google.ts';
 import { makeDatabase } from '../auth/pg.ts';
@@ -52,7 +52,7 @@ async function open(t: TestContext) {
     durableObjects: Object.fromEntries(c.durable_objects!.bindings!.map((b) => [b.name, { className: b.class_name, useSQLite: sqlite.includes(b.class_name) }])),
     ratelimits: Object.fromEntries(c.ratelimits!.map((r) => [r.name, { namespace_id: r.namespace_id, simple: r.simple }])),
     // 只有這台電腦的資料庫才要 development；其他設定和正式的一樣
-    bindings: { ENVIRONMENT: 'development', DATABASE_URL: db.url, PAY_DATABASE_URL: await payUrl(db), GOOGLE_CLIENT_ID: CLIENT_ID, GOOGLE_CLIENT_SECRET: CLIENT_SECRET, ANTHROPIC_API_KEY: AI_KEY, ADMIN_KEY, ...PAY },
+    bindings: { ENVIRONMENT: 'development', DATABASE_URL: db.url, PAY_DATABASE_URL: await payUrl(db), GOOGLE_CLIENT_ID: CLIENT_ID, GOOGLE_CLIENT_SECRET: CLIENT_SECRET, ANTHROPIC_API_KEY: AI_KEY, ADMIN_KEY, ...VERSION_ENV, ...PAY },
     outboundService: answer as any,
     handleStructuredLogs: ({ message }: { message: string }) => { lines.push(message); },
   } as any));
@@ -74,9 +74,10 @@ async function open(t: TestContext) {
   const at = (path: string, access: string, method = 'GET', body?: unknown) => send(new Request(BASE + path, { method, headers: { authorization: `Bearer ${access}`, 'content-type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }) }));
   const w = {
     db, google, ec, strays, asks, lines, send, at, mf,
-    async signIn(user = newUser()) {
+    async signIn(user = newUser(), agrees = true) {
       const code = await getCode(send, approve, user), { access } = await tokens(await send(post('/v1/auth/token', { code: code.code, verifier: code.verifier })));
       const { id } = await (await at('/v1/me', access)).json() as { id: string };
+      if (agrees) await agree(send, access);
       await db.root`insert into ow.credits (account_id, delta) values (${id}, 2)`;
       return { access, id, email: user.email };
     },
@@ -111,7 +112,7 @@ async function open(t: TestContext) {
     async clean() {
       assert.deepEqual([strays, google.strays, ec.problems], [[], [], []]);
       const text = lines.join('\n');
-      for (const s of [...google.secrets, AI_KEY, ADMIN_KEY, CLIENT_SECRET, 'QUESTION-TEXT', 'ANSWER-TEXT', '@example.com', 'code=', 'state=', 'ticket=']) assert.ok(!text.includes(s), `紀錄裡有 ${s.slice(0, 40)}`);
+      for (const s of [...google.secrets, AI_KEY, ADMIN_KEY, CLIENT_SECRET, ...VERSIONS.privacy, ...VERSIONS.terms, 'QUESTION-TEXT', 'ANSWER-TEXT', '@example.com', 'code=', 'state=', 'ticket=']) assert.ok(!text.includes(s), `紀錄裡有 ${s.slice(0, 40)}`);
     },
   };
   return w;
@@ -130,6 +131,19 @@ test('workerd｜登入、開場、轉送、扣場、刪除帳號走得完；一�
   assert.equal((await w.at('/v1/me', p.access)).status, 401);
   assert.equal((await w.at(`/v1/interviews/${randomUUID()}`, p.access, 'PUT', { kind: 'practice' })).status, 401);
   assert.deepEqual([(await w.send(new Request(`${BASE}/nope`))).status, (await w.send(new Request(`${BASE}/v1/payments`))).status], [404, 404]);
+  await w.clean();
+});
+test('workerd｜沒同意說明與條款開不了場；同意後馬上可以，刪除帳號一起刪', { timeout: 90_000 }, async (t) => {
+  const w = await open(t), p = await w.signIn(undefined, false), id = randomUUID(), put = () => w.at(`/v1/interviews/${id}`, p.access, 'PUT', { kind: 'practice' });
+  const no = await put();
+  assert.deepEqual([no.status, (await no.json() as any).error.code], [403, 'agreement_required']);
+  assert.equal((await w.at('/v1/agreements', p.access, 'POST', { ...IN_FORCE, more: 1 })).status, 400);
+  const yes = await w.at('/v1/agreements', p.access, 'POST', IN_FORCE);
+  assert.deepEqual([yes.status, await yes.text()], [204, '']);
+  assert.equal((await put()).status, 200);
+  assert.deepEqual([...await w.db.root`select account_id, privacy, terms from ow.agreements`], [{ account_id: p.id, ...IN_FORCE }]);
+  assert.equal((await w.at('/v1/me', p.access, 'DELETE', { confirm: p.email })).status, 204);
+  assert.equal((await w.db.root`select 1 from ow.agreements`).length, 0);
   await w.clean();
 });
 test('workerd｜App 斷線：不再等 AI，回應沒了之後照樣扣場、記費用', { timeout: 90_000 }, async (t) => {

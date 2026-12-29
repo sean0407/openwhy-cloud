@@ -4,7 +4,7 @@ import { DurableObject } from 'cloudflare:workers';
 import postgres from 'postgres';
 import { createAuth, objects, session, type AuthEnv } from './auth/index.ts';
 import { BACKGROUND_MS, UUID, bearer, deadline, empty, json, limit, readObject, same, type Ctx } from './auth/common.ts';
-import { Db } from './auth/db.ts';
+import { Db, isGone } from './auth/db.ts';
 import { ApiError, CALL_MS, MAX_TOKENS, SPEND_GLOBAL_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS, type Auth, type ErrorBody, type Grant, type Kind, type Quota } from './contract.ts';
 import { createPay, payConfig, type PayEnv, type Swept } from './pay/index.ts';
 import { no, transact, type Reply } from './quota/common.ts';
@@ -24,6 +24,8 @@ type Env = Omit<AuthEnv, 'quota' | 'ACCOUNTS'> & Omit<PayEnv, 'identify' | 'quot
   SITE: Namespace<SiteObject>;
   START_LIMIT: { limit(o: { key: string }): Promise<{ success: boolean }> };
   ANTHROPIC_API_KEY: string;
+  PRIVACY_VERSIONS?: string;
+  TERMS_VERSIONS?: string;
   SPEND_PER_ACCOUNT_DAY_MICROS?: string;
   SPEND_GLOBAL_DAY_MICROS?: string;
   ALERT_URL?: string;
@@ -46,6 +48,11 @@ function micros(value: unknown, usual: number): number | null {
   const v = text(value), n = Number(v);
   return v === '' ? usual : /^[1-9]\d*$/.test(v) && Number.isSafeInteger(n) ? n : null;
 }
+/** 說明或條款認得的版本，最後一個是現行的。寫錯是空的；不修掉空白，也不挑出能用的 */
+function versions(value: unknown): string[] {
+  const all = typeof value === 'string' ? value.split(',') : [];
+  return all.every((v) => /^[\w-]{43}$/.test(v)) && new Set(all).size === all.length ? all : [];
+}
 /** 缺了或寫錯的必要設定：只有名稱與固定的原因。paying：付款也要用的都對，排程可以跑 */
 function problems(env: Env): { bad: string[]; paying: boolean } {
   const database = flaw(env, env.DATABASE_URL), ok: Record<string, boolean> = {
@@ -53,6 +60,8 @@ function problems(env: Env): { bad: string[]; paying: boolean } {
     DATABASE_URL: database === null,
     SPEND_PER_ACCOUNT_DAY_MICROS: micros(env.SPEND_PER_ACCOUNT_DAY_MICROS, 1) !== null,
     SPEND_GLOBAL_DAY_MICROS: micros(env.SPEND_GLOBAL_DAY_MICROS, 1) !== null,
+    PRIVACY_VERSIONS: versions(env.PRIVACY_VERSIONS).length > 0,
+    TERMS_VERSIONS: versions(env.TERMS_VERSIONS).length > 0,
   };
   for (const name of ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'ANTHROPIC_API_KEY', 'ADMIN_KEY'] as const) ok[name] = text(env[name]) !== '';
   for (const name of ['ACCOUNTS', 'SIGNINS', 'SITE', 'START_LIMIT'] as const) ok[name] = !!env[name];
@@ -143,6 +152,8 @@ export class Accounts extends DurableObject {
     this.quota = makeAccount({
       id: ctx.id.name, store: this.store, sql: connect(env, 5, 1), now: this.now, perAccountMicros: micros(env.SPEND_PER_ACCOUNT_DAY_MICROS, SPEND_PER_ACCOUNT_DAY_MICROS) ?? 0,
       site,
+      // 設定不對時整站都是 503，這裡也不能變成不問：空的版本誰都沒同意過
+      inForce: { privacy: versions(env.PRIVACY_VERSIONS).at(-1) ?? '', terms: versions(env.TERMS_VERSIONS).at(-1) ?? '' },
     });
   }
 
@@ -283,6 +294,20 @@ async function interviews(env: Env, ctx: Context, request: Request, id: string, 
   return json({ id, kind, state: 'open', charged });
 }
 
+/** 記下同意了哪兩個版本。認得就記，不是現行的也記：那是他看到的；開場時才看是不是現行的 */
+async function agree(env: Env, request: Request, by: number): Promise<Response> {
+  const me = await createAuth(authEnv(env)).identify(request, by);
+  if (!me) throw new ApiError('signed_out');
+  const body = await limit(by, readObject(request)), { privacy, terms } = body;
+  const known = (value: unknown, all: string[]): value is string => typeof value === 'string' && all.includes(value);
+  if (Object.keys(body).length !== 2 || !known(privacy, versions(env.PRIVACY_VERSIONS)) || !known(terms, versions(env.TERMS_VERSIONS))) throw new ApiError('bad_request');
+  const db = new Db(authEnv(env), 1, 1);
+  try {
+    await db.run(me.id, by, (tx) => tx`insert into ow.agreements (account_id, privacy, terms) values (${me.id}, ${privacy}, ${terms}) on conflict do nothing`);
+  } catch (e) { throw isGone(e) ? new ApiError('signed_out') : e; } finally { await db.close(); }
+  return empty();
+}
+
 /** 營運工具用的三條：重讀 AI 的停止開關、補寫一個帳號的扣場、這個資料庫裡有沒有這一次營運動作。不對的一律 404，不透露有這條路 */
 const ADMIN = /^\/v1\/admin\/(?:site\/reload|accounts\/([^/]+)\/flush|runs\/([^/]+)\/check)$/;
 async function manage(env: Env, request: Request, [, account, run]: RegExpExecArray, by: number): Promise<Response> {
@@ -321,6 +346,7 @@ async function route(request: Request, env: Env, ctx: Context): Promise<Response
     complain(payProblems(env));
     return createPay({ ...payEnv(env), waitUntil: (p) => ctx.waitUntil(p) }).handle(request, by);
   }
+  if (path === 'POST /v1/agreements') return agree(env, request, by);
   const admin = ADMIN.exec(pathname);
   if (admin) return manage(env, request, admin, by);
   const [, given = '', rest = ''] = /^\/v1\/interviews\/([^/]+)(\/end|\/messages)?$/.exec(pathname) ?? [], id = given.toLowerCase();
