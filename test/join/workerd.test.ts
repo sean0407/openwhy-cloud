@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { build } from 'esbuild';
 import { Miniflare, Response as MfResponse, convertV4MiniflareOptions } from 'miniflare';
 import { sleep, until } from '../contract/harness.ts';
-import { agree, BASE, getCode, newUser, post, tokens, VERSION_ENV, VERSIONS, type Send } from '../contract/signin.ts';
+import { agree, BASE, getCode, IN_FORCE, newUser, post, tokens, VERSION_ENV, VERSIONS, type Send } from '../contract/signin.ts';
 import { done, start, textDelta } from '../contract/sse.ts';
 import { CLIENT_ID, CLIENT_SECRET, REAL, fakeGoogle } from '../auth/google.ts';
 import { makeDatabase } from '../auth/pg.ts';
@@ -131,6 +131,19 @@ test('workerd｜登入、開場、轉送、扣場、刪除帳號走得完；一�
   assert.equal((await w.at('/v1/me', p.access)).status, 401);
   assert.equal((await w.at(`/v1/interviews/${randomUUID()}`, p.access, 'PUT', { kind: 'practice' })).status, 401);
   assert.deepEqual([(await w.send(new Request(`${BASE}/nope`))).status, (await w.send(new Request(`${BASE}/v1/payments`))).status], [404, 404]);
+  await w.clean();
+});
+test('workerd｜沒同意說明與條款開不了場；同意後馬上可以，刪除帳號一起刪', { timeout: 90_000 }, async (t) => {
+  const w = await open(t), p = await w.signIn(undefined, false), id = randomUUID(), put = () => w.at(`/v1/interviews/${id}`, p.access, 'PUT', { kind: 'practice' });
+  const no = await put();
+  assert.deepEqual([no.status, (await no.json() as any).error.code], [403, 'agreement_required']);
+  assert.equal((await w.at('/v1/agreements', p.access, 'POST', { ...IN_FORCE, more: 1 })).status, 400);
+  const yes = await w.at('/v1/agreements', p.access, 'POST', IN_FORCE);
+  assert.deepEqual([yes.status, await yes.text()], [204, '']);
+  assert.equal((await put()).status, 200);
+  assert.deepEqual([...await w.db.root`select account_id, privacy, terms from ow.agreements`], [{ account_id: p.id, ...IN_FORCE }]);
+  assert.equal((await w.at('/v1/me', p.access, 'DELETE', { confirm: p.email })).status, 204);
+  assert.equal((await w.db.root`select 1 from ow.agreements`).length, 0);
   await w.clean();
 });
 test('workerd｜App 斷線：不再等 AI，回應沒了之後照樣扣場、記費用', { timeout: 90_000 }, async (t) => {
