@@ -106,7 +106,8 @@ check('授權單號有問題的自己就超過 20 張：最新發現的先列，
 
 // ── 和付款無關的設定寫錯 ──
 const LIMIT = { SPEND_PER_ACCOUNT_DAY_MICROS: 'three' };
-for (const [name, env] of [['SPEND_PER_ACCOUNT_DAY_MICROS', LIMIT], ['SPEND_GLOBAL_DAY_MICROS', { SPEND_GLOBAL_DAY_MICROS: '0' }], ['ANTHROPIC_API_KEY', { ANTHROPIC_API_KEY: undefined }], ['GOOGLE_CLIENT_SECRET', { GOOGLE_CLIENT_SECRET: ' ' }], ['START_LIMIT', { START_LIMIT: undefined }]] as const)
+for (const [name, env] of [['SPEND_PER_ACCOUNT_DAY_MICROS', LIMIT], ['SPEND_GLOBAL_DAY_MICROS', { SPEND_GLOBAL_DAY_MICROS: '0' }], ['ANTHROPIC_API_KEY', { ANTHROPIC_API_KEY: undefined }], ['GOOGLE_CLIENT_SECRET', { GOOGLE_CLIENT_SECRET: ' ' }], ['START_LIMIT', { START_LIMIT: undefined }],
+  ['PRIVACY_VERSIONS', { PRIVACY_VERSIONS: undefined }], ['TERMS_VERSIONS', { TERMS_VERSIONS: 'x' }]] as const)
   check(`${name} 不對：收款排程照跑，仍要通知是哪個設定；卡住的訂單也照列`, async (w) => {
     const swept = async () => (await w.root`select swept_at from ow.pay_state`)[0]?.swept_at as Date | null | undefined;
     await pile(w, 'OLD', 1, 9);

@@ -47,6 +47,18 @@ test('wrangler｜只有 staging 與 production；名稱、變數分開，必要�
   }
   assert.notEqual(wrangler('staging').name, wrangler('production').name);
 });
+test('wrangler｜說明與條款的版本：staging 有編的，寫在變數裡；正式環境在文字核准之前沒有，也不列成密鑰', () => {
+  const c = raw(), names = ['PRIVACY_VERSIONS', 'TERMS_VERSIONS'] as const, seen: string[] = [];
+  for (const name of names) {
+    const all = String(c.env!.staging!.vars?.[name] ?? '').split(',');
+    assert.ok(all.every((v) => /^[A-Za-z0-9_-]{43}$/.test(v)) && new Set(all).size === all.length, `staging 的 ${name}：${all.join()}`);
+    seen.push(...all);
+    // 核准之後換成真的版本時，連這裡一起改：要是核准的那幾個，而且不能有 staging 編的
+    assert.equal(c.env!.production!.vars?.[name], undefined, `production 不能有還沒核准的 ${name}`);
+    for (const env of ENVS) assert.ok(!c.env![env]!.secrets?.required?.includes(name), `${name} 不是密鑰`);
+  }
+  assert.equal(new Set(seen).size, seen.length, '兩份的版本不能一樣');
+});
 test('wrangler｜平台自己的紀錄不能有網址參數：關掉每次請求的紀錄與追蹤', () => {
   for (const env of ENVS) {
     const c = wrangler(env), o = c.observability!;
