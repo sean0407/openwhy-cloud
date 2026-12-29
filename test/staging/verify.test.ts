@@ -101,8 +101,9 @@ test('驗資料庫｜裡面已經有東西、不是擁有者、密碼不對：�
 test('驗資料庫｜健康的資料庫：全過、沒有秘密；同一個可以再跑一次', async () => {
   const { code, out } = await run(url(), `--throwaway=${HOST}`), lines = out.trim().split('\n');
   assert.equal(code, 0, out);
-  assert.equal(lines.at(-1), `VERIFY cases=${lines.length - 1}`);
-  assert.ok(lines.slice(0, -1).every((l) => l.startsWith('過：')), out);
+  assert.match(lines[0]!, /^網路來回 \d+ 毫秒$/);
+  assert.equal(lines.at(-1), `VERIFY cases=${lines.length - 2}`);
+  assert.ok(lines.slice(1, -1).every((l) => l.startsWith('過：')), out);
   for (const { relname } of await root`select relname from pg_class where relnamespace = 'ow'::regnamespace and relkind = 'r'`) assert.ok(out.includes(`過：隔離 ${relname}：`), relname);
   assert.deepEqual(await failed(), []);
 });
@@ -142,6 +143,10 @@ for (const [what, make, undo, want] of [
     `drop policy bad on ow.spend; drop policy bad on ow.interviews; drop policy bad on ow.agreements; create policy app_read on ow.logins for select to ow_app using (account_id = (select ow.me())); drop table ow.fresh;
       revoke execute on function ow.pay_held(uuid, timestamptz) from public; grant select on ow.audit to ow_admin`,
     [`${ALL} open_to_all`, 'ow_app extra_right', 'ow_admin missing_right', '隔離 agreements added_for_other', '隔離 fresh read_other', '隔離 interviews read_other', '隔離 logins cannot_read_own', '隔離 spend changed_other', '同一個 refresh 在兩個物件同時換 did_not_wait']],
+  ['做到一半斷線：說是斷線，不說改得到別人的',
+    `create schema shadow; grant usage on schema shadow to public; create function shadow.cut() returns boolean language plpgsql as $$ begin raise exception using errcode = '57P01'; end $$; alter policy app_change on ow.interviews using (case when (select ow.me()) is null then shadow.cut() else account_id = (select ow.me()) end)`,
+    'alter policy app_change on ow.interviews using (account_id = (select ow.me())); drop schema shadow cascade',
+    ['隔離 interviews 57P01']],
   ['鎖不見了：每一把都拿得到',
     'create schema shadow; grant usage on schema shadow to public; create function shadow.pg_advisory_xact_lock(bigint) returns void language sql as $$ select $$; alter database ow set search_path = shadow, pg_catalog',
     'alter database ow reset search_path; drop schema shadow cascade',

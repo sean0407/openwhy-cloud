@@ -124,7 +124,7 @@ npx --yes neon@9.25.0 connection-string --project-id <專案編號> | node scrip
    npx --yes neon@9.25.0 connection-string --project-id <專案編號> | node scripts/verify-db.ts --throwaway=<主機>
    ```
 
-3. 最後一行是 `VERIFY cases=…` 才算過，把那一行記下來。沒過的那一項會寫 `沒過` 和代碼，結束碼 1；同一個專案可以直接重跑。
+3. 最後一行是 `VERIFY cases=…` 才算過，把那一行記下來。沒過的那一項會寫 `沒過` 和代碼，結束碼 1；同一個專案可以直接重跑。第一行會印網路來回幾毫秒，150 以內比較穩；代碼是 `CONNECTION_CLOSED`、`57P01` 這類是中途斷線，不是資料外洩，直接重跑。跑的時候不要讓電腦睡眠或換網路。
 4. 用完由專案擁有者在 Neon 後台刪掉 `openwhy-verify`。
 
 它用擁有者的直連網址照 `db/` 建資料表，再用 `ow_app`、`ow_pay` 走連線池的網址，跑後端真的登入與扣場程式。連線字串只在管線裡，不印、不存；只印檢查名稱與代碼。

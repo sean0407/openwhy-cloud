@@ -23,6 +23,8 @@ const secret = () => randomBytes(32).toString('base64url'), quiet = { onnotice: 
 const need = (ok: unknown, code: string) => { if (!ok) throw { code }; };
 /** 只留代碼：原文可能有主機、帳號或內容 */
 export const codeOf = (e: unknown): string => { const { code, name } = (e ?? {}) as { code?: unknown; name?: unknown }; return [code, name].find((x): x is string => typeof x === 'string' && /^\w{1,40}$/.test(x)) ?? 'unknown'; };
+/** 資料庫照規則擋下的代碼。斷線、逾時不是答案，照原樣丟出去，不能當成「看得到別人的」 */
+const refusal = (e: unknown): string => { const code = codeOf(e); if (/^(22|23|42|P0)\w{3}$/.test(code)) return code; throw e; };
 /** 跨物件的回答：登入那一半用 error，場次那一半用 ok、code */
 const must = (r: any) => { need(!('error' in r) && r.ok !== false, r.error ?? r.code); return r.value; };
 
@@ -140,6 +142,10 @@ export async function verify(owner: string, confirm: string, say: (line: string)
   try {
     const boss = open(owner, { max: 3 });
     await claim(boss);
+    const trips: number[] = [];
+    for (let i = 0; i < 5; i++) { const from = performance.now(); await boss`select 1`; trips.push(performance.now() - from); }
+    const trip = Math.round(trips.sort((a, b) => a - b)[2]!);
+    say(`網路來回 ${trip} 毫秒${trip > 150 ? '：太遠，可能會有 did_not_wait、unavailable；換近一點的網路再跑' : ''}`);
     const { app } = await prepare(owner), w = worker(app, local), db = new Db(w.env, 10, 10), pooled = (max = 1, url = app) => open(url, { max, prepare: false, fetch_types: false });
     ends.push(() => db.close());
     let cases = 0, bad = false;
@@ -223,7 +229,7 @@ export async function verify(owner: string, confirm: string, say: (line: string)
       await boss.unsafe(`alter role ow_pay login password '${pass}'`);
       const pay = pooled(1, workerUrl(owner, 'ow_pay', pass));
       need((await pay`select ow.pay_paused(now()) as v`)[0]!.v === false, 'pay_paused');
-      for (const { name } of tables) need(await pay.unsafe(`select 1 from ow."${name}"`).then(() => '', codeOf) === DENIED, 'readable');
+      for (const { name } of tables) need(await pay.unsafe(`select 1 from ow."${name}"`).then(() => '', refusal) === DENIED, 'readable');
     });
 
     // ── 隔離：每張表從資料庫目錄列出來，新的表自動算進去 ──
@@ -231,7 +237,7 @@ export async function verify(owner: string, confirm: string, say: (line: string)
     /** 做了就退回。me 是 undefined＝連 app.me 都沒設過。回傳列，或擋下的代碼 */
     const attempt = async (me: string | null | undefined, [q, values]: [string, string[]?]): Promise<any[] & { count: number } | string> => {
       const work = async (tx: Tx) => { throw { undo: await tx.unsafe(q, values) }; };
-      try { return await (me === undefined ? bare.begin(work) : db.run(me, by(), work)) as never; } catch (e) { return (e as { undo?: any }).undo ?? codeOf(e); }
+      try { return await (me === undefined ? bare.begin(work) : db.run(me, by(), work)) as never; } catch (e) { return (e as { undo?: any }).undo ?? refusal(e); }
     };
     const none = (r: any) => r === DENIED || r.count === 0;
     const isolated = async (t: Table) => {
