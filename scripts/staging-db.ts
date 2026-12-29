@@ -8,7 +8,7 @@ import postgres from 'postgres';
 
 const folder = new URL('../db/', import.meta.url);
 /** 每一份建立的表，有就是套用過了。加新的 SQL 檔時在這裡加一行 */
-const MADE: Record<string, string> = { '0001_core.sql': 'ow.accounts', '0002_pay.sql': 'ow.pay_state', '0003_ops.sql': 'ow.ops_log' };
+const MADE: Record<string, string> = { '0001_core.sql': 'ow.accounts', '0002_pay.sql': 'ow.pay_state', '0003_ops.sql': 'ow.ops_log', '0004_agreements.sql': 'ow.agreements' };
 const password = () => randomBytes(24).toString('hex');
 
 /** 給 Worker 用的連線字串：這個角色、連線池的主機、一定加密，不帶 Workers 做不到的 channel_binding */

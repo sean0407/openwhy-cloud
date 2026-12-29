@@ -9,7 +9,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import { fileURLToPath } from 'node:url';
 import postgres from 'postgres';
+import { unstable_readConfig } from 'wrangler';
 import { CALL_MS } from '../src/contract.ts';
 import type { Mark } from '../staging/index.ts';
 
@@ -38,6 +40,11 @@ const at = (all: number[], p: number) => [...all].sort((a, b) => a - b)[Math.max
 const median = (all: number[]) => { const s = [...all].sort((a, b) => a - b), n = s.length; return n % 2 ? s[(n - 1) / 2]! : (s[n / 2 - 1]! + s[n / 2]!) / 2; };
 const show = (all: number[]) => `中位 ${median(all).toFixed(0)}、95% ${at(all, 0.95).toFixed(0)}、最久 ${at(all, 1).toFixed(0)} 毫秒（${all.length} 次）`;
 const say = (what: string, result: string) => console.log(`${what}：${result}`);
+
+/** 測試環境的設定，和部署時讀的是同一份 */
+const staging = () => unstable_readConfig({ config: fileURLToPath(new URL('../wrangler.jsonc', import.meta.url)), env: 'staging' }, { hideWarnings: true });
+/** 說明與條款現行的版本：沒同意就開不了場 */
+const inForce = (value: unknown) => String(value).split(',').at(-1)!;
 
 export async function measure(place: Place, only: string[]) {
   let { url } = place;
@@ -73,6 +80,7 @@ export async function measure(place: Place, only: string[]) {
   // 先確定對面是假的 AI，才碰資料庫
   step = '確認對面是假的 AI';
   assert.equal((await call('GET', '/__fake/', place.key)).text, '{"fake":true}', '對面不是 staging/index.ts，或管理密鑰不對');
+  const { vars } = staging(), versions = { privacy: inForce(vars.PRIVACY_VERSIONS), terms: inForce(vars.TERMS_VERSIONS) };
   const sql = postgres(place.db, { max: 1, idle_timeout: 2, connect_timeout: 30, onnotice: () => {} });
 
   // ── 虛構帳號 ──
@@ -86,6 +94,8 @@ export async function measure(place: Place, only: string[]) {
     assert.equal(r.status, 200, `換憑證 ${r.status}`);
     const { access } = JSON.parse(r.text) as { access: string }, id = access.split('.')[0]!;
     people.push(id);
+    const agreed = await call('POST', '/v1/agreements', access, versions);
+    assert.equal(agreed.status, 204, `同意說明與條款 ${agreed.status}。400：部署的版本和這裡的 wrangler.jsonc 不一樣`);
     if (credits) await sql`insert into ow.credits (account_id, delta) values (${id}, ${credits})`;
     return { id, access };
   }
@@ -225,7 +235,7 @@ export async function measure(place: Place, only: string[]) {
 let running: (() => Promise<void>) | undefined;
 async function local(dir: string): Promise<Place> {
   const { build } = await import('esbuild'), { Miniflare, convertV4MiniflareOptions } = await import('miniflare'), { default: EmbeddedPostgres } = await import('embedded-postgres');
-  const path = await import('node:path'), { createServer } = await import('node:net'), { unstable_readConfig } = await import('wrangler'), { prepare } = await import('./staging-db.ts');
+  const path = await import('node:path'), { createServer } = await import('node:net'), { prepare } = await import('./staging-db.ts');
   assert.ok(path.isAbsolute(dir), '--local= 要給暫存資料夾的完整路徑');
   const root = path.resolve(import.meta.dirname, '..'), key = randomBytes(24).toString('hex'), password = randomBytes(24).toString('hex'), callMs = 20_000;
   const port = await new Promise<number>((ok) => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address() as { port: number }; s.close(() => ok(port)); }); });
@@ -255,13 +265,13 @@ async function local(dir: string): Promise<Place> {
         });
       } }],
     }));
-    const c = unstable_readConfig({ config: path.join(root, 'wrangler.jsonc'), env: 'staging' }, { hideWarnings: true });
+    const c = staging();
     const start = async () => {
       mf = new Miniflare(convertV4MiniflareOptions({
         modules: true, script: outputFiles[0]!.text, compatibilityDate: c.compatibility_date!, compatibilityFlags: c.compatibility_flags,
         durableObjects: Object.fromEntries(c.durable_objects.bindings.map((b) => [b.name, { className: b.class_name!, useSQLite: true }])), resourcePersistencePath: path.join(dir, `objects-${port}`),
         ratelimits: Object.fromEntries(c.ratelimits.map((r) => [r.name, { namespace_id: r.namespace_id, simple: r.simple }])),
-        bindings: { ENVIRONMENT: 'development', DATABASE_URL: app, GOOGLE_CLIENT_ID: 'not-set-yet', GOOGLE_CLIENT_SECRET: 'not-set-yet', ANTHROPIC_API_KEY: 'fake-staging-has-no-key', ADMIN_KEY: key },
+        bindings: { ...c.vars, ENVIRONMENT: 'development', DATABASE_URL: app, GOOGLE_CLIENT_ID: 'not-set-yet', GOOGLE_CLIENT_SECRET: 'not-set-yet', ANTHROPIC_API_KEY: 'fake-staging-has-no-key', ADMIN_KEY: key },
         outboundService: () => { throw new Error('本機量測不連到外面'); },
       } as any));
       return (await within(30_000, '，開 workerd', mf.ready)).href;

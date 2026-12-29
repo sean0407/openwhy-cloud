@@ -49,7 +49,9 @@ npx wrangler deploy --dry-run staging/index.ts --env staging   # 只在這台電
 npx wrangler deploy staging/index.ts --env staging
 ```
 
-說明與條款的版本（`PRIVACY_VERSIONS`、`TERMS_VERSIONS`）寫在 `wrangler.jsonc` 的 `staging`，都是編的；測試用的 App 要送一樣的版本才開得了場。量測腳本登入後也要先同意。
+說明與條款的版本（`PRIVACY_VERSIONS`、`TERMS_VERSIONS`）寫在 `wrangler.jsonc` 的 `staging`，都是編的；測試用的 App 要送一樣的版本才開得了場。量測腳本登入後也要先同意，版本讀同一份 `wrangler.jsonc`，所以改了版本要先重新部署再量。兩個設定缺了或寫錯，每一條路都回 503，`[config]` 會寫是哪一個。
+
+要退回上一版程式時不用動資料庫：舊程式在 `0004_agreements.sql` 上照常。有人同意過之後，`db/rollback/0004_agreements.sql` 會拒絕執行。
 
 一定要寫 `staging/index.ts`。漏寫就會部署真的後端：它拿假的金鑰去問 Anthropic，會被拒絕，不會產生費用，但量不到東西。
 
