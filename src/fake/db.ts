@@ -30,6 +30,7 @@ export function makeDb(now: Now) {
   const tables = {
     accounts: new Map<string, { email: string; googleSub: string; disabledAt: number | null }>(),
     logins: [] as { account: string; refreshHash: string; family: string; createdAt: number; revokedAt: number | null }[],
+    agreements: [] as { account: string; privacy: string; terms: string }[],
     interviews: [] as { account: string; id: string; kind: Kind; startedAt: number; endedAt: number | null; chargedAt: number | null }[],
     credits: [] as { account: string; delta: number; interview: string | null }[],
     spend: [] as { account: string; day: string; micros: number }[],
@@ -135,7 +136,7 @@ export function makeDb(now: Now) {
     memory.delete(id);
     for (const f of gone) f(row.googleSub);
     for (const s of tables.spend) if (s.account === id) keepSpend(s.day, s.micros);
-    for (const name of ['logins', 'interviews', 'credits', 'spend', 'audit'] as const) {
+    for (const name of ['logins', 'agreements', 'interviews', 'credits', 'spend', 'audit'] as const) {
       const rows: { account: string | null }[] = tables[name];
       rows.splice(0, rows.length, ...rows.filter((r) => r.account !== id));
     }

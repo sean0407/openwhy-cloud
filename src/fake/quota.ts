@@ -18,7 +18,7 @@ function costOf(u: Usage): number | null {
   return costMicros(u.model, u);
 }
 
-export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_MICROS, globalMicros = SPEND_GLOBAL_DAY_MICROS }: QuotaOptions) {
+export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_MICROS, globalMicros = SPEND_GLOBAL_DAY_MICROS, agreed }: QuotaOptions) {
   /** 還沒送到全站那邊的 settle；written＝費用已經寫進資料庫 */
   const outbox = new Map<string, { micros: number; day: string; written: boolean }>();
   // 日期只往前走
@@ -135,6 +135,7 @@ export function quotaOn(db: Db, { now, perAccountMicros = SPEND_PER_ACCOUNT_DAY_
           if (old.kind !== kind || !isOpen(old)) throw new ApiError('conflict');
           return { grant: grantOf(a.id, id, old), charged: old.charged };
         }
+        if (agreed && !agreed(a.id)) throw new ApiError('agreement_required');
         const all = [...interviews.values()], open = all.filter(isOpen);
         const prep = open.filter((i) => i.kind === 'prep').length;
         if (kind === 'prep' ? prep >= MAX_OPEN_PREP : open.length - prep >= MAX_OPEN_INTERVIEWS) throw new ApiError('conflict');
