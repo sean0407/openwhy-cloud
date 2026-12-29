@@ -45,8 +45,9 @@ function costOf(u: Usage): number | null {
   } catch { return null; }
 }
 
-export function makeAccount({ id: account, store, sql, now, site, perAccountMicros = SPEND_PER_ACCOUNT_DAY_MICROS }:
-  Common & { id: string; site: object; perAccountMicros?: number }): AccountObject {
+/** inForce＝說明與條款現行的版本，開新的一場要同意過；沒給就不問 */
+export function makeAccount({ id: account, store, sql, now, site, perAccountMicros = SPEND_PER_ACCOUNT_DAY_MICROS, inForce }:
+  Common & { id: string; site: object; perAccountMicros?: number; inForce?: { privacy: string; terms: string } }): AccountObject {
   const siteObject = site as SiteObject;
 
   // ── 記憶體，都有存一份在儲存裡 ──
@@ -288,6 +289,8 @@ export function makeAccount({ id: account, store, sql, now, site, perAccountMicr
         if (!owner || owner.disabled_at) return no('signed_out');
         const old = await find(tx, id); // 也可能是上次寫好了、但回覆遺失的
         if (old) return ok(old);
+        // 兩個版本要在同一筆；問不到就整個失敗，不能當成同意過
+        if (inForce && !(await tx`select 1 from ow.agreements where account_id = ${account} and privacy = ${inForce.privacy} and terms = ${inForce.terms}`).length) return no('agreement_required');
         const at = now(), rows = await tx`select id, kind from ow.interviews where account_id = ${account} and ended_at is null and started_at > ${new Date(at - INTERVIEW_MS)}`;
         const open = rows.filter((r) => !interviews.get(r.id as string)?.ended && (r.kind === 'prep') === (kind === 'prep')).length;
         if (open >= (kind === 'prep' ? MAX_OPEN_PREP : MAX_OPEN_INTERVIEWS)) return no('conflict');

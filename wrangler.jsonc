@@ -22,7 +22,12 @@
   "env": {
     "staging": {
       "name": "openwhy-cloud-staging",
-      "vars": { "ENVIRONMENT": "staging" },
+      // 說明與條款的版本，都是編的，不是任何文字的雜湊；最後一個是現行的
+      "vars": {
+        "ENVIRONMENT": "staging",
+        "PRIVACY_VERSIONS": "QbumWkn71aDSviUrODaV-iZhjr-4ddZ2J-h_WHl07xk",
+        "TERMS_VERSIONS": "xMMOzZf6CcgXq_Rz4PuyVReZRSGFXo6McNo0QaCgy_Q"
+      },
       "durable_objects": {
         "bindings": [
           { "name": "ACCOUNTS", "class_name": "Accounts" },
@@ -35,6 +40,7 @@
     },
     "production": {
       "name": "openwhy-cloud-production",
+      // 還沒有律師核准的文字，所以沒有 PRIVACY_VERSIONS、TERMS_VERSIONS，全部回 503。核准後才加，不能用 staging 編的
       "vars": { "ENVIRONMENT": "production" },
       "durable_objects": {
         "bindings": [
