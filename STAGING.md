@@ -35,12 +35,12 @@ npx --yes neon@9.25.0 connection-string --project-id <專案編號> \
   | npx wrangler secret bulk --env staging
 ```
 
-- 用專案擁有者、不經過連線池的連線。在同一個交易裡依序執行 `db/` 裡還沒套用的 SQL 檔（`0001_core.sql`、`0002_pay.sql`、`0003_ops.sql`），再用 SQL 開放 `ow_app` 登入。角色一律由 SQL 建立：從 Neon 後台或 API 建的會跳過每個帳號的資料隔離。
+- 用專案擁有者、不經過連線池的連線。在同一個交易裡依序執行 `db/` 裡還沒套用的 SQL 檔（`0001_core.sql`、`0002_pay.sql`、`0003_ops.sql`、`0004_agreements.sql`），再用 SQL 開放 `ow_app` 登入。角色一律由 SQL 建立：從 Neon 後台或 API 建的會跳過每個帳號的資料隔離。
 - `ow_admin`、`ow_ops`、`ow_pay` 都不能登入。要測付款時才開 `ow_pay`，並設定 `PAY_DATABASE_URL` 與綠界的測試金鑰。
 - 自動改成連線池的主機、只留 `sslmode=require`（Workers 做不到 `channel_binding`）。
 - `ADMIN_KEY` 隨機產生；`ANTHROPIC_API_KEY` 是假的字樣；Google 的兩個先放 `not-set-yet`，第一次才放。
 - Worker 還不存在時，wrangler 會先建一個空的。中途失敗就整行重跑：資料表已經有就不再建，只換密碼。
-- **資料庫早就建好、只差新的 SQL 檔時**：一樣先整行重跑，螢幕會說套用了哪幾份，看到 `0003_ops.sql` 再做指令 B。順序不能反：新程式在舊資料庫上讀不到停止開關，每一題都會回 503。密碼和 `ADMIN_KEY` 會跟著換。
+- **資料庫早就建好、只差新的 SQL 檔時**：一樣先整行重跑，螢幕會說套用了哪幾份，看到缺的那幾份（`0003_ops.sql`、`0004_agreements.sql`）再做指令 B。順序不能反：新程式在舊資料庫上讀不到停止開關，每一題都會回 503；沒有同意的表，開不了新的一場。密碼和 `ADMIN_KEY` 會跟著換。
 
 ### 指令 B：部署
 
@@ -48,6 +48,8 @@ npx --yes neon@9.25.0 connection-string --project-id <專案編號> \
 npx wrangler deploy --dry-run staging/index.ts --env staging   # 只在這台電腦打包
 npx wrangler deploy staging/index.ts --env staging
 ```
+
+說明與條款的版本（`PRIVACY_VERSIONS`、`TERMS_VERSIONS`）寫在 `wrangler.jsonc` 的 `staging`，都是編的；測試用的 App 要送一樣的版本才開得了場。量測腳本登入後也要先同意。
 
 一定要寫 `staging/index.ts`。漏寫就會部署真的後端：它拿假的金鑰去問 Anthropic，會被拒絕，不會產生費用，但量不到東西。
 
